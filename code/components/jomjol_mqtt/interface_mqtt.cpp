@@ -1,6 +1,8 @@
 #ifdef ENABLE_MQTT
 #include "interface_mqtt.h"
 
+#include <atomic>
+
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -23,7 +25,9 @@ static const char *TAG = "MQTT IF";
 std::map<std::string, std::function<void()>>* connectFunktionMap = NULL;  
 std::map<std::string, std::function<bool(std::string, char*, int)>>* subscribeFunktionMap = NULL;
 
-int failedOnRound = -1;
+// Shared between the flow / no-flow MQTT tasks, httpd and the MQTT event task: atomic, so each task sees the
+// latest value (no read-modify-write is needed, plain loads and stores are enough)
+std::atomic<int> failedOnRound(-1);
 int MQTTReconnectCnt = 0;
  
 esp_mqtt_event_id_t esp_mqtt_ID = MQTT_EVENT_ANY;
@@ -31,8 +35,8 @@ esp_mqtt_event_id_t esp_mqtt_ID = MQTT_EVENT_ANY;
 
 bool mqtt_enabled = false;
 bool mqtt_configOK = false;
-bool mqtt_initialized = false;
-bool mqtt_connected = false;
+std::atomic<bool> mqtt_initialized(false);    // See failedOnRound
+std::atomic<bool> mqtt_connected(false);
 
 esp_mqtt_client_handle_t client = NULL;
 std::string uri, client_id, lwt_topic, lwt_connected, lwt_disconnected, user, password, maintopic, domoticz_in_topic;

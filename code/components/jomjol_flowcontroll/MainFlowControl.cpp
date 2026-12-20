@@ -57,6 +57,7 @@ static const char *TAG = "MAINCTRL";
 static portMUX_TYPE flowSafePointMux = portMUX_INITIALIZER_UNLOCKED;
 static bool flowTaskAtSafePoint = false;
 static bool flowTaskStopClaimed = false;
+static bool flowTaskIdle = false; // Task reached its final idle loop (autostart off / setup mode): never runs a round again
 
 // #define DEBUG_DETAIL_ON
 
@@ -126,6 +127,15 @@ static void flowEnterSafePoint(void)
     taskEXIT_CRITICAL(&flowSafePointMux);
 }
 
+// Final idle loop of task_autodoFlow: a safe point that is never left, and no round runs any more
+static void flowEnterIdle(void)
+{
+    taskENTER_CRITICAL(&flowSafePointMux);
+    flowTaskAtSafePoint = true;
+    flowTaskIdle = true;
+    taskEXIT_CRITICAL(&flowSafePointMux);
+}
+
 static void flowLeaveSafePoint(void)
 {
     while (true)
@@ -146,19 +156,38 @@ static void flowLeaveSafePoint(void)
     }
 }
 
+// True while task_autodoFlow exists and has not reached its final idle loop: it may initialise the flow
+// or use the camera at any time (doInit, rounds, delayed start after a crash)
+bool isMainFlowTaskActive(void)
+{
+    if (xHandletask_autodoFlow == NULL)
+    {
+        return false;
+    }
+
+    taskENTER_CRITICAL(&flowSafePointMux);
+    bool idle = flowTaskIdle;
+    taskEXIT_CRITICAL(&flowSafePointMux);
+    return !idle;
+}
+
 // Stop task_autodoFlow without interrupting a round (SD card / camera access), for a reboot that follows.
 // Asks the round loop to end, then waits up to timeoutMs for the task to sleep at a safe point and
-// claims it there. *wasRunning tells whether there was a flow task at all.
+// claims it there. *wasRunning tells whether the flow was stopped, so a reboot is needed to bring it back:
+// false if there is no flow task or it is already in its final idle loop (autostart off / setup mode),
+// where it holds nothing and never runs a round again, so it is left as it is.
 // The task is not deleted: it stays parked at the safe point with a valid handle, so a concurrent
 // /flow_start or MQTT flow start that already read autostartIsEnabled == true can still call
 // xTaskAbortDelay() on it safely (it only wakes the parking loop). The caller must reboot.
 // Returns true if the task is parked at a safe point (or there was none).
 // Returns false if no safe point was reached in time (e.g. a round hangs on a failing SD card): the
 // task is then suspended wherever it is and may hold the SD card, log file, camera or console
-// locks, so the caller must not use those and must restart with esp_restart() directly.
+// locks, so the caller must not use those and must restart with esp_restart() directly. Other code
+// (ESP_LOG on stdout, esp_restart() shutdown handlers) may still block on such a lock, so the caller
+// must also arm a hard-reset backstop first (RTC watchdog, see ota_direct_arm_reset_backstop()).
 bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning)
 {
-    *wasRunning = (xHandletask_autodoFlow != NULL);
+    *wasRunning = isMainFlowTaskActive();
     if (!*wasRunning)
     {
         return true;
@@ -1865,7 +1894,7 @@ void task_autodoFlow(void *pvParameter)
         }
     }
 
-    flowEnterSafePoint(); // Idle loop below holds nothing and is never left
+    flowEnterIdle(); // Idle loop below holds nothing and is never left
     while (1)
     {
         // Keep flow task running to handle necessary sub tasks like reboot handler, etc..

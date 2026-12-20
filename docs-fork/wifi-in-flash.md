@@ -48,7 +48,10 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   freshly flashed firmware (e.g. from /ota_direct) as valid, so rollback is cancelled.
 - A card that mounts but fails SDCardCheckRW (SDCARD_CHECK_BAD, the Mar-Jun 2026
   failure mode) is treated as unusable for MakeDir, CheckUpdate, the folder/file
-  check, the html version check and the access point decision.
+  check, the html version check, migrateConfiguration (no rewrite of config.ini on
+  a dying card) and the access point decision. LogFile skips its file writes for
+  it too (as without a card): each write on a failing card can block the calling
+  task, e.g. the single httpd task, for seconds.
 - Camera/PSRAM init, time, WiFi, web server and all URI registration still run.
   Without config.ini, NTP starts with the defaults (pool.ntp.org, default TZ string).
 - Access point (ENABLE_SOFTAP) without a usable card: only started if there are no
@@ -56,24 +59,36 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   WiFi driver); CheckStartAPMode then does not require config.ini.
 - Status LED: the card init (SDCARD_INIT 1/2/3) and card R/W check (SDCARD_CHECK
   1/2/3) error codes blink a finite number of times (2 rounds), because boot
-  continues and later codes (WiFi errors, access point) must still be shown. An
-  infinite blink would also block every later StatusLED call. The missing card
-  stays visible as status flag 0x20 and on the error page.
+  continues and later codes (WiFi errors, access point) must still be shown. The
+  missing card stays visible as status flag 0x20 and on the error page.
+- StatusLED requests are no longer dropped while a code blinks: finite requests
+  are queued (up to 4, a duplicate of a queued one is dropped, oldest dropped when
+  full) and each is shown in full; an infinite request is a lasting state (latest
+  wins) shown whenever no finite request waits, interrupted at once by any new
+  request and resumed afterwards. StatusLEDOff() clears both and no longer deletes
+  the LED task (which left a stale handle that blocked all later codes).
 - Error code (status flag) 0x20 = SYSTEM_STATUS_SDCARD_MISSING: "SD card missing
   or not mountable, only WiFi + API available". Critical (flow not started).
 - API without the flow / card: /img_tmp/raw.jpg falls back to a plain camera
-  capture (like /capture); /metrics sends the device metrics (no sequence metrics).
+  capture (like /capture), but only when no flow task is starting up (doInit,
+  delayed start after a crash), which may use the camera: then it answers 503
+  "Flow initialising"; /metrics sends the device metrics (no sequence metrics).
   Without card /json, /value and /doinit reply 503 "SD card missing"; /ota with a
-  .zip/.bin replies 503 pointing to /ota_direct; /editflow?task=data|tflite reply
+  .zip/.bin replies 503 pointing to /ota_direct (also with a card that failed the
+  R/W check); /editflow?task=data|tflite reply
   with an empty list, ?task=namenumbers with an empty string. The error page
-  served for "/" only offers Reboot and mentions /ota_direct.
+  served for "/" without a usable card (missing, or failed the R/W check) only
+  offers Reboot and mentions /ota_direct.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also
   allocates the raw image buffer and may enable demo mode from card files, so
   applying them at boot needs that parsing split out first.
-- The status LED error blink must not block boot (StatusLED(..., true) may loop or
-  hold; check and use a non-blocking form when continuing).
+- The status LED never blocks boot: StatusLED() only queues the request for the
+  LED task (see above).
+- httpd has spare URI handler slots (max_uri_handlers 56, 42 used) for new
+  endpoints; failed registrations in server_main.cpp (incl. the catch-all /*,
+  registered last) are logged.
 
 ## MQTT at boot
 Upstream only calls MQTT_Configure from ClassFlowMQTT (inside the flow), so with
@@ -109,7 +124,15 @@ it answers 503 and points to /ota_direct. Respect basic auth
   project name check).
 - A running flow is stopped at a safe point (between rounds) and parked; if no
   round ends within 60 s, the flow task is suspended and the device restarts with
-  esp_restart() directly afterwards (no SD card, log or camera access).
+  esp_restart() directly afterwards (no SD card, log or camera access). As the
+  suspended task may hold a lock that ESP_LOG (stdout) or esp_restart()'s shutdown
+  handlers then wait on forever, the RTC watchdog is armed as a hard-reset
+  backstop at that point (5 minutes for the update) and again before the restart
+  (15 s).
+- A flow task already in its final idle loop (autostart off, setup mode) is not
+  stopped and does not count as running, so a failed /ota_direct then answers
+  without a reboot. On every failure that does not reboot, the OTA LED code is
+  switched off again.
 - Follow-up: no app rollback yet (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE off), so a
   bad image that boots but never gets WiFi or the web server up is not undone.
   Enabling it needs the new app to be marked valid only after WiFi and httpd are
