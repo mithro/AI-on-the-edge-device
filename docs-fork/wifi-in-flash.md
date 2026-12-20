@@ -1,0 +1,66 @@
+# WiFi settings in flash, and booting without an SD card (fork design notes)
+
+Base: jomjol/AI-on-the-edge-device tag v16.1.0. Fork-only work; nothing goes upstream.
+A sibling branch (card layout work) adds, on the same v16.1.0 base:
+- A LittleFS "settings" flash partition mounted at /sdcard/config (holds config.ini,
+  reference images, certs). Mount code lives in that branch, not this one.
+- Card partition mounts, preallocated log/image writers, remote syslog, a built-in
+  "card missing" page for the "/*" file handler.
+This branch must merge cleanly with it: keep edits small and local, do not touch
+partitions.csv, the SD mount code in Init_NVS_SDCard beyond what is listed below,
+ClassLogFile, or the html/file server handlers except where listed.
+
+## Paths
+- WLAN_CONFIG_FILE           -> "/sdcard/config/wlan.ini"  (flash copy, master)
+- WLAN_CONFIG_FILE_CARD      -> "/sdcard/wlan.ini"         (card copy, import source)
+- WLAN_CONFIG_FILE_IMPORTED  -> "/sdcard/wlan.ini.imported"
+Until the sibling branch is merged, /sdcard/config is just the card's config folder,
+so the code must also work (and be testable) in that case.
+
+## Rules (decided by the owner, 21 Dec 2026)
+1. WiFi settings live in flash beside config.ini. Flash copy is the master.
+2. Import: if the card has /sdcard/wlan.ini, try to connect with it. Only after a
+   successful connection (got IP), copy it to the flash path and rename the card
+   copy to wlan.ini.imported (delete an old .imported first). A later wlan.ini on
+   the card is treated as an update, same rule. If the card settings fail to
+   connect within a timeout, fall back to the flash copy and leave the card file
+   as is (log a warning).
+3. If there is no flash copy and no card copy: fall back to the WiFi settings the
+   ESP-IDF driver already keeps in NVS (default WIFI_STORAGE_FLASH;
+   esp_wifi_get_config(WIFI_IF_STA) after esp_wifi_init). If that is empty too,
+   behave as today (setup access point if ENABLE_SOFTAP, else status LED).
+4. The open setup hotspot (ENABLE_SOFTAP) stays as it is today.
+5. Web UI writes (ChangeHostName, ChangeRSSIThreshold) go to the flash copy.
+6. Never log the WiFi password or HTTP password (keep __HIDE_PASSWORD behaviour).
+
+## No-card boot (owner's rule)
+On SD card failure the device must still join WiFi and keep its API endpoints
+working (/capture, /capture_with_flashlight, /stream, /json, /value, /sysinfo,
+/metrics, /reboot, /info, /starttime, OTA, MQTT). Only the human web pages and
+the scheduled capture + AI reading may stop. "Only script/API setup needs to work."
+- Init_NVS_SDCard failure must not return from app_main. Set a new status flag
+  SYSTEM_STATUS_SDCARD_MISSING (critical, so InitializeFlowTask is skipped by the
+  existing gating) and skip card-only steps (log dirs, SDCardCheckRW, MakeDir,
+  CheckOTAUpdate/CheckUpdate, html version file, SDCardCheckFolderFilePresence,
+  migrateConfiguration if config.ini missing).
+- Camera/PSRAM init, time, WiFi, web server and all URI registration still run.
+- The status LED error blink must not block boot (StatusLED(..., true) may loop or
+  hold; check and use a non-blocking form when continuing).
+
+## MQTT at boot
+Upstream only calls MQTT_Configure from ClassFlowMQTT (inside the flow), so with
+the flow skipped there is no MQTT. Add a boot-time path: read the [MQTT] section of
+config.ini (Uri, ClientID, user, password, MainTopic, CACert/ClientCert/ClientKey,
+RetainMessages...) with the existing config parser helpers, call MQTT_Configure +
+MQTT_Init after WiFi is up, and publish the device status / a "card missing" problem
+message on the existing problem/status topics (LWT already exists). When the flow
+does run normally, it must not double-configure (flow init stays the owner then,
+or reuse the boot config; no duplicate client).
+
+## Firmware OTA without a card
+Upstream /ota stages the upload in /sdcard/firmware then flashes it. Add a
+direct-to-flash path: when the card is missing (or always for .bin uploads),
+stream the HTTP POST body straight into the inactive OTA slot with
+esp_ota_begin/esp_ota_write/esp_ota_end, verify, set boot partition, reply, reboot.
+Keep the existing zip/html update flow for when the card is present. Respect
+basic auth (APPLY_BASIC_AUTH_FILTER). Reject bodies larger than the slot.
