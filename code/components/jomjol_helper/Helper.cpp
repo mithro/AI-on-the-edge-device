@@ -23,6 +23,9 @@ extern "C"
 #endif
 
 #include <string.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <unistd.h>
 #include <esp_log.h>
 #include <esp_mac.h>
 #include <esp_timer.h>
@@ -376,9 +379,28 @@ bool RenameFile(string from, string to)
 	}
 
 	fclose(fpSourceFile);
-	rename(from.c_str(), to.c_str());
 
-	return true;
+	if (rename(from.c_str(), to.c_str()) == 0)
+	{
+		return true;
+	}
+
+	// rename() cannot cross VFS mount points (e.g. the card and the /sdcard/config settings
+	// partition in flash): it fails with EXDEV. Copy and delete instead.
+	if (errno == EXDEV)
+	{
+		ESP_LOGI(TAG, "RenameFile: %s -> %s crosses file systems, copying", from.c_str(), to.c_str());
+		unlink(to.c_str());
+		if (CopyFile(from, to))
+		{
+			unlink(from.c_str());
+			return true;
+		}
+		return false;
+	}
+
+	ESP_LOGE(TAG, "RenameFile: %s -> %s failed: %s", from.c_str(), to.c_str(), strerror(errno));
+	return false;
 }
 
 bool RenameFolder(string from, string to)
@@ -459,7 +481,6 @@ bool CopyFile(string input, string output)
 		return false;
 	}
 
-	char cTemp;
 	FILE *fpSourceFile = fopen(input.c_str(), "rb");
 
 	// Sourcefile existiert nicht sonst gibt es einen Fehler beim Kopierversuch!
@@ -471,18 +492,50 @@ bool CopyFile(string input, string output)
 
 	FILE *fpTargetFile = fopen(output.c_str(), "wb");
 
-	// Code Section
-
-	// Read From The Source File - "Copy"
-	while (fread(&cTemp, 1, 1, fpSourceFile) == 1)
+	if (!fpTargetFile)
 	{
-		// Write To The Target File - "Paste"
-		fwrite(&cTemp, 1, 1, fpTargetFile);
+		ESP_LOGE(TAG, "CopyFile: cannot create %s", output.c_str());
+		fclose(fpSourceFile);
+		return false;
 	}
+
+	// Copy in chunks; a failed write (e.g. a full settings partition) removes the partial copy.
+	const size_t chunk = 1024;
+	char *buf = (char *)malloc(chunk);
+	bool ok = (buf != NULL);
+
+	while (ok)
+	{
+		size_t n = fread(buf, 1, chunk, fpSourceFile);
+		if (n > 0 && fwrite(buf, 1, n, fpTargetFile) != n)
+		{
+			ok = false;
+		}
+		if (n < chunk)
+		{
+			if (ferror(fpSourceFile))
+			{
+				ok = false;
+			}
+			break;
+		}
+	}
+	free(buf);
 
 	// Close The Files
 	fclose(fpSourceFile);
-	fclose(fpTargetFile);
+	if (fclose(fpTargetFile) != 0)
+	{
+		ok = false;
+	}
+
+	if (!ok)
+	{
+		ESP_LOGE(TAG, "CopyFile: copying %s to %s failed", input.c_str(), output.c_str());
+		unlink(output.c_str());
+		return false;
+	}
+
 	ESP_LOGD(TAG, "File copied: %s to %s", input.c_str(), output.c_str());
 
 	return true;

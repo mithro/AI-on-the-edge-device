@@ -127,42 +127,50 @@ esp_err_t get_data_file_handler(httpd_req_t *req)
 
 esp_err_t get_tflite_file_handler(httpd_req_t *req)
 {
-    struct dirent *entry;
-
-    std::string _filename, _fileext;
-    size_t pos = 0;
-    
-    const char verz_name[] = "/sdcard/config";
-    ESP_LOGD(TAG, "Suche TFLITE in /sdcard/config/");
+    // Models are in the settings partition (/config, uploads) and on the card's read only
+    // partition (/ro/models). Paths are returned relative to /sdcard, as config.ini uses them.
+    static const char *const dirs[][2] = {
+        {"/sdcard/config", "/config/"},
+        {"/sdcard/ro/models", "/ro/models/"},
+    };
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_type(req, "text/plain");
 
-    DIR *dir = opendir(verz_name);
-    while ((entry = readdir(dir)) != NULL) 
-    {
-        _filename = std::string(entry->d_name);
-        ESP_LOGD(TAG, "File: %s", _filename.c_str());
+    for (const auto &d : dirs) {
+        ESP_LOGD(TAG, "Suche TFLITE in %s", d[0]);
 
-        // ignore all files with starting dot (hidden files)
-        if (_filename.rfind(".", 0) == 0) {
-            continue;
+        DIR *dir = opendir(d[0]);
+        if (dir == NULL) {
+            continue;   // partition missing or not mounted
         }
 
-        _fileext = _filename;
-        pos = _fileext.find_last_of(".");
-        if (pos != std::string::npos)
-            _fileext = _fileext.erase(0, pos + 1);
-
-        ESP_LOGD(TAG, " Extension: %s", _fileext.c_str());
-
-        if ((_fileext == "tfl") || (_fileext == "tflite"))
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL)
         {
-            _filename = "/config/" + _filename + "\t";
-            httpd_resp_sendstr_chunk(req, _filename.c_str());
+            std::string _filename = std::string(entry->d_name);
+            ESP_LOGD(TAG, "File: %s", _filename.c_str());
+
+            // ignore all files with starting dot (hidden files)
+            if (_filename.rfind(".", 0) == 0) {
+                continue;
+            }
+
+            std::string _fileext = _filename;
+            size_t pos = _fileext.find_last_of(".");
+            if (pos != std::string::npos)
+                _fileext = _fileext.erase(0, pos + 1);
+
+            ESP_LOGD(TAG, " Extension: %s", _fileext.c_str());
+
+            if ((_fileext == "tfl") || (_fileext == "tflite"))
+            {
+                _filename = std::string(d[1]) + _filename + "\t";
+                httpd_resp_sendstr_chunk(req, _filename.c_str());
+            }
         }
+        closedir(dir);
     }
-    closedir(dir);
 
     httpd_resp_sendstr_chunk(req, NULL);
     return ESP_OK;
