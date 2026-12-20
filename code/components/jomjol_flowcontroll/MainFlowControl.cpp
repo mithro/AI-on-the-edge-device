@@ -50,6 +50,14 @@ bool isPlannedReboot = false;
 
 static const char *TAG = "MAINCTRL";
 
+// Safe point handshake for stopping task_autodoFlow (e.g. for a direct firmware update).
+// The task only marks itself "at safe point" while it sleeps between rounds, where it holds
+// no SD card, camera or other lock. A stopper claims the safe point under the spinlock; once
+// claimed, the task never leaves it again, so deleting it cannot leave a lock taken.
+static portMUX_TYPE flowSafePointMux = portMUX_INITIALIZER_UNLOCKED;
+static bool flowTaskAtSafePoint = false;
+static bool flowTaskStopClaimed = false;
+
 // #define DEBUG_DETAIL_ON
 
 void CheckIsPlannedReboot(void)
@@ -109,6 +117,76 @@ void DeleteMainFlowTask(void)
 #ifdef DEBUG_DETAIL_ON
     ESP_LOGD(TAG, "Killed: xHandletask_autodoFlow");
 #endif
+}
+
+static void flowEnterSafePoint(void)
+{
+    taskENTER_CRITICAL(&flowSafePointMux);
+    flowTaskAtSafePoint = true;
+    taskEXIT_CRITICAL(&flowSafePointMux);
+}
+
+static void flowLeaveSafePoint(void)
+{
+    while (true)
+    {
+        taskENTER_CRITICAL(&flowSafePointMux);
+        bool claimed = flowTaskStopClaimed;
+        if (!claimed)
+        {
+            flowTaskAtSafePoint = false;
+        }
+        taskEXIT_CRITICAL(&flowSafePointMux);
+
+        if (!claimed)
+        {
+            return;
+        }
+        vTaskDelay(1000 / portTICK_PERIOD_MS); // Stop claimed: stay here (holding nothing) until deleted
+    }
+}
+
+// Stop task_autodoFlow without killing it in the middle of a round (SD card / camera access).
+// Asks the round loop to end, then waits up to timeoutMs for the task to sleep at a safe point
+// and deletes it there. *wasRunning tells whether there was a flow task at all.
+// Returns false on timeout (the flow task is then still running, but will not start new rounds).
+bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning)
+{
+    *wasRunning = (xHandletask_autodoFlow != NULL);
+    if (!*wasRunning)
+    {
+        return true;
+    }
+
+    for (int waitedMs = 0;; waitedMs += 200)
+    {
+        // Ends the round loop after the current round, so the task reaches a safe point even with
+        // no delay between rounds (set again each time, as a running doInit sets it from the config).
+        // Also makes /flow_start and MQTT flow start answer "not active" instead of calling
+        // xTaskAbortDelay() on the deleted task.
+        autostartIsEnabled = false;
+
+        taskENTER_CRITICAL(&flowSafePointMux);
+        bool atSafePoint = flowTaskAtSafePoint;
+        if (atSafePoint)
+        {
+            flowTaskStopClaimed = true;
+        }
+        taskEXIT_CRITICAL(&flowSafePointMux);
+
+        if (atSafePoint)
+        {
+            vTaskDelete(xHandletask_autodoFlow);
+            xHandletask_autodoFlow = NULL;
+            return true;
+        }
+
+        if (waitedMs >= timeoutMs)
+        {
+            return false;
+        }
+        vTaskDelay(200 / portTICK_PERIOD_MS);
+    }
 }
 
 void doInit(void)
@@ -1652,7 +1730,9 @@ void task_autodoFlow(void *pvParameter)
         // #ifdef ENABLE_MQTT
         // MQTTPublish(mqttServer_getMainTopic() + "/" + "status", "Initialization (delayed)", false); // Right now, not possible -> MQTT Service is going to be started later
         // #endif //ENABLE_MQTT
+        flowEnterSafePoint();
         vTaskDelay(60 * 5000 / portTICK_PERIOD_MS); // Wait 5 minutes to give time to do an OTA update or fetch the log
+        flowLeaveSafePoint();
     }
 
     ESP_LOGD(TAG, "task_autodoFlow: start");
@@ -1741,10 +1821,13 @@ void task_autodoFlow(void *pvParameter)
         {
             const TickType_t xDelay = (auto_interval - fr_delta_ms) / portTICK_PERIOD_MS;
             ESP_LOGD(TAG, "Autoflow: sleep for: %ldms", (long)xDelay);
+            flowEnterSafePoint();
             vTaskDelay(xDelay);
+            flowLeaveSafePoint();
         }
     }
 
+    flowEnterSafePoint(); // Idle loop below holds nothing and is never left
     while (1)
     {
         // Keep flow task running to handle necessary sub tasks like reboot handler, etc..
