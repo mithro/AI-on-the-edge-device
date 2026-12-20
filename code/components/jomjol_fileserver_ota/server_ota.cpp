@@ -569,6 +569,12 @@ esp_err_t handler_ota_update(httpd_req_t *req)
         return ESP_OK;        
     }
 
+    if (_file_del && isWlanSecretFile(fn.c_str())) // WiFi settings (passwords) can't be deleted this way
+    {
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to delete wlan.ini");
+        return ESP_FAIL;
+    }
+
     if (_file_del)
     {
         ESP_LOGD(TAG, "Delete !! _file_del: %s", fn.c_str());
