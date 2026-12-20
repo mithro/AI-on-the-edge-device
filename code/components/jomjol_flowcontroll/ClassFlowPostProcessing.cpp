@@ -14,9 +14,13 @@
 #include "nvs.h"
 #include "../../include/defines.h"
 
+#include <cerrno>
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <unistd.h>
 #include <utility>
 
 static const char* TAG = "POSTPROC";
@@ -108,6 +112,7 @@ string ClassFlowPostProcessing::GetPreValue(std::string _number) {
 
 bool ClassFlowPostProcessing::SetPreValue(double _newvalue, string _numbers, bool _extern) {
     //ESP_LOGD(TAG, "SetPrevalue: %f, %s", zw, _numbers.c_str());
+    std::lock_guard<std::recursive_mutex> lock(PreValueMutex);   // called from HTTP/MQTT tasks
 
     for (int j = 0; j < NUMBERS.size(); ++j) {
         //ESP_LOGD(TAG, "Number %d, %s", j, NUMBERS[j]->name.c_str());
@@ -158,17 +163,91 @@ bool ClassFlowPostProcessing::SetPreValue(double _newvalue, string _numbers, boo
 // Each value is the same text as one prevalue.ini line: "<name>\t<timestamp>\t<value>".
 static const char *PREVALUE_NVS_NAMESPACE = "prevalue";
 
-// NVS keys are at most 15 characters, so the key is a hash of the number name; the full name
-// is stored in the value and checked on load.
-static std::string PreValueNvsKey(const std::string &_name) {
+// NVS keys are at most 15 characters. A number name of up to 14 printable characters is used
+// directly, as "n<name>". Longer names (or names with other characters) use "h<FNV-1a hash>";
+// the full name is stored in the value and checked on load, and when two names hash alike the
+// next key "h<hash>.<i>" is probed (bounded). The two prefixes keep the schemes apart.
+static const int PREVALUE_NVS_PROBES = 8;
+
+static bool PreValueNameIsKey(const std::string &_name) {
+    if (_name.empty() || _name.size() > 14) {
+        return false;
+    }
+    for (unsigned char c : _name) {
+        if (c < 0x21 || c > 0x7E) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::string PreValueNvsKeyProbe(const std::string &_name, int _probe) {
+    if (PreValueNameIsKey(_name)) {
+        return "n" + _name;
+    }
     uint32_t h = 2166136261u;   // FNV-1a
     for (unsigned char c : _name) {
         h ^= c;
         h *= 16777619u;
     }
     char key[16];
-    snprintf(key, sizeof(key), "p%08" PRIx32, h);
+    if (_probe == 0) {
+        snprintf(key, sizeof(key), "h%08" PRIx32, h);
+    }
+    else {
+        snprintf(key, sizeof(key), "h%08" PRIx32 ".%d", h, _probe);
+    }
     return std::string(key);
+}
+
+// Reads the entry stored under _key. Returns false if there is none (or it is unreadable).
+static bool PreValueNvsRead(nvs_handle_t _handle, const std::string &_key, std::string *_out) {
+    size_t len = 0;
+    if (nvs_get_str(_handle, _key.c_str(), NULL, &len) != ESP_OK || len == 0 || len > 256) {
+        return false;
+    }
+    char buf[257];
+    if (nvs_get_str(_handle, _key.c_str(), buf, &len) != ESP_OK) {
+        return false;
+    }
+    *_out = std::string(buf);
+    return true;
+}
+
+static std::string PreValueEntryName(const std::string &_entry) {
+    return trim(_entry.substr(0, _entry.find('\t')));
+}
+
+// Finds the key that holds _name's entry (stored in *_entry), or, with _forWrite, the first
+// free key in its probe sequence. Returns "" if there is none.
+static std::string PreValueNvsFindKey(nvs_handle_t _handle, const std::string &_name, bool _forWrite, std::string *_entry) {
+    int probes = PreValueNameIsKey(_name) ? 1 : PREVALUE_NVS_PROBES;
+    std::string freeKey;
+
+    for (int i = 0; i < probes; ++i) {
+        std::string key = PreValueNvsKeyProbe(_name, i);
+        std::string entry;
+
+        if (!PreValueNvsRead(_handle, key, &entry)) {
+            if (freeKey.empty()) {
+                freeKey = key;
+            }
+            continue;
+        }
+
+        if (PreValueEntryName(entry) == _name) {
+            if (_entry) {
+                *_entry = entry;
+            }
+            return key;
+        }
+
+        if (probes == 1) {
+            freeKey = key;   // own name key with a foreign entry: take it over
+        }
+    }
+
+    return _forWrite ? freeKey : std::string();
 }
 
 static time_t ParsePreValueTime(const std::string &_zwtime) {
@@ -215,29 +294,23 @@ int ClassFlowPostProcessing::LoadPreValueNVS(void) {
     int found = 0;
 
     for (int j = 0; j < NUMBERS.size(); ++j) {
-        std::string key = PreValueNvsKey(NUMBERS[j]->name);
-        size_t len = 0;
+        std::string entry;
+        std::string key = PreValueNvsFindKey(handle, NUMBERS[j]->name, false, &entry);
 
-        if (nvs_get_str(handle, key.c_str(), NULL, &len) != ESP_OK || len == 0 || len > 256) {
+        if (key.empty()) {
             continue;
         }
 
-        char buf[257];
+        std::vector<string> splitted = HelperZerlegeZeile(trim(entry), "\t");
 
-        if (nvs_get_str(handle, key.c_str(), buf, &len) != ESP_OK) {
-            continue;
-        }
-
-        std::vector<string> splitted = HelperZerlegeZeile(trim(std::string(buf)), "\t");
-
-        if ((splitted.size() < 3) || (trim(splitted[0]) != NUMBERS[j]->name)) {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "LoadPreValue: NVS entry " + key + " does not belong to " + NUMBERS[j]->name + ", ignored");
+        if (splitted.size() < 3) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "LoadPreValue: NVS entry " + key + " for " + NUMBERS[j]->name + " is malformed, ignored");
             continue;
         }
 
         std::string zwtime = trim(splitted[1]);
         std::string zwvalue = trim(splitted[2]);
-        ESP_LOGD(TAG, "Read PreValue from NVS: %s", buf);
+        ESP_LOGD(TAG, "Read PreValue from NVS: %s", entry.c_str());
         ApplyLoadedPreValue(j, zwtime, zwvalue);
 
         // Remember what is stored, so that unchanged values are not written again.
@@ -250,6 +323,8 @@ int ClassFlowPostProcessing::LoadPreValueNVS(void) {
 }
 
 bool ClassFlowPostProcessing::LoadPreValue(void) {
+    std::lock_guard<std::recursive_mutex> lock(PreValueMutex);
+
     UpdatePreValueINI = false;
     PreValueSaved.clear();
 
@@ -269,7 +344,21 @@ bool ClassFlowPostProcessing::LoadPreValue(void) {
     }
 
     UpdatePreValueINI = true;
-    SavePreValue();
+
+    if (SavePreValueLocked()) {
+        // Imported and committed: rename the ini, so that a later NVS erase (main.cpp erases
+        // NVS on ESP_ERR_NVS_NO_FREE_PAGES) does not import this stale value again.
+        std::string imported = FilePreValue + ".imported";
+        unlink(imported.c_str());
+
+        if (rename(FilePreValue.c_str(), imported.c_str()) == 0) {
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "LoadPreValue: import done, " + FilePreValue + " renamed to " + imported);
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "LoadPreValue: import done, but renaming " + FilePreValue + " failed: " + strerror(errno));
+        }
+    }
+
     return true;
 }
 
@@ -380,14 +469,22 @@ bool ClassFlowPostProcessing::LoadPreValueINI(void) {
 }
 
 void ClassFlowPostProcessing::SavePreValue() {
+    std::lock_guard<std::recursive_mutex> lock(PreValueMutex);
+    SavePreValueLocked();
+}
+
+// Caller holds PreValueMutex. Returns true if at least one entry was written and committed.
+bool ClassFlowPostProcessing::SavePreValueLocked(void) {
     // PreValues unchanged --> nothing to store
     if (!UpdatePreValueINI) {
-        return;
+        return false;
     }
 
     // An unchanged value only gets its stored timestamp refreshed this often, so that the
     // startup age check (PreValueAgeStartup) still works while the meter stands still,
-    // without an NVS write every round.
+    // without an NVS write every round. After a reboot the loaded time can therefore be up to
+    // a quarter of PreValueAgeStartup older than the last good reading: the effective startup
+    // window is 75-100% of the configured one (see STORAGE_DESIGN.md, "Settings partition").
     double refreshSeconds = PreValueAgeStartup * 60.0 / 4;
 
     if (refreshSeconds < 60) {
@@ -425,7 +522,14 @@ void ClassFlowPostProcessing::SavePreValue() {
         std::string _zw = NUMBERS[j]->name + "\t" + NUMBERS[j]->timeStamp + "\t" + value;
         ESP_LOGD(TAG, "Write PreValue to NVS: %s", _zw.c_str());
 
-        esp_err_t err = nvs_set_str(handle, PreValueNvsKey(NUMBERS[j]->name).c_str(), _zw.c_str());
+        std::string key = PreValueNvsFindKey(handle, NUMBERS[j]->name, true, NULL);
+
+        if (key.empty()) {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SavePreValue: no free NVS key for " + NUMBERS[j]->name + " (hash collisions)");
+            continue;
+        }
+
+        esp_err_t err = nvs_set_str(handle, key.c_str(), _zw.c_str());
 
         if (err == ESP_OK) {
             PreValueSaved[NUMBERS[j]->name] = std::make_pair(value, NUMBERS[j]->timeStampLastPreValue);
@@ -436,15 +540,22 @@ void ClassFlowPostProcessing::SavePreValue() {
         }
     }
 
+    bool committed = false;
+
     if (opened) {
-        if (written && (nvs_commit(handle) != ESP_OK)) {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SavePreValue: NVS commit failed");
+        if (written) {
+            committed = (nvs_commit(handle) == ESP_OK);
+
+            if (!committed) {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SavePreValue: NVS commit failed");
+            }
         }
 
         nvs_close(handle);
     }
 
     UpdatePreValueINI = false;
+    return committed;
 }
 
 ClassFlowPostProcessing::ClassFlowPostProcessing(std::vector<ClassFlow*>* lfc, ClassFlowCNNGeneral *_analog, ClassFlowCNNGeneral *_digit) {
@@ -908,6 +1019,9 @@ bool ClassFlowPostProcessing::doFlow(string zwtime) {
     zwtime = std::string(strftime_buf);
 
     ESP_LOGD(TAG, "Quantity NUMBERS: %d", NUMBERS.size());
+
+    // SetPreValue() may run in the HTTP/MQTT tasks: keep it out until this round is stored.
+    std::lock_guard<std::recursive_mutex> lock(PreValueMutex);
 
     for (int j = 0; j < NUMBERS.size(); ++j) {
         NUMBERS[j]->ReturnRawValue = "";

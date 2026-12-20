@@ -373,17 +373,37 @@ bool RenameFile(string from, string to)
 	}
 
 	// rename() cannot cross VFS mount points (e.g. the card and the /sdcard/config settings
-	// partition in flash): it fails with EXDEV. Copy and delete instead.
+	// partition in flash): it fails with EXDEV. Copy to "<to>.tmp" on the target file system,
+	// then rename that into place there, and only then remove the source. A failure at any
+	// step leaves the existing target (and the source) as they were.
 	if (errno == EXDEV)
 	{
 		ESP_LOGI(TAG, "RenameFile: %s -> %s crosses file systems, copying", from.c_str(), to.c_str());
-		unlink(to.c_str());
-		if (CopyFile(from, to))
+		string tmp = to + ".tmp";
+		unlink(tmp.c_str());
+		if (!CopyFile(from, tmp))
 		{
-			unlink(from.c_str());
-			return true;
+			ESP_LOGE(TAG, "RenameFile: copying %s to %s failed", from.c_str(), tmp.c_str());
+			return false;
 		}
-		return false;
+		// LittleFS replaces an existing target; FatFS refuses (EEXIST), so remove it there
+		// first (a short window without the target, on the card only).
+		if (rename(tmp.c_str(), to.c_str()) != 0)
+		{
+			unlink(to.c_str());
+			if (rename(tmp.c_str(), to.c_str()) != 0)
+			{
+				ESP_LOGE(TAG, "RenameFile: %s -> %s failed: %s", tmp.c_str(), to.c_str(), strerror(errno));
+				unlink(tmp.c_str());
+				return false;
+			}
+		}
+		if (unlink(from.c_str()) != 0)
+		{
+			ESP_LOGW(TAG, "RenameFile: %s copied to %s, but removing the source failed: %s",
+					 from.c_str(), to.c_str(), strerror(errno));
+		}
+		return true;
 	}
 
 	ESP_LOGE(TAG, "RenameFile: %s -> %s failed: %s", from.c_str(), to.c_str(), strerror(errno));

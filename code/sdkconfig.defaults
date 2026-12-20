@@ -88,6 +88,14 @@ CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_OFFSET=0x8000
 CONFIG_PARTITION_TABLE_MD5=y
 
+# LittleFS settings partition (STORAGE_DESIGN.md). Pin the on-disk version so a later
+# LittleFS update cannot write a version an older firmware fails to mount (the firmware never
+# formats a partition that holds a LittleFS superblock). Asserts off: a corrupt filesystem
+# returns an error instead of aborting, which would boot-loop the camera.
+CONFIG_LITTLEFS_MULTIVERSION=y
+CONFIG_LITTLEFS_DISK_VERSION_2_1=y
+# CONFIG_LITTLEFS_ASSERTS is not set
+
 CONFIG_ESP32_SPIRAM_SUPPORT=y
 
 CONFIG_SPIRAM_SIZE=-1

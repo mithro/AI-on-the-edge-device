@@ -9,6 +9,7 @@
 #include "ClassFlowDefineTypes.h"
 
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <ctime>
@@ -30,11 +31,17 @@ protected:
     // Last value text and timestamp stored in NVS per number name (avoids unchanged writes).
     std::map<std::string, std::pair<std::string, time_t>> PreValueSaved;
 
+    // SetPreValue() runs in the HTTP and MQTT tasks while the flow task may be in doFlow() or
+    // SavePreValue(): this guards NUMBERS' prevalue fields, PreValueSaved, UpdatePreValueINI
+    // and the NVS writes. Recursive, because SetPreValue() and doFlow() call SavePreValue().
+    std::recursive_mutex PreValueMutex;
+
     ClassFlowTakeImage *flowTakeImage;
 
     bool LoadPreValue(void);
     bool LoadPreValueINI(void);
     int LoadPreValueNVS(void);
+    bool SavePreValueLocked(void);
     void ApplyLoadedPreValue(int j, const std::string &_zwtime, const std::string &_zwvalue);
     string ShiftDecimal(string in, int _decShift);
 

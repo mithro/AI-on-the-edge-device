@@ -4,16 +4,19 @@
 
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <new>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include "esp_littlefs.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 
 #include "ClassLogFile.h"
 
@@ -38,6 +41,36 @@ static esp_err_t register_littlefs(bool format_if_failed)
     return esp_vfs_littlefs_register(&conf);
 }
 
+// LittleFS keeps its superblock in blocks 0 and 1; each holds the magic "littlefs" near the
+// start of the block (offset 8 in a compacted metadata block). Returns:
+//   1  a LittleFS superblock is present (a filesystem exists, even if it did not mount)
+//   0  no superblock: the partition is erased (all 0xFF) or holds foreign data, e.g. bytes of
+//      an old firmware image from the stock partition table, where ota_1 covered this range
+//  -1  the partition could not be read
+static int settings_superblock_state(void)
+{
+    const esp_partition_t *part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, STORAGE_SETTINGS_LABEL);
+    if (!part) {
+        return -1;
+    }
+    static const char MAGIC[] = "littlefs";
+    static const size_t BLOCK = 4096;
+    static const size_t SCAN = 64;   // the magic is at offset 8; allow some slack
+    uint8_t buf[SCAN];
+    for (size_t block = 0; block < 2 && (block + 1) * BLOCK <= part->size; ++block) {
+        if (esp_partition_read(part, block * BLOCK, buf, SCAN) != ESP_OK) {
+            return -1;
+        }
+        for (size_t i = 0; i + sizeof(MAGIC) - 1 <= SCAN; ++i) {
+            if (memcmp(buf + i, MAGIC, sizeof(MAGIC) - 1) == 0) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 bool settings_fs_init(void)
 {
     if (s_mounted) {
@@ -47,12 +80,28 @@ bool settings_fs_init(void)
     // First try without formatting, so that a format can be reported loudly.
     esp_err_t err = register_littlefs(false);
     if (err == ESP_FAIL) {
-        // ESP_FAIL is "mount failed": empty (new partition table) or corrupted filesystem.
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG,
-                            "Settings partition '" STORAGE_SETTINGS_LABEL "' failed to mount: "
-                            "FORMATTING IT NOW. All settings in flash are lost; they will be "
-                            "seeded again from the card (" STORAGE_SEED_DIR ") if present.");
-        err = register_littlefs(true);
+        // ESP_FAIL is "mount failed". Only format a partition that holds no LittleFS at all
+        // (new partition table: erased flash or stale bytes of an old firmware image). A
+        // filesystem that exists but does not mount (corruption, or a disk version written by
+        // a newer LittleFS) is left alone, so wlan.ini and config.ini are not wiped by mistake.
+        int sb = settings_superblock_state();
+        if (sb == 0) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG,
+                                "Settings partition '" STORAGE_SETTINGS_LABEL "' holds no LittleFS "
+                                "(new partition table?): formatting it. Settings will be seeded "
+                                "from the card (" STORAGE_SEED_DIR ") if present.");
+            err = register_littlefs(true);
+        } else {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG,
+                                std::string("Settings partition '" STORAGE_SETTINGS_LABEL "' ") +
+                                    (sb > 0 ? "has a LittleFS filesystem that does not mount "
+                                              "(corrupt, or written by a newer LittleFS)"
+                                            : "cannot be read") +
+                                    ": NOT formatting it, settings stay unavailable. To start "
+                                    "afresh, erase the partition over USB (see docs/FLASHING.md).");
+            s_mounted = false;
+            return false;
+        }
     }
 
     if (err != ESP_OK) {
@@ -276,8 +325,67 @@ static bool copy_config_ini(const std::string &from, const std::string &to)
     return true;
 }
 
-// Copy every file under from_dir into to_dir, recursively. config.ini at the top level is
-// skipped here and copied last by the caller.
+static bool is_model_file(const std::string &name)
+{
+    size_t dot = name.find_last_of('.');
+    if (dot == std::string::npos) {
+        return false;
+    }
+    std::string ext = name.substr(dot + 1);
+    for (char &c : ext) {
+        c = (char)tolower((unsigned char)c);
+    }
+    return ext == "tfl" || ext == "tflite";
+}
+
+// What a seed would copy: models (*.tfl, *.tflite) are not copied, because config.ini's Model
+// lines are rewritten to /ro/models and the models stay on the card.
+struct SeedPlan {
+    int files = 0;
+    int dirs = 0;
+    int models_skipped = 0;
+    size_t bytes = 0;
+    size_t flash_needed = 0;   // conservative estimate of LittleFS space used by the copy
+};
+
+static const size_t LFS_BLOCK = 4096;
+
+static void plan_tree(const std::string &from_dir, SeedPlan *plan)
+{
+    DIR *dir = opendir(from_dir.c_str());
+    if (!dir) {
+        return;
+    }
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != nullptr) {
+        std::string name = ent->d_name;
+        if (name == "." || name == "..") {
+            continue;
+        }
+        std::string src = from_dir + "/" + name;
+        struct stat st;
+        if (stat(src.c_str(), &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            ++plan->dirs;
+            plan->flash_needed += 2 * LFS_BLOCK;   // a directory's metadata pair
+            plan_tree(src, plan);
+        } else if (is_model_file(name)) {
+            ++plan->models_skipped;
+        } else {
+            ++plan->files;
+            plan->bytes += (size_t)st.st_size;
+            // Round each file up to whole blocks, plus one block of metadata/slack per file.
+            plan->flash_needed += ((size_t)st.st_size + LFS_BLOCK - 1) / LFS_BLOCK * LFS_BLOCK +
+                                  LFS_BLOCK;
+        }
+    }
+    closedir(dir);
+}
+
+// Copy every file under from_dir into to_dir, recursively, skipping models. config.ini at the
+// top level is skipped here and copied last by the caller.
 static int copy_tree(const std::string &from_dir, const std::string &to_dir, bool top,
                      bool *all_ok)
 {
@@ -305,6 +413,8 @@ static int copy_tree(const std::string &from_dir, const std::string &to_dir, boo
             } else {
                 *all_ok = false;
             }
+        } else if (is_model_file(name)) {
+            continue;   // models are used from /ro/models on the card
         } else if (copy_file(src, dst)) {
             ++count;
         } else {
@@ -318,6 +428,42 @@ static int copy_tree(const std::string &from_dir, const std::string &to_dir, boo
 // ---------------------------------------------------------------------------
 // Seeding
 
+// A failed seed leaves this marker, so that it is not retried on every boot (each retry would
+// rewrite up to the whole settings partition). It records which seed failed (file count and
+// size) and how many attempts were made; a different seed on the card is tried afresh.
+static const char SEED_MARKER[] = STORAGE_SETTINGS_MOUNT "/seed_failed.txt";
+static const int SEED_MAX_ATTEMPTS = 2;   // one retry, e.g. after a power cut mid-copy
+
+static int read_seed_marker(const std::string &signature)
+{
+    FILE *f = fopen(SEED_MARKER, "r");
+    if (!f) {
+        return 0;
+    }
+    char line[128] = {};
+    int attempts = 0;
+    if (fgets(line, sizeof(line), f)) {
+        char sig[96] = {};
+        if (sscanf(line, "sig=%95s attempts=%d", sig, &attempts) != 2 || signature != sig) {
+            attempts = 0;   // another seed: try it
+        }
+    }
+    fclose(f);
+    return attempts;
+}
+
+static void write_seed_marker(const std::string &signature, int attempts)
+{
+    FILE *f = fopen(SEED_MARKER, "w");
+    if (!f) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Seed: cannot write " + std::string(SEED_MARKER));
+        return;
+    }
+    fprintf(f, "sig=%s attempts=%d\n", signature.c_str(), attempts);
+    fprintf(f, "# Settings seeding from " STORAGE_SEED_DIR " failed. Delete this file to retry.\n");
+    fclose(f);
+}
+
 void settings_fs_seed_from_card(void)
 {
     if (!s_mounted) {
@@ -326,17 +472,67 @@ void settings_fs_seed_from_card(void)
     }
     const std::string config_ini = std::string(STORAGE_SETTINGS_MOUNT) + "/config.ini";
     if (path_exists(config_ini)) {
+        if (path_exists(SEED_MARKER)) {
+            unlink(SEED_MARKER);   // configured since (e.g. config.ini uploaded by hand)
+        }
         return;   // already seeded (or configured by the user)
     }
     if (!is_dir(STORAGE_SEED_DIR)) {
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG,
-                            "No " + config_ini + " and no seed directory " STORAGE_SEED_DIR
-                            " on the card: device runs unconfigured");
+        LogFile.WriteToFile(
+            ESP_LOG_ERROR, TAG,
+            "No " + config_ini + " in flash and no seed directory " STORAGE_SEED_DIR
+            " on the card: the device runs UNCONFIGURED (API and camera still work). A card "
+            "used with stock firmware keeps its settings in a FAT config/ folder, which this "
+            "firmware does not read: re-prepare the card with tools/sdcard/prepare_sdcard.py "
+            "(it copies an old card's config/ into config_seed/), or upload config.ini. See "
+            "docs/FLASHING.md.");
+        return;
+    }
+
+    SeedPlan plan;
+    plan_tree(STORAGE_SEED_DIR, &plan);
+    const std::string signature =
+        std::to_string(plan.files) + "/" + std::to_string(plan.bytes);
+
+    int attempts = read_seed_marker(signature);
+    if (attempts >= SEED_MAX_ATTEMPTS) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG,
+                            "Seed: skipped, " + std::to_string(attempts) +
+                                " earlier attempt(s) with this seed failed. Fix the card's " STORAGE_SEED_DIR
+                                " or delete " + std::string(SEED_MARKER) + " to retry.");
+        return;
+    }
+
+    size_t total = 0, used = 0;
+    if (esp_littlefs_info(STORAGE_SETTINGS_LABEL, &total, &used) != ESP_OK) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Seed: cannot read settings partition usage, skipped");
+        return;
+    }
+    size_t free_bytes = total > used ? total - used : 0;
+    const size_t reserve = 4 * LFS_BLOCK;   // room for config.ini edits and LittleFS itself
+    if (plan.flash_needed + reserve > free_bytes) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG,
+                            "Seed: " STORAGE_SEED_DIR " needs about " +
+                                std::to_string((plan.flash_needed + reserve) / 1024) + " KiB, only " +
+                                std::to_string(free_bytes / 1024) +
+                                " KiB free in the settings partition: nothing copied. Remove "
+                                "files from the seed (e.g. old reference images) and retry.");
+        write_seed_marker(signature, SEED_MAX_ATTEMPTS);
         return;
     }
 
     LogFile.WriteToFile(ESP_LOG_WARN, TAG,
-                        "No " + config_ini + ": seeding settings from " STORAGE_SEED_DIR);
+                        "No " + config_ini + ": seeding settings from " STORAGE_SEED_DIR " (" +
+                            std::to_string(plan.files) + " file(s), " +
+                            std::to_string(plan.bytes / 1024) + " KiB)");
+    if (plan.models_skipped > 0) {
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG,
+                            "Seed: " + std::to_string(plan.models_skipped) +
+                                " model file(s) not copied; models are read from " STORAGE_MODELS_DIR);
+    }
+    // Written before copying, so that a crash or power cut mid-copy counts as an attempt.
+    write_seed_marker(signature, attempts + 1);
+
     bool all_ok = true;
     int files = copy_tree(STORAGE_SEED_DIR, STORAGE_SETTINGS_MOUNT, true, &all_ok);
 
@@ -348,12 +544,17 @@ void settings_fs_seed_from_card(void)
             all_ok = false;
         }
     } else {
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Seed: " + seed_ini + " missing");
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Seed: " + seed_ini + " missing");
+        all_ok = false;
     }
 
+    if (all_ok) {
+        unlink(SEED_MARKER);
+    }
     LogFile.WriteToFile(all_ok ? ESP_LOG_INFO : ESP_LOG_ERROR, TAG,
                         "Seed: " + std::to_string(files) + " file(s) copied" +
-                            (all_ok ? "" : ", with errors (see above)"));
+                            (all_ok ? "" : ", with errors (see above); not retried more than " +
+                                               std::to_string(SEED_MAX_ATTEMPTS) + " times"));
 }
 
 // ---------------------------------------------------------------------------
@@ -380,10 +581,9 @@ std::string settings_fs_resolve_model(const std::string &configured_path)
     if (!base.empty()) {
         std::string fallback = std::string(STORAGE_MODELS_DIR) + "/" + base;
         if (fallback != full && path_exists(fallback)) {
-            // Warn once per configured path; this runs every round.
-            static std::string warned_for;
-            if (warned_for != full) {
-                warned_for = full;
+            // Warn once per configured path; this runs every round, for every model.
+            static std::set<std::string> warned_for;
+            if (warned_for.insert(full).second) {
                 LogFile.WriteToFile(ESP_LOG_WARN, TAG,
                                     "Model " + full + " not found, using " + fallback +
                                         " (update Model in config.ini)");
