@@ -96,15 +96,26 @@ static const char *TAG = "MAIN";
 
 #define MOUNT_POINT "/sdcard"
 
+static esp_err_t nvsInitStatus = ESP_OK; // Logged to the log file later in app_main (the log file is not available yet here)
+
 bool Init_NVS_SDCard()
 {
     esp_err_t ret = nvs_flash_init();
-	
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
+
+    // NVS unusable (no free pages, new version, corrupted, ...): erase it and try again. The WiFi driver needs NVS.
+    // Skip the retry if there is no NVS partition at all or memory ran out (erasing cannot help).
+    if (ret != ESP_OK && ret != ESP_ERR_NOT_FOUND && ret != ESP_ERR_NVS_PART_NOT_FOUND && ret != ESP_ERR_NO_MEM) {
+        ESP_LOGW(TAG, "NVS init failed (%s), erasing NVS and retrying", esp_err_to_name(ret));
+        esp_err_t eraseRet = nvs_flash_erase();
+        if (eraseRet == ESP_OK) {
+            ret = nvs_flash_init();
+        }
+        else {
+            ESP_LOGE(TAG, "NVS erase failed (%s)", esp_err_to_name(eraseRet));
+        }
     }
 
+    nvsInitStatus = ret;
     if (ret != ESP_OK) {
         ESP_LOGE(TAG, "NVS init failed (%s)", esp_err_to_name(ret));
     }
@@ -197,15 +208,15 @@ bool Init_NVS_SDCard()
     if (ret != ESP_OK) {
         if (ret == ESP_FAIL) {
             ESP_LOGE(TAG, "Failed to mount FAT filesystem on SD card. Check SD card filesystem (only FAT supported) or try another card");
-            StatusLED(SDCARD_INIT, 1, true);
+            StatusLED(SDCARD_INIT, 1, false); // Finite: boot continues without SD card, later codes (WiFi, AP) must still show
         } 
         else if (ret == 263) { // Error code: 0x107 --> usually: SD not found
             ESP_LOGE(TAG, "SD card init failed. Check if SD card is properly inserted into SD card slot or try another card");
-            StatusLED(SDCARD_INIT, 2, true);
+            StatusLED(SDCARD_INIT, 2, false);
         }
         else {
             ESP_LOGE(TAG, "SD card init failed. Check error code or try another card");
-            StatusLED(SDCARD_INIT, 3, true);
+            StatusLED(SDCARD_INIT, 3, false);
         }
         return false;
     }
@@ -264,26 +275,35 @@ extern "C" void app_main(void)
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "==================== Start ======================");
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "=================================================");
 
+    if (nvsInitStatus != ESP_OK) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("NVS init failed (") + esp_err_to_name(nvsInitStatus) + "): WiFi init will most likely fail");
+    }
+
     // SD card: basic R/W check (skipped without SD card)
     // ********************************************
     int iSDCardStatus = bSDCardMissing ? 0 : SDCardCheckRW();
-    if (iSDCardStatus < 0) {
+    if (!bSDCardMissing && iSDCardStatus < 0) { // SDCARD_MISSING already says it all: never also set SDCARD_CHECK_BAD
+        // Finite blink: boot continues (WiFi + API), later codes (WiFi, AP) must still show
         if (iSDCardStatus <= -1 && iSDCardStatus >= -2) { // write error
-            StatusLED(SDCARD_CHECK, 1, true);
+            StatusLED(SDCARD_CHECK, 1, false);
         }
         else if (iSDCardStatus <= -3 && iSDCardStatus >= -5) { // read error
-            StatusLED(SDCARD_CHECK, 2, true);
+            StatusLED(SDCARD_CHECK, 2, false);
         }
         else if (iSDCardStatus == -6) { // delete error
-            StatusLED(SDCARD_CHECK, 3, true);
+            StatusLED(SDCARD_CHECK, 3, false);
         }
         setSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD); // reduced web interface going to be loaded
     }
 
+    // A card that mounts but fails the R/W check (e.g. a dying card) is treated like a missing card
+    // for the card-only boot steps below: no writes to it, no update from it, no AP because of it
+    bool bSDCardUsable = !bSDCardMissing && (iSDCardStatus >= 0);
+
     // SD card: Create further mandatory directories (if not already existing)
     // Correct creation of these folders will be checked with function "SDCardCheckFolderFilePresence"
     // ********************************************
-    if (!bSDCardMissing) {
+    if (bSDCardUsable) {
         MakeDir("/sdcard/firmware");         // mandatory for OTA firmware update
         MakeDir("/sdcard/img_tmp");          // mandatory for setting up alignment marks
         MakeDir("/sdcard/demo");             // mandatory for demo mode
@@ -294,7 +314,7 @@ extern "C" void app_main(void)
     // CheckOTAUpdate does not use the SD card (it marks a freshly flashed firmware as valid), so it always runs
     // ********************************************
     CheckOTAUpdate();
-    if (!bSDCardMissing) {
+    if (bSDCardUsable) {
         CheckUpdate(); // update.txt / zip update from SD card
     }
 
@@ -410,17 +430,20 @@ extern "C" void app_main(void)
 
     // Start SoftAP for initial remote setup
     // Note: Start AP if no wlan.ini and/or config.ini available, e.g. SD card empty; function does not exit anymore until reboot
-    // Without SD card a missing config.ini is expected: only start the AP if there are no WiFi settings either
+    // Without a usable SD card a missing config.ini is expected: only start the AP if there are no WiFi settings at all
+    // (no wlan.ini in flash or on the card, nothing stored by the WiFi driver). CheckStartAPMode then does not require
+    // config.ini either (see SYSTEM_STATUS_SDCARD_MISSING / SYSTEM_STATUS_SDCARD_CHECK_BAD there).
     // ********************************************
     #ifdef ENABLE_SOFTAP
-        if (!bSDCardMissing || !FileExists(WLAN_CONFIG_FILE)) {
+        if (bSDCardUsable ||
+            !(FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE_CARD) || WlanDriverStaConfigStored())) {
             CheckStartAPMode();
         }
     #endif
 
     // SD card: Check presence of some mandatory folders / files
     // ********************************************
-    if (!bSDCardMissing && !SDCardCheckFolderFilePresence()) {
+    if (bSDCardUsable && !SDCardCheckFolderFilePresence()) {
         StatusLED(SDCARD_CHECK, 4, true);
         setSystemStatusFlag(SYSTEM_STATUS_FOLDER_CHECK_BAD); // reduced web interface going to be loaded
     }
@@ -436,10 +459,10 @@ extern "C" void app_main(void)
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, versionFormated);
 
     // Web UI version file lives on the SD card: skip the checks without card
-    if (!bSDCardMissing && (getHTMLcommit().substr(0, 7) == "?"))
+    if (bSDCardUsable && (getHTMLcommit().substr(0, 7) == "?"))
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("Failed to read file html/version.txt to parse Web UI version"));
  
-    if (!bSDCardMissing && (getHTMLcommit().substr(0, 7) != std::string(GIT_REV).substr(0, 7))) { // Compare the first 7 characters of both hashes
+    if (bSDCardUsable && (getHTMLcommit().substr(0, 7) != std::string(GIT_REV).substr(0, 7))) { // Compare the first 7 characters of both hashes
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Web UI version (" + getHTMLcommit() + ") does not match firmware version (" + std::string(GIT_REV) + ")");
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Recommendation: Repeat installation using AI-on-the-edge-device__update__*.zip");    
     }
@@ -589,6 +612,10 @@ extern "C" void app_main(void)
         #ifdef ENABLE_MQTT
             MQTTStartWithoutFlow(); // The flow normally owns MQTT: start it from config.ini so Home Assistant sees the state
         #endif //ENABLE_MQTT
+        // TODO(fork): /capture, /capture_with_flashlight, /stream and /img_tmp/raw.jpg use the built-in camera defaults here
+        // (VGA, quality 12, LED intensity 4096): the [TakeImage] camera settings are only applied by ClassFlowTakeImage::ReadParameter,
+        // which also allocates the raw image buffer and may switch to demo mode from card files. Applying them without the flow
+        // (when config.ini is readable) needs that parsing split out of ClassFlowTakeImage. See docs-fork/wifi-in-flash.md.
     }
 }
 

@@ -210,45 +210,46 @@ bool setupTime() {
     ConfigFile configFile = ConfigFile(CONFIG_FILE); 
 
     if (!configFile.ConfigFileExists()){
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No ConfigFile defined - exit setupTime()!");
-        return false;
+        // E.g. no SD card: still start NTP, with the default time server and time zone (set below)
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No ConfigFile defined - using default time server and time zone");
     }
+    else {
+        std::vector<std::string> splitted;
+        std::string line = "";
+        bool disabledLine = false;
+        bool eof = false;
 
-    std::vector<std::string> splitted;
-    std::string line = "";
-    bool disabledLine = false;
-    bool eof = false;
-
-    /* Load config from config file */
-    while ((!configFile.GetNextParagraph(line, disabledLine, eof) || 
-            (line.compare("[System]") != 0)) && !eof) {}
-    if (eof) {
-        return false;
-    }
-
-    if (disabledLine) {
-        return false;
-    }
-
-    while (configFile.getNextLine(&line, disabledLine, eof) && 
-            !configFile.isNewParagraph(line)) {
-        splitted = ZerlegeZeile(line, "=");
-
-        if (toUpper(splitted[0]) == "TIMEZONE") {
-            if (splitted.size() <= 1) { // parameter part is empty
-                timeZone = "";
-            }
-            else {
-                timeZone = splitted[1];
-            }
+        /* Load config from config file */
+        while ((!configFile.GetNextParagraph(line, disabledLine, eof) || 
+                (line.compare("[System]") != 0)) && !eof) {}
+        if (eof) {
+            return false;
         }
 
-        if (toUpper(splitted[0]) == "TIMESERVER") {
-            if (splitted.size() <= 1) { // Key has no value => we use this to show it as disabled
-                timeServer = "";
+        if (disabledLine) {
+            return false;
+        }
+
+        while (configFile.getNextLine(&line, disabledLine, eof) && 
+                !configFile.isNewParagraph(line)) {
+            splitted = ZerlegeZeile(line, "=");
+
+            if (toUpper(splitted[0]) == "TIMEZONE") {
+                if (splitted.size() <= 1) { // parameter part is empty
+                    timeZone = "";
+                }
+                else {
+                    timeZone = splitted[1];
+                }
             }
-            else {
-                timeServer = splitted[1];
+
+            if (toUpper(splitted[0]) == "TIMESERVER") {
+                if (splitted.size() <= 1) { // Key has no value => we use this to show it as disabled
+                    timeServer = "";
+                }
+                else {
+                    timeServer = splitted[1];
+                }
             }
         }
     }

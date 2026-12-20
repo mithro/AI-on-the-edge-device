@@ -270,11 +270,19 @@ esp_err_t hello_main_handler(httpd_req_t *req)
                 message += "<br><b>SD card missing or unreadable</b> (API endpoints still work)<br>";
             }
 
-            message += "<br>Please check logs with log viewer and/or <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
-            message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
-            message += "&nbsp;<button onclick=\"window.open('/ota_page.html');\">OTA Update</button>";
-            message += "&nbsp;<button onclick=\"window.open('/log.html');\">Log Viewer</button>";
-            message += "&nbsp;<button onclick=\"window.open('/info.html');\">Show System Info</button>";
+            if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
+                // Log viewer, system info and OTA pages live on the SD card: only offer what works without it
+                message += "<br>Please check <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
+                message += "<br>Firmware update without SD card: POST the firmware .bin to /ota_direct, e.g. curl --data-binary @firmware.bin http://&lt;host&gt;/ota_direct";
+                message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
+            }
+            else {
+                message += "<br>Please check logs with log viewer and/or <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
+                message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
+                message += "&nbsp;<button onclick=\"window.open('/ota_page.html');\">OTA Update</button>";
+                message += "&nbsp;<button onclick=\"window.open('/log.html');\">Log Viewer</button>";
+                message += "&nbsp;<button onclick=\"window.open('/info.html');\">Show System Info</button>";
+            }
             httpd_resp_send(req, message.c_str(), message.length());
             return ESP_OK;
         }

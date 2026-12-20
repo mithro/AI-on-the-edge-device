@@ -681,7 +681,19 @@ int ClassFlowControll::CleanTempFolder() {
 
 esp_err_t ClassFlowControll::SendRawJPG(httpd_req_t *req)
 {
-    return flowtakeimage != NULL ? flowtakeimage->SendRawJPG(req) : ESP_FAIL;
+    if (flowtakeimage != NULL) {
+        return flowtakeimage->SendRawJPG(req);
+    }
+
+    // No flow (e.g. booted without SD card, or flow not initialised yet): plain camera capture
+    // with the current camera settings, like /capture. Handled here and not in the caller, because
+    // the caller cannot tell "no flow" from "capture failed and an error reply was already sent".
+    if (!Camera.getCameraInitSuccessful()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_sendstr(req, "Camera not initialized: /img_tmp/raw.jpg not available");
+        return ESP_OK;
+    }
+    return Camera.CaptureToHTTP(req);
 }
 
 esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
@@ -927,12 +939,12 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
 
 string ClassFlowControll::getNumbersName()
 {
-    return flowpostprocessing->getNumbersName();
+    return flowpostprocessing ? flowpostprocessing->getNumbersName() : ""; // NULL until the flow is initialised (never without SD card)
 }
 
 string ClassFlowControll::getJSON()
 {
-    return flowpostprocessing->GetJSON();
+    return flowpostprocessing ? flowpostprocessing->GetJSON() : "";
 }
 
 /** 
@@ -940,5 +952,6 @@ string ClassFlowControll::getJSON()
  **/
 const std::vector<NumberPost*> &ClassFlowControll::getNumbers()
 {
-    return *flowpostprocessing->GetNumbers();
+    static const std::vector<NumberPost*> noNumbers;
+    return flowpostprocessing ? *flowpostprocessing->GetNumbers() : noNumbers;
 }
