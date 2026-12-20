@@ -27,6 +27,7 @@
 #include "sd_partitions.h"
 #include "settings_fs.h"
 #include "storage_paths.h"
+#include "storage_service.h"
 
 httpd_handle_t server = NULL;   
 std::string starttime = "";
@@ -494,7 +495,8 @@ esp_err_t storage_api_handler(httpd_req_t *req)
     }
     out += "]";
 
-    out += ",\"writers\":{}";   // filled in by the preallocated-writer integration (WP-F)
+    out += ",\"writers\":";
+    storage_service_stats_json(out);   // preallocated text logs and image stores
     out += "}";
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -569,7 +571,11 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    config.max_uri_handlers = 50; // 43 registered now (incl. /api/v1/storage, /api/v1/log/recent), room for /api/v1/log and /api/v1/image. Make sure this fits all URI handlers. Memory usage in bytes: 6*max_uri_handlers
+    // 44 handlers are registered today with ENABLE_MQTT: camera 5, main flow 20, file server 7,
+    // OTA 2, MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent, /api/v1/log/stats) and server_main 6
+    // (incl. /api/v1/storage and the "/*" catch-all). Planned next: /api/v1/log, /api/v1/image,
+    // /api/v1/images (47). 52 leaves 5 spare. Memory usage in bytes: about 6 * max_uri_handlers.
+    config.max_uri_handlers = 52;
     config.max_resp_headers = 8;                        
     config.backlog_conn = 5;                        
     config.lru_purge_enable = true; // this cuts old connections if new ones are needed.               

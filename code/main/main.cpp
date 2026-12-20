@@ -15,6 +15,7 @@
 #include "sd_partitions.h"
 #include "settings_fs.h"
 #include "storage_paths.h"
+#include "storage_service.h"
 ///////////////////////////////
 
 #include "ClassLogFile.h"
@@ -235,6 +236,11 @@ extern "C" void app_main(void)
     if (settings_fs_mounted()) {
         Init_Syslog_From_Config(); // remote syslog with or without a card
     }
+
+    // Preallocated text logs and image stores on card partitions 2 and 3 (manifests), plus
+    // their tick task. With no card or a failed card every storage_* call is a cheap no-op.
+    // ********************************************
+    storage_service_init();
 
     // SD card: Create log directories (if not already existing; partition 2)
     // ********************************************

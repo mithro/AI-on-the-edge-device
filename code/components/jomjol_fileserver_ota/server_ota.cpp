@@ -46,6 +46,7 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 #include "storage_paths.h"
 #include "esp_littlefs.h"
 #include "settings_fs.h"
+#include "storage_service.h"
 #include <unistd.h>
 #include "../../include/defines.h"
 
@@ -673,6 +674,7 @@ void task_reboot(void *DeleteMainFlow)
     WIFIDestroy();
 
     vTaskDelay(3000 / portTICK_PERIOD_MS);
+    storage_service_flush_all(); // write the text logs' RAM blocks (last lines before the reboot)
     esp_restart();      // Reset type: CPU reset (Reset both CPUs)
 
     vTaskDelay(5000 / portTICK_PERIOD_MS);
@@ -708,6 +710,7 @@ void doRebootOTA()
 
     MarkPlannedReboot(); // an OTA reboot is planned too (upstream never marked it)
     vTaskDelay(5000 / portTICK_PERIOD_MS);
+    storage_service_flush_all(); // write the text logs' RAM blocks (last lines before the reboot)
     esp_restart();      // Reset type: CPU reset (Reset both CPUs)
 
     vTaskDelay(5000 / portTICK_PERIOD_MS);

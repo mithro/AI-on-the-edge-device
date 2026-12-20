@@ -267,6 +267,16 @@ New component `code/components/jomjol_storage/`:
 - `prealloc_text.{h,cpp}`, `prealloc_image.{h,cpp}`, `block_device.h` (WP-C: writers, written
   against an abstract block device so they build and test on the host)
 - `test/host/` (WP-C: host unit tests, g++ -std=c++17, fake block device)
+- `storage_service.{h,cpp}` (integration glue): at boot reads both manifests, makes one
+  PreallocTextLog per text kind and one PreallocImageStore per image kind (index = text kind
+  `images`), serialises every call with one recursive mutex, runs a low-priority tick task
+  (every 5 s: tick() for block flush and pre-midnight clearing, begin() for the image rings once
+  the clock is set) and flushes before planned reboots and OTA restarts. Its thread-safe C-style
+  API (`storage_text_append`, `storage_text_read_chunk`, `storage_image_save`,
+  `storage_image_find`, `storage_image_read`, `storage_day_*`, `storage_service_stats_json`) is
+  what ClassLogFile, the data CSV writer, image saving and the /api/v1 handlers use; every call
+  is a cheap no-op returning false with no card or a failed card. The stats fill the `writers`
+  object of `GET /api/v1/storage`.
 
 New component `code/components/jomjol_syslog/` (WP-E).
 Host tools in `tools/sdcard/` (WP-D): `prepare_sdcard.py`, `read_card.py`, tests.
