@@ -46,6 +46,8 @@ extern "C" {
 #include "miniz.h"
 #include "basic_auth.h"
 #include "sd_partitions.h"
+#include "settings_fs.h"
+#include "storage_paths.h"
 
 static const char *TAG = "OTA FILE";
 
@@ -130,9 +132,10 @@ esp_err_t get_tflite_file_handler(httpd_req_t *req)
 {
     // Models are in the settings partition (/config, uploads) and on the card's read only
     // partition (/ro/models). Paths are returned relative to /sdcard, as config.ini uses them.
+    // The relative names are the absolute paths minus the leading "/sdcard".
     static const char *const dirs[][2] = {
-        {"/sdcard/config", "/config/"},
-        {"/sdcard/ro/models", "/ro/models/"},
+        {STORAGE_SETTINGS_MOUNT, STORAGE_SETTINGS_MOUNT + sizeof(STORAGE_LOG_MOUNT) - 1},
+        {STORAGE_MODELS_DIR, STORAGE_MODELS_DIR + sizeof(STORAGE_LOG_MOUNT) - 1},
     };
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -166,7 +169,7 @@ esp_err_t get_tflite_file_handler(httpd_req_t *req)
 
             if ((_fileext == "tfl") || (_fileext == "tflite"))
             {
-                _filename = std::string(d[1]) + _filename + "\t";
+                _filename = std::string(d[1]) + "/" + _filename + "\t";
                 httpd_resp_sendstr_chunk(req, _filename.c_str());
             }
         }
@@ -175,6 +178,57 @@ esp_err_t get_tflite_file_handler(httpd_req_t *req)
 
     httpd_resp_sendstr_chunk(req, NULL);
     return ESP_OK;
+}
+
+/* One row of the file server listing. */
+static void send_dir_row(httpd_req_t *req, const char *uripath, const char *name, bool is_dir,
+                         const char *entrytype, const char *entrysize, bool deletable)
+{
+    httpd_resp_sendstr_chunk(req, "<tr><td><a href=\"");
+    httpd_resp_sendstr_chunk(req, "/fileserver");
+    httpd_resp_sendstr_chunk(req, uripath);
+    httpd_resp_sendstr_chunk(req, name);
+    if (is_dir) {
+        httpd_resp_sendstr_chunk(req, "/");
+    }
+    httpd_resp_sendstr_chunk(req, "\">");
+    httpd_resp_sendstr_chunk(req, name);
+    httpd_resp_sendstr_chunk(req, "</a></td><td>");
+    httpd_resp_sendstr_chunk(req, entrytype);
+    httpd_resp_sendstr_chunk(req, "</td><td>");
+    httpd_resp_sendstr_chunk(req, entrysize);
+    if (deletable) {
+        httpd_resp_sendstr_chunk(req, "</td><td>");
+        httpd_resp_sendstr_chunk(req, "<form method=\"post\" action=\"/delete");
+        httpd_resp_sendstr_chunk(req, uripath);
+        httpd_resp_sendstr_chunk(req, name);
+        httpd_resp_sendstr_chunk(req, "\"><button type=\"submit\">Delete</button></form>");
+    }
+    httpd_resp_sendstr_chunk(req, "</td></tr>\n");
+}
+
+/* File systems mounted below the file server root (/sdcard is card partition 2). readdir()
+ * on partition 2 does not show them, so the root listing adds them as directories. */
+struct sub_mount_t {
+    const char *name;   // directory name below /sdcard
+    bool (*mounted)(void);
+};
+static bool sub_mount_ro(void) { return sd_partitions_is_mounted(STORAGE_PART_RO); }
+static bool sub_mount_img(void) { return sd_partitions_is_mounted(STORAGE_PART_IMG); }
+static const sub_mount_t s_sub_mounts[] = {
+    {STORAGE_SETTINGS_MOUNT + sizeof(STORAGE_LOG_MOUNT), settings_fs_mounted},   // "config" (LittleFS, flash)
+    {STORAGE_RO_MOUNT + sizeof(STORAGE_LOG_MOUNT), sub_mount_ro},                // "ro" (card partition 1)
+    {STORAGE_IMG_MOUNT + sizeof(STORAGE_LOG_MOUNT), sub_mount_img},              // "img" (card partition 3)
+};
+
+static bool is_sub_mount_name(const char *name)
+{
+    for (const auto &m : s_sub_mounts) {
+        if (strcmp(m.name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /* Send HTTP response with a run-time generated html consisting of
@@ -200,7 +254,20 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
         dirpath_corrected[strlen(dirpath_corrected) - 1] = '\0';
     }
 
-    DIR *pdir = opendir(dirpath_corrected);
+    // The root "/sdcard/" lists card partition 2 plus the file systems mounted below it.
+    // It is listed even when partition 2 is missing, as long as one of those is mounted.
+    const bool is_root = strlen(dirpath) == strlen(server_data->base_path) + 1;
+    bool any_sub_mount = false;
+    if (is_root) {
+        for (const auto &m : s_sub_mounts) {
+            any_sub_mount = any_sub_mount || m.mounted();
+        }
+    }
+
+    DIR *pdir = NULL;
+    if (!is_root || sd_partitions_is_mounted(STORAGE_PART_LOG)) {
+        pdir = opendir(dirpath_corrected);
+    }
 
     const size_t dirpath_len = strlen(dirpath);
     ESP_LOGD(TAG, "Dirpath: <%s>, Pathlength: %d", dirpath, dirpath_len);
@@ -209,7 +276,10 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
     strlcpy(entrypath, dirpath, sizeof(entrypath));
     ESP_LOGD(TAG, "entrypath: <%s>", entrypath);
 
-    if (!pdir) {
+    if (!pdir && !any_sub_mount && is_root && !sd_partitions_is_mounted(STORAGE_PART_LOG)) {
+        return send_storage_unavailable_page(req);   // nothing at all to list
+    }
+    if (!pdir && !any_sub_mount) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to stat dir: " + std::string(dirpath) + "!");
         // Respond with 404 Not Found
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, get404());
@@ -261,64 +331,53 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
     httpd_resp_sendstr_chunk(req, "</thead><tbody>\n");
 
-    // Iterate over all files / folders and fetch their names and sizes
-    while ((entry = readdir(pdir)) != NULL) {
-        // wlan.ini soll nicht angezeigt werden!
-        if (strcmp("wlan.ini", entry->d_name) != 0) {
-            entrytype = (entry->d_type == DT_DIR ? "directory" : "file");
-
-            strlcpy(entrypath + dirpath_len, entry->d_name, sizeof(entrypath) - dirpath_len);
-            ESP_LOGD(TAG, "Entrypath: %s", entrypath);
-
-            if (stat(entrypath, &entry_stat) == -1) {
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to stat " + std::string(entrytype) + ": " + std::string(entry->d_name));
-                continue;
+    if (is_root) {
+        for (const auto &m : s_sub_mounts) {
+            if (m.mounted()) {
+                send_dir_row(req, uripath, m.name, true, "directory (mount)", "-", false);
             }
-
-            if (entry->d_type == DT_DIR) {
-                strcpy(entrysize, "-\0");
-            }
-            else {
-                if (entry_stat.st_size >= 1024) {
-                    sprintf(entrysize, "%ld KiB", entry_stat.st_size / 1024); // kBytes
-                }
-                else {
-                    sprintf(entrysize, "%ld B", entry_stat.st_size); // Bytes
-                }
-            }
-
-            ESP_LOGD(TAG, "Found %s: %s (%s bytes)", entrytype, entry->d_name, entrysize);
-
-            // Send chunk of HTML file containing table entries with file name and size
-            httpd_resp_sendstr_chunk(req, "<tr><td><a href=\"");
-            httpd_resp_sendstr_chunk(req, "/fileserver");
-            httpd_resp_sendstr_chunk(req, uripath);
-            httpd_resp_sendstr_chunk(req, entry->d_name);
-
-            if (entry->d_type == DT_DIR) {
-                httpd_resp_sendstr_chunk(req, "/");
-            }
-
-            httpd_resp_sendstr_chunk(req, "\">");
-            httpd_resp_sendstr_chunk(req, entry->d_name);
-            httpd_resp_sendstr_chunk(req, "</a></td><td>");
-            httpd_resp_sendstr_chunk(req, entrytype);
-            httpd_resp_sendstr_chunk(req, "</td><td>");
-            httpd_resp_sendstr_chunk(req, entrysize);
-
-            if (!readonly) {
-                httpd_resp_sendstr_chunk(req, "</td><td>");
-                httpd_resp_sendstr_chunk(req, "<form method=\"post\" action=\"/delete");
-                httpd_resp_sendstr_chunk(req, uripath);
-                httpd_resp_sendstr_chunk(req, entry->d_name);
-                httpd_resp_sendstr_chunk(req, "\"><button type=\"submit\">Delete</button></form>");
-            }
-
-            httpd_resp_sendstr_chunk(req, "</td></tr>\n");
         }
     }
 
-    closedir(pdir);
+    // Iterate over all files / folders and fetch their names and sizes
+    while (pdir && (entry = readdir(pdir)) != NULL) {
+        // wlan.ini soll nicht angezeigt werden!
+        if (strcmp("wlan.ini", entry->d_name) == 0) {
+            continue;
+        }
+        if (is_root && is_sub_mount_name(entry->d_name)) {
+            continue;   // hidden behind the mount of the same name, listed above
+        }
+        entrytype = (entry->d_type == DT_DIR ? "directory" : "file");
+
+        strlcpy(entrypath + dirpath_len, entry->d_name, sizeof(entrypath) - dirpath_len);
+        ESP_LOGD(TAG, "Entrypath: %s", entrypath);
+
+        if (stat(entrypath, &entry_stat) == -1) {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to stat " + std::string(entrytype) + ": " + std::string(entry->d_name));
+            continue;
+        }
+
+        if (entry->d_type == DT_DIR) {
+            strcpy(entrysize, "-");
+        }
+        else {
+            if (entry_stat.st_size >= 1024) {
+                sprintf(entrysize, "%ld KiB", entry_stat.st_size / 1024); // kBytes
+            }
+            else {
+                sprintf(entrysize, "%ld B", entry_stat.st_size); // Bytes
+            }
+        }
+
+        ESP_LOGD(TAG, "Found %s: %s (%s bytes)", entrytype, entry->d_name, entrysize);
+
+        send_dir_row(req, uripath, entry->d_name, entry->d_type == DT_DIR, entrytype, entrysize, !readonly);
+    }
+
+    if (pdir) {
+        closedir(pdir);
+    }
 
     // Finish the file list table
     httpd_resp_sendstr_chunk(req, "</tbody></table>");
@@ -539,13 +598,15 @@ static esp_err_t download_get_handler(httpd_req_t *req)
     /* Card partition of this path not mounted (no card, missing partition): serve the
      * built-in page instead of a bare 404, so a human sees what is wrong. */
     storage_part_t part;
-    if (sd_partitions_path_part(filepath, &part) && !sd_partitions_is_mounted(part)) {
+    const bool on_card = sd_partitions_path_part(filepath, &part);
+    const bool is_root = strcmp(filename, "/") == 0;   // listed with the mounts below it
+    if (on_card && !sd_partitions_is_mounted(part) && !is_root) {
         return send_storage_unavailable_page(req);
     }
 
     /* If name has trailing '/', respond with directory contents */
     if (filename[strlen(filename) - 1] == '/') {
-        bool readonly = false;
+        bool readonly = on_card && part == STORAGE_PART_RO;   // partition 1 is write protected
         size_t buf_len = httpd_req_get_url_query_len(req) + 1;
         if (buf_len > 1) {
             char buf[buf_len];
@@ -555,7 +616,7 @@ static esp_err_t download_get_handler(httpd_req_t *req)
                 /* Get value of expected key from query string */
                 if (httpd_query_key_value(buf, "readonly", param, sizeof(param)) == ESP_OK) {
                     ESP_LOGI(TAG, "Found URL query parameter => readonly=%s", param);
-                    readonly = (strcmp(param,"true") == 0);
+                    readonly = readonly || (strcmp(param,"true") == 0);
                 }
             }
         }

@@ -44,6 +44,9 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 #include "statusled.h"
 #include "basic_auth.h"
 #include "storage_paths.h"
+#include "esp_littlefs.h"
+#include "settings_fs.h"
+#include <unistd.h>
 #include "../../include/defines.h"
 
 /*an ota data write buffer ready to write to the flash*/
@@ -56,6 +59,10 @@ static const char *TAG = "OTA";
 static const char *const OTA_HTML_READONLY_MSG =
     "Update failed - web pages are on the read-only card partition; "
     "update them on a PC with tools/sdcard. Firmware-only updates (.bin) still work.";
+
+// A model upload must leave at least this much free in the settings partition (LittleFS needs
+// free blocks for its own metadata, and config.ini / reference images live there too).
+static const size_t OTA_MODEL_MIN_FREE_BYTES = 32 * 1024;
 
 esp_err_t handler_reboot(httpd_req_t *req);
 static bool ota_update_task(std::string fn);
@@ -88,6 +95,7 @@ void task_do_Update_ZIP(void *pvParameter)
         // Upstream unzipped html into /sdcard/html_tmp and renamed it over /sdcard/html.
         // The web pages are now on the read-only card partition 1, so ZIP updates are refused.
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(OTA_HTML_READONLY_MSG) + " Ignoring " + _file_name_update);
+        DeleteFile(_file_name_update); // do not leave the staged ZIP on the card
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Trigger reboot (update.txt already removed, no loop)");
         doRebootOTA();
     } else if (filetype == "BIN")
@@ -363,6 +371,73 @@ void CheckOTAUpdate(void)
 }
 
 
+// Reply with an HTTP error status and a plain text message. ota_page.html shows the text
+// as an error for any status other than 200.
+static esp_err_t ota_send_error(httpd_req_t *req, const char *status, const std::string &msg)
+{
+    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, msg);
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    return httpd_resp_send(req, msg.c_str(), msg.length());
+}
+
+// Install an uploaded model (.tflite/.tfl) from the staging file into the settings partition
+// in flash. The old model stays in place until the new one is complete: copy to <dest>.tmp,
+// then rename over <dest> (LittleFS replaces the destination atomically).
+static esp_err_t ota_install_model(httpd_req_t *req, const std::string &staged)
+{
+    const std::string out = std::string(STORAGE_SETTINGS_MOUNT "/") + getFileFullFileName(staged);
+    const std::string tmp = out + ".tmp";
+    unlink(tmp.c_str()); // leftover of an interrupted earlier install
+
+    struct stat st;
+    if (stat(staged.c_str(), &st) != 0) {
+        return ota_send_error(req, "404 Not Found", "Neural Network File install failed: " + staged + " not found.");
+    }
+    if (!settings_fs_mounted()) {
+        DeleteFile(staged);
+        return ota_send_error(req, "503 Service Unavailable",
+                              "Neural Network File install failed: settings partition " STORAGE_SETTINGS_MOUNT " not mounted.");
+    }
+    size_t total = 0, used = 0;
+    if (esp_littlefs_info(STORAGE_SETTINGS_LABEL, &total, &used) != ESP_OK || used > total) {
+        DeleteFile(staged);
+        return ota_send_error(req, "500 Internal Server Error",
+                              "Neural Network File install failed: cannot read the settings partition size.");
+    }
+    const uint64_t free_bytes = total - used;
+    if ((uint64_t)st.st_size + OTA_MODEL_MIN_FREE_BYTES > free_bytes) {
+        DeleteFile(staged);
+        return ota_send_error(req, "507 Insufficient Storage",
+                              "Neural Network File not installed: " + std::to_string((long)st.st_size) +
+                              " bytes would leave less than " + std::to_string(OTA_MODEL_MIN_FREE_BYTES / 1024) +
+                              " KiB free in the settings partition (" + std::to_string((unsigned long)(free_bytes / 1024)) +
+                              " KiB free). Delete an unused model from " STORAGE_SETTINGS_MOUNT " first, or put the model on "
+                              "the card's read-only partition (" STORAGE_MODELS_DIR ") with tools/sdcard.");
+    }
+
+    if (!CopyFile(staged, tmp)) {
+        unlink(tmp.c_str());
+        DeleteFile(staged);
+        return ota_send_error(req, "507 Insufficient Storage",
+                              "Neural Network File copy to " + tmp + " FAILED (settings partition full?). Old model kept.");
+    }
+    if (rename(tmp.c_str(), out.c_str()) != 0) {
+        int e = errno;
+        unlink(tmp.c_str());
+        DeleteFile(staged);
+        return ota_send_error(req, "500 Internal Server Error",
+                              "Neural Network File rename " + tmp + " -> " + out + " FAILED (errno " + std::to_string(e) +
+                              "). Old model kept.");
+    }
+    DeleteFile(staged);
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Model installed: " + out);
+
+    httpd_resp_sendstr_chunk(req, "Neural Network File copied.");
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
 esp_err_t handler_ota_update(httpd_req_t *req)
 {
 #ifdef DEBUG_DETAIL_ON     
@@ -423,37 +498,21 @@ esp_err_t handler_ota_update(httpd_req_t *req)
         std::string filetype = toUpper(getFileType(fn));
         if (filetype.length() == 0)
         {
-            std::string zw = "Update failed - no file specified (zip, bin, tfl, tlite)";
-            httpd_resp_sendstr_chunk(req, zw.c_str());
-            httpd_resp_sendstr_chunk(req, NULL);  
-            return ESP_OK;        
+            return ota_send_error(req, "400 Bad Request", "Update failed - no file specified (zip, bin, tfl, tlite)");
         }
 
         if ((filetype == "TFLITE") || (filetype == "TFL"))
         {
             // Lands in the LittleFS settings partition (448 KB in flash): it can run out of space.
-            std::string out = "/sdcard/config/" + getFileFullFileName(fn);
-            DeleteFile(out);
-            bool copied = CopyFile(fn, out);
-            DeleteFile(fn);
-
-            if (!copied) {
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Copying model " + fn + " to " + out + " failed (settings partition full?)");
-            }
-
-            const char*  resp_str = copied ? "Neural Network File copied." : "Neural Network File copy FAILED (settings partition full?).";
-            httpd_resp_sendstr_chunk(req, resp_str);
-            httpd_resp_sendstr_chunk(req, NULL);  
-            return ESP_OK;
+            return ota_install_model(req, fn);
         }
-
 
         if (filetype == "ZIP")
         {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, OTA_HTML_READONLY_MSG);
-            httpd_resp_sendstr_chunk(req, OTA_HTML_READONLY_MSG);
-            httpd_resp_sendstr_chunk(req, NULL);
-            return ESP_OK;
+            // Web pages are on the read-only card partition 1: refuse and drop the staged ZIP
+            // from /sdcard/firmware/ so it does not sit on the card.
+            DeleteFile(fn);
+            return ota_send_error(req, "409 Conflict", OTA_HTML_READONLY_MSG);
         }
 
         if (filetype == "BIN")
@@ -462,14 +521,18 @@ esp_err_t handler_ota_update(httpd_req_t *req)
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Update for reboot");
             pfile = fopen("/sdcard/update.txt", "w");
             if (pfile == NULL) {
-                std::string zw = "Update failed - cannot write /sdcard/update.txt (card partition 2 not available)";
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, zw);
-                httpd_resp_sendstr_chunk(req, zw.c_str());
-                httpd_resp_sendstr_chunk(req, NULL);
-                return ESP_OK;
+                DeleteFile(fn); // the staged firmware cannot be used without update.txt
+                return ota_send_error(req, "503 Service Unavailable",
+                                      "Update failed - cannot write /sdcard/update.txt (card partition 2 not available)");
             }
-            fwrite(fn.c_str(), fn.length(), 1, pfile);
-            fclose(pfile);
+            bool written = fwrite(fn.c_str(), fn.length(), 1, pfile) == 1;
+            written = (fclose(pfile) == 0) && written;
+            if (!written) {
+                DeleteFile("/sdcard/update.txt"); // a truncated name would fail at boot
+                DeleteFile(fn);
+                return ota_send_error(req, "503 Service Unavailable",
+                                      "Update failed - writing /sdcard/update.txt failed (card error?)");
+            }
 
             std::string zw = "reboot\n";
             httpd_resp_sendstr_chunk(req, zw.c_str());
@@ -506,10 +569,7 @@ esp_err_t handler_ota_update(httpd_req_t *req)
         }
 */
 
-        std::string zw = "Update failed - no valid file specified (zip, bin, tfl, tlite)!";
-        httpd_resp_sendstr_chunk(req, zw.c_str());
-        httpd_resp_sendstr_chunk(req, NULL);  
-        return ESP_OK;        
+        return ota_send_error(req, "400 Bad Request", "Update failed - no valid file specified (zip, bin, tfl, tlite)!");
     }
 
 
@@ -518,9 +578,7 @@ esp_err_t handler_ota_update(httpd_req_t *req)
         ESP_LOGD(TAG, "Task unziphtml");
         // Upstream emptied /sdcard/html and unzipped /sdcard/firmware/html.zip into it.
         // The web pages are on the read-only card partition 1 now: refuse.
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, OTA_HTML_READONLY_MSG);
-        httpd_resp_send(req, OTA_HTML_READONLY_MSG, strlen(OTA_HTML_READONLY_MSG));
-        return ESP_OK;
+        return ota_send_error(req, "409 Conflict", OTA_HTML_READONLY_MSG);
     }
 
     if (_file_del)
@@ -594,13 +652,8 @@ void hard_restart()
 
 void task_reboot(void *DeleteMainFlow)
 {
-    // write a reboot, to identify a reboot by purpouse
-    FILE* pfile = fopen("/sdcard/reboot.txt", "w");
-    if (pfile != NULL) { // no card partition 2: skip the marker instead of crashing
-        std::string _s_zw= "reboot";
-        fwrite(_s_zw.c_str(), strlen(_s_zw.c_str()), 1, pfile);
-        fclose(pfile);
-    }
+    // Mark the reboot as planned (RTC RAM, survives esp_restart; nothing written to the card)
+    MarkPlannedReboot();
 
     vTaskDelay(3000 / portTICK_PERIOD_MS);
 
@@ -653,6 +706,7 @@ void doRebootOTA()
     StatusLEDOff();
     esp_camera_deinit();
 
+    MarkPlannedReboot(); // an OTA reboot is planned too (upstream never marked it)
     vTaskDelay(5000 / portTICK_PERIOD_MS);
     esp_restart();      // Reset type: CPU reset (Reset both CPUs)
 

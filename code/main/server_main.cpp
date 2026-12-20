@@ -423,6 +423,25 @@ static void json_u64(std::string &out, const char *key, uint64_t value)
     out += std::string("\"") + key + "\":" + std::to_string(value);
 }
 
+// "key":"value" with value escaped for JSON. '"' and '\\' are escaped; control characters
+// and bytes outside printable ASCII (the card name comes from the card's CID register and may
+// hold anything) become '?', so the output is always valid JSON and valid UTF-8.
+static void json_str(std::string &out, const char *key, const std::string &value)
+{
+    out += std::string("\"") + key + "\":\"";
+    for (unsigned char c : value) {
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += (char)c;
+        } else if (c < 0x20 || c > 0x7E) {
+            out += '?';
+        } else {
+            out += (char)c;
+        }
+    }
+    out += "\"";
+}
+
 // GET /api/v1/storage: card and partition state. Never touches the card (state only).
 esp_err_t storage_api_handler(httpd_req_t *req)
 {
@@ -431,15 +450,22 @@ esp_err_t storage_api_handler(httpd_req_t *req)
     std::string out = "{";
 
     json_bool(out, "card_present", sd_partitions_card_present());
+    out += ",";
+    // true once the card stopped answering at runtime (all card access off until reboot)
+    json_bool(out, "card_failed", sd_partitions_card_failed());
     snprintf(hex, sizeof(hex), "0x%x", (unsigned)sd_partitions_init_error());
-    out += std::string(",\"card_error\":\"") + hex + "\"";
+    out += ",";
+    json_str(out, "card_error", hex);
     if (sd_partitions_card_present()) {
-        out += ",\"card_name\":\"" + getSDCardName() + "\"";
+        out += ",";
+        json_str(out, "card_name", getSDCardName());
         out += ",\"card_capacity_mb\":" + getSDCardCapacity();
     }
     out += ",\"settings\":{";
     json_bool(out, "mounted", settings_fs_mounted());
-    out += ",\"mount\":\"" STORAGE_SETTINGS_MOUNT "\"}";
+    out += ",";
+    json_str(out, "mount", STORAGE_SETTINGS_MOUNT);
+    out += "}";
 
     out += ",\"partitions\":[";
     for (int i = 0; i < STORAGE_PART_COUNT; i++) {
@@ -448,8 +474,11 @@ esp_err_t storage_api_handler(httpd_req_t *req)
         if (i > 0) {
             out += ",";
         }
-        out += "{\"index\":" + std::to_string(i + 1) + ",\"name\":\"" + names[i] + "\",\"mount\":\"" +
-               sd_partitions_mount_point(part) + "\",";
+        out += "{\"index\":" + std::to_string(i + 1) + ",";
+        json_str(out, "name", names[i]);
+        out += ",";
+        json_str(out, "mount", sd_partitions_mount_point(part));
+        out += ",";
         json_bool(out, "read_only", part == STORAGE_PART_RO);
         out += ",";
         json_bool(out, "present", info && info->present);

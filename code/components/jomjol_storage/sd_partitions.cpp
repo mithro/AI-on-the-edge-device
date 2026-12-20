@@ -53,6 +53,15 @@ SemaphoreHandle_t s_card_mutex = nullptr;
 StaticSemaphore_t s_card_mutex_buf;
 uint8_t *s_bounce = nullptr;         // internal DMA buffer for PSRAM / unaligned buffers
 
+// Runtime card failure. A card that stops answering makes every sdmmc command run its full
+// timeout while holding s_card_mutex, which would stall the web server and the flow on each
+// access. After k_fail_limit consecutive timeouts / bad responses the card is marked failed:
+// FatFS sees STA_NOINIT, partitions read as unmounted and raw I/O is refused immediately.
+// Sticky until reboot (a reboot re-runs sd_partitions_init()).
+constexpr int k_fail_limit = 3;
+volatile bool s_card_failed = false;
+int s_consecutive_errors = 0;        // protected by s_card_mutex
+
 bool part_ok(storage_part_t part)
 {
     return (unsigned)part < (unsigned)STORAGE_PART_COUNT;
@@ -73,16 +82,40 @@ void unlock_card()
 
 bool needs_bounce(const void *buf)
 {
-    return esp_ptr_external_ram(buf) || (reinterpret_cast<uintptr_t>(buf) & 3) != 0;
+    return !esp_ptr_dma_capable(buf) || (reinterpret_cast<uintptr_t>(buf) & 3) != 0;
+}
+
+// Count the result of one card command sequence. Caller holds s_card_mutex.
+void note_card_result(esp_err_t err)
+{
+    if (err == ESP_OK) {
+        s_consecutive_errors = 0;
+        return;
+    }
+    if (err != ESP_ERR_TIMEOUT && err != ESP_ERR_INVALID_RESPONSE) {
+        return;   // e.g. a CRC error: not a sign that the card is gone
+    }
+    if (++s_consecutive_errors >= k_fail_limit && !s_card_failed) {
+        s_card_failed = true;
+        ESP_LOGE(TAG, "SD card stopped answering (%d errors in a row, last 0x%x): card marked failed, "
+                 "all card access disabled until reboot", s_consecutive_errors, err);
+        // card_io() refuses every access from now on, so the bounce buffer is unused.
+        heap_caps_free(s_bounce);
+        s_bounce = nullptr;
+    }
 }
 
 // Card access by absolute LBA. Caller has range-checked. Takes the card mutex.
 esp_err_t card_io(bool write, uint32_t abs_lba, void *buf, uint32_t count)
 {
-    if (!s_card) {
+    if (!s_card || s_card_failed) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!lock_card()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (s_card_failed) {   // another task gave up while we waited for the mutex
+        unlock_card();
         return ESP_ERR_INVALID_STATE;
     }
     esp_err_t err = ESP_OK;
@@ -108,6 +141,7 @@ esp_err_t card_io(bool write, uint32_t abs_lba, void *buf, uint32_t count)
     } else {
         err = sdmmc_read_sectors(s_card, buf, abs_lba, count);
     }
+    note_card_result(err);
     unlock_card();
     return err;
 }
@@ -130,7 +164,7 @@ part_state_t *part_for_pdrv(BYTE pdrv)
 DSTATUS dio_status(BYTE pdrv)
 {
     part_state_t *p = part_for_pdrv(pdrv);
-    if (!p || !p->valid || !s_card) {
+    if (!p || !p->valid || !s_card || s_card_failed) {
         return STA_NOINIT;
     }
     return p->read_only ? STA_PROTECT : 0;
@@ -198,25 +232,11 @@ DRESULT dio_ioctl(BYTE pdrv, BYTE cmd, void *buff)
     case GET_BLOCK_SIZE:
         return RES_ERROR;   // as ESP-IDF's sdmmc diskio (only used by f_mkfs, never called)
 #if FF_USE_TRIM
-    case CTRL_TRIM: {
-        if (p->read_only) {
-            return RES_WRPRT;
-        }
-        const DWORD *range = static_cast<const DWORD *>(buff);  // [start, end] inclusive
-        if (range[1] < range[0] || !range_ok(*p, range[0], range[1] - range[0] + 1)) {
-            return RES_PARERR;
-        }
-        if (!s_card || sdmmc_can_trim(s_card) != ESP_OK) {
-            return RES_PARERR;
-        }
-        if (!lock_card()) {
-            return RES_ERROR;
-        }
-        sdmmc_erase_arg_t arg = sdmmc_can_discard(s_card) == ESP_OK ? SDMMC_DISCARD_ARG : SDMMC_ERASE_ARG;
-        esp_err_t err = sdmmc_erase_sectors(s_card, p->info.first_lba + range[0], range[1] - range[0] + 1, arg);
-        unlock_card();
-        return err == ESP_OK ? RES_OK : RES_ERROR;
-    }
+    case CTRL_TRIM:
+        // Cards are prepared on a PC with every file preallocated, so the firmware never
+        // frees clusters that would need trimming. Erasing here could also hold the card
+        // mutex for seconds. Report success and erase nothing.
+        return p->read_only ? RES_WRPRT : RES_OK;
 #endif
     }
     return RES_PARERR;
@@ -455,7 +475,7 @@ void mount_part(storage_part_t part)
 bool fatfs_path(const char *vfs_path, storage_part_t *part, char *out, size_t out_len)
 {
     storage_part_t pt;
-    if (!sd_partitions_path_part(vfs_path, &pt) || !s_parts[pt].info.mounted) {
+    if (!sd_partitions_path_part(vfs_path, &pt) || !sd_partitions_is_mounted(pt)) {
         return false;
     }
     const char *rest = vfs_path + strlen(k_mounts[pt]);
@@ -483,19 +503,28 @@ esp_err_t sd_partitions_init(void)
     if (!s_card_mutex) {
         s_card_mutex = xSemaphoreCreateMutexStatic(&s_card_mutex_buf);
     }
-    if (!s_bounce) {
-        s_bounce = static_cast<uint8_t *>(heap_caps_malloc(STORAGE_BLOCK_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
-        // Without it, sdmmc_read/write_sectors falls back to one command per sector.
-    }
+    s_card_failed = false;
+    s_consecutive_errors = 0;
 
     sdmmc_host_t host;
     s_init_err = init_card(host);
     if (s_init_err != ESP_OK) {
         return s_init_err;
     }
+    if (!s_bounce) {
+        // Only once a card answered: no card, no 4 KiB of internal RAM spent.
+        // Without it, sdmmc_read/write_sectors falls back to one command per sector.
+        s_bounce = static_cast<uint8_t *>(heap_caps_malloc(STORAGE_BLOCK_SIZE, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+    }
 
     if (parse_mbr() != ESP_OK) {
-        // The card answered; leave every partition unavailable (never format).
+        // The card answered; leave every partition unavailable (never format). Nothing will
+        // do card I/O, so give the bounce buffer back.
+        if (lock_card()) {
+            heap_caps_free(s_bounce);
+            s_bounce = nullptr;
+            unlock_card();
+        }
         return ESP_OK;
     }
     for (int i = 0; i < STORAGE_PART_COUNT; i++) {
@@ -514,22 +543,30 @@ bool sd_partitions_card_present(void)
     return s_card != nullptr;
 }
 
+bool sd_partitions_card_failed(void)
+{
+    return s_card_failed;
+}
+
 esp_err_t sd_partitions_card_status(void)
 {
-    if (!s_card) {
+    if (!s_card || s_card_failed) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!lock_card()) {
         return ESP_ERR_INVALID_STATE;
     }
-    esp_err_t err = sdmmc_get_status(s_card);
+    esp_err_t err = s_card_failed ? ESP_ERR_INVALID_STATE : sdmmc_get_status(s_card);
+    if (err != ESP_ERR_INVALID_STATE) {
+        note_card_result(err);
+    }
     unlock_card();
     return err;
 }
 
 bool sd_partitions_is_mounted(storage_part_t part)
 {
-    return part_ok(part) && s_parts[part].info.mounted;
+    return part_ok(part) && s_parts[part].info.mounted && !s_card_failed;
 }
 
 const storage_part_info_t *sd_partitions_info(storage_part_t part)
@@ -593,7 +630,7 @@ esp_err_t sd_partitions_raw_read(storage_part_t part, uint32_t lba, void *buf, u
         return ESP_ERR_INVALID_ARG;
     }
     const part_state_t &p = s_parts[part];
-    if (!s_card || !p.valid) {
+    if (!s_card || s_card_failed || !p.valid) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!range_ok(p, lba, count)) {
@@ -608,7 +645,7 @@ esp_err_t sd_partitions_raw_write(storage_part_t part, uint32_t lba, const void 
         return ESP_ERR_INVALID_ARG;
     }
     const part_state_t &p = s_parts[part];
-    if (!s_card || !p.valid || p.read_only) {
+    if (!s_card || s_card_failed || !p.valid || p.read_only) {
         return ESP_ERR_INVALID_STATE;
     }
     if (!range_ok(p, lba, count)) {

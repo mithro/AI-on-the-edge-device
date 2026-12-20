@@ -7,7 +7,7 @@ static const char *TAG = "SD_BLKDEV";
 bool SdPartitionBlockDevice::read(uint32_t lba, void *buf, uint32_t count)
 {
     esp_err_t err = sd_partitions_raw_read(part_, lba, buf, count);
-    if (err != ESP_OK) {
+    if (err != ESP_OK && !sd_partitions_card_failed()) {   // a failed card was logged once already
         ESP_LOGE(TAG, "read part %d lba %lu x%lu failed (0x%x)", (int)part_ + 1, (unsigned long)lba,
                  (unsigned long)count, err);
     }
@@ -17,7 +17,7 @@ bool SdPartitionBlockDevice::read(uint32_t lba, void *buf, uint32_t count)
 bool SdPartitionBlockDevice::write(uint32_t lba, const void *buf, uint32_t count)
 {
     esp_err_t err = sd_partitions_raw_write(part_, lba, buf, count);
-    if (err != ESP_OK) {
+    if (err != ESP_OK && !sd_partitions_card_failed()) {   // a failed card was logged once already
         ESP_LOGE(TAG, "write part %d lba %lu x%lu failed (0x%x)", (int)part_ + 1, (unsigned long)lba,
                  (unsigned long)count, err);
     }
