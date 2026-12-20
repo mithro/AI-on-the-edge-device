@@ -18,6 +18,8 @@ void MQTTdestroy_client(bool _disable);
 
 bool MQTTPublish(std::string _key, std::string _content, int qos, bool retained_flag = 1);            // retained Flag as Standart
 
+void MQTTresetPublishFailure();
+
 bool getMQTTisEnabled();
 bool getMQTTisConnected();
 
