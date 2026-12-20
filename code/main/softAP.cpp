@@ -31,6 +31,7 @@
 #include "server_ota.h"
 #include "basic_auth.h"
 #include "connect_wlan.h"
+#include "read_wlanini.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
@@ -215,8 +216,7 @@ esp_err_t config_ini_handler(httpd_req_t *req)
 
     if (httpd_req_get_url_query_str(req, _query, 400) == ESP_OK)
     {
-        ESP_LOGD(TAG, "Query: %s", _query);
-        
+        // Never log the query: it holds the WiFi password
         if (httpd_query_key_value(_query, "ssid", _valuechar, 100) == ESP_OK)
         {
             ESP_LOGD(TAG, "ssid is found: %s", _valuechar);
@@ -272,80 +272,70 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         }
     }
 
-    // Write to the SD card: imported into flash after a successful connection (see connect_wlan.cpp).
-    // Without SD card write the flash copy directly.
-    FILE* configfilehandle = fopen(WLAN_CONFIG_FILE_CARD, "w");
-    if (configfilehandle == NULL) {
-        configfilehandle = fopen(WLAN_CONFIG_FILE, "w");
-    }
-    if (configfilehandle == NULL) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: Unable to write wlan.ini");
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini");
-        return ESP_FAIL;
-    }
+    std::string content = "";
 
     text  = ";++++++++++++++++++++++++++++++++++\n";
     text += "; AI on the edge - WLAN configuration\n";
     text += "; ssid: Name of WLAN network (mandatory), e.g. \"WLAN-SSID\"\n";
     text += "; password: Password of WLAN network (mandatory), e.g. \"PASSWORD\"\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
     
     if (ssid.length())
         ssid = "ssid = \"" + ssid + "\"\n";
     else
         ssid = "ssid = \"\"\n";
-    fputs(ssid.c_str(), configfilehandle);
+    content += ssid;
 
     if (pwd.length())
         pwd = "password = \"" + pwd + "\"\n";
     else
         pwd = "password = \"\"\n";
-    fputs(pwd.c_str(), configfilehandle);
+    content += pwd;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; Hostname: Name of device in network\n";
     text += "; This parameter can be configured via WebUI configuration\n";
     text += "; Default: \"watermeter\", if nothing is configured\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (hn.length())
         hn = "hostname = \"" + hn + "\"\n";
     else
         hn = ";hostname = \"watermeter\"\n";
-    fputs(hn.c_str(), configfilehandle);
+    content += hn;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; Fixed IP: If you like to use fixed IP instead of DHCP (default), the following\n";
     text += "; parameters needs to be configured: ip, gateway, netmask are mandatory, dns optional\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (ip.length())
         ip = "ip = \"" + ip + "\"\n";
     else
         ip = ";ip = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(ip.c_str(), configfilehandle);
+    content += ip;
 
     if (gw.length())
         gw = "gateway = \"" + gw + "\"\n";
     else
         gw = ";gateway = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(gw.c_str(), configfilehandle);
+    content += gw;
 
     if (nm.length())
         nm = "netmask = \"" + nm + "\"\n";
     else
         nm = ";netmask = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(nm.c_str(), configfilehandle);
+    content += nm;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; DNS server (optional, if no DNS is configured, gateway address will be used)\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (dns.length())
         dns = "dns = \"" + dns + "\"\n";
     else
         dns = ";dns = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(dns.c_str(), configfilehandle);
+    content += dns;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; WIFI Roaming:\n";
@@ -356,16 +346,21 @@ esp_err_t config_ini_handler(httpd_req_t *req)
     text += "; RSSI Threshold for client requested roaming query (RSSI < RSSIThreshold)\n";
     text += "; Note: This parameter can be configured via WebUI configuration\n";
     text += "; Default: 0 = Disable client requested roaming query\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (rssithreshold.length())
         rssithreshold = "RSSIThreshold = " + rssithreshold + "\n";
     else
         rssithreshold = "RSSIThreshold = 0\n";
-    fputs(rssithreshold.c_str(), configfilehandle);
+    content += rssithreshold;
 
-    fflush(configfilehandle);
-    fclose(configfilehandle);
+    // Write to the SD card: imported into flash after a successful connection (see connect_wlan.cpp).
+    // Without SD card write the flash copy directly. Both via temporary file + rename (no half written file).
+    if (!WriteWlanFileSafely(WLAN_CONFIG_FILE_CARD, content) && !WriteWlanFileSafely(WLAN_CONFIG_FILE, content)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: Unable to write wlan.ini");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini");
+        return ESP_FAIL;
+    }
 
     std::string zw = "ota without parameter - should not be the case!";
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -400,6 +395,13 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     }
 
     printf("filepath: %s, filename: %s\n", filepath, filename);
+
+    /* WiFi settings get written by the /config handler only (temporary file + rename) */
+    if (isWlanSecretFile(filepath)) {
+        ESP_LOGE(TAG, "Not allowed to upload wlan.ini: %s", filepath);
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to upload wlan.ini, use the WiFi settings form");
+        return ESP_FAIL;
+    }
 
     DeleteFile(std::string(filepath));
 
