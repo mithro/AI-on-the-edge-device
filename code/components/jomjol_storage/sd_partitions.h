@@ -41,6 +41,10 @@ esp_err_t sd_partitions_file_extent(const char *vfs_path, storage_part_t *part,
 
 // Error from the last sd_partitions_init() card init (ESP_OK if the card answered).
 esp_err_t sd_partitions_init_error(void);
+// True once the card stopped answering at runtime (several timeouts / bad responses in a
+// row). From then on until reboot every partition reads as unmounted, FatFS gets
+// STA_NOINIT and raw I/O fails at once with ESP_ERR_INVALID_STATE. Cheap: no card access.
+bool sd_partitions_card_failed(void);
 // Ask the card for its status (CMD13). ESP_OK if it answers.
 esp_err_t sd_partitions_card_status(void);
 // VFS mount point of a card partition (STORAGE_RO_MOUNT etc.).

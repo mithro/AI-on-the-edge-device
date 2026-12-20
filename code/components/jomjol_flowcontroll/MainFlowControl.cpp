@@ -4,6 +4,7 @@
 #include <vector>
 #include "string.h"
 #include "esp_log.h"
+#include "esp_attr.h"
 #include <esp_timer.h>
 
 #include <iomanip>
@@ -52,20 +53,25 @@ static const char *TAG = "MAINCTRL";
 
 // #define DEBUG_DETAIL_ON
 
+// Planned reboot marker. Upstream wrote /sdcard/reboot.txt before every software reboot
+// (a directory + FAT rewrite on the card each time, and impossible with no card). RTC slow
+// memory marked RTC_NOINIT survives esp_restart() and watchdog/panic resets but not a power
+// cycle, where it holds random data; the 32-bit magic makes a false match unlikely.
+static RTC_NOINIT_ATTR uint32_t s_planned_reboot_magic;
+static const uint32_t PLANNED_REBOOT_MAGIC = 0x52425430; // "RBT0"
+
+void MarkPlannedReboot(void)
+{
+    s_planned_reboot_magic = PLANNED_REBOOT_MAGIC;
+}
+
 void CheckIsPlannedReboot(void)
 {
-    FILE *pfile;
+    isPlannedReboot = (s_planned_reboot_magic == PLANNED_REBOOT_MAGIC);
+    s_planned_reboot_magic = 0; // consume it: a later crash reboot must not look planned
 
-    if ((pfile = fopen("/sdcard/reboot.txt", "r")) == NULL)
-    {
-        // LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Initial boot or not a planned reboot");
-        isPlannedReboot = false;
-    }
-    else
-    {
+    if (isPlannedReboot) {
         LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Planned reboot");
-        DeleteFile("/sdcard/reboot.txt"); // Prevent Boot Loop!!!
-        isPlannedReboot = true;
     }
 }
 

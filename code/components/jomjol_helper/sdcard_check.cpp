@@ -18,7 +18,9 @@ static const char *TAG = "SDCARD";
 static const char *const s_part_names[STORAGE_PART_COUNT] = {"1 (read only)", "2 (logs)", "3 (images)"};
 
 /* Read-only card check. Nothing is written to the card (the old check rewrote
- * /sdcard/sdcheck.txt on every boot). Return codes, kept in the old ranges so the
+ * /sdcard/sdcheck.txt on every boot). Call it whenever a card answered, even if a
+ * partition failed to mount: it logs which partition is missing and checks the others.
+ * Return codes (the first problem found wins), kept in the old ranges so the
  * status LED mapping in main.cpp stays the same:
  *   0  card answers, every partition mounted and its boot sector readable
  *  -1  no card / card init failed
@@ -35,7 +37,7 @@ int SDCardCheckRW(void)
         return -1;
     }
 
-    if (sd_partitions_card_status() != ESP_OK) {
+    if (sd_partitions_card_failed() || sd_partitions_card_status() != ESP_OK) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Card check: (E3) card does not answer status request");
         return -3;
     }
@@ -62,14 +64,17 @@ int SDCardCheckRW(void)
         if (sd_partitions_raw_read(part, 0, sector, 1) != ESP_OK) {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Card check: (E4) reading partition ") + s_part_names[i] +
                                 " failed");
-            result = -4;
-            break;
+            if (result == 0) {
+                result = -4;
+            }
+            continue;
         }
         if (sector[510] != 0x55 || sector[511] != 0xAA) {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Card check: (E5) partition ") + s_part_names[i] +
                                 " boot sector has no 0x55AA signature");
-            result = -5;
-            break;
+            if (result == 0) {
+                result = -5;
+            }
         }
     }
     free(sector);

@@ -243,9 +243,10 @@ extern "C" void app_main(void)
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "==================== Start ======================");
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "=================================================");
 
-    // SD card: basic check (read only, see sdcard_check.cpp)
+    // SD card: basic check (read only, see sdcard_check.cpp). Runs whenever a card answered,
+    // also when a partition failed to mount, so the log says which partition is missing.
     // ********************************************
-    if (bStorageOK) {
+    if (sd_partitions_card_present()) {
         int iSDCardStatus = SDCardCheckRW();
         if (iSDCardStatus < 0) {
             if (iSDCardStatus <= -1 && iSDCardStatus >= -2) { // card / partition missing
@@ -441,6 +442,9 @@ extern "C" void app_main(void)
     #endif
 
     // Read WLAN parameter and start WIFI
+    // TODO(WiFi config into ESP32 flash work): wlan.ini still comes from WLAN_CONFIG_FILE and
+    // boot stops below without it. Starting WiFi from flash settings with no card (so the API
+    // keeps working on a card failure) belongs to that work package, not the storage split.
     // ********************************************
     int iWLANStatus = LoadWlanFromFile(WLAN_CONFIG_FILE);
     if (iWLANStatus == 0) {

@@ -14,6 +14,9 @@
 #include "server_GPIO.h"
 
 #include "../../include/defines.h"
+#include "storage_paths.h" // demo images are on card partition 1 (STORAGE_RO_MOUNT "/demo")
+
+#define DEMO_DIR STORAGE_RO_MOUNT "/demo"
 
 #include <esp_event.h>
 #include <esp_log.h>
@@ -1196,11 +1199,11 @@ void CCamera::useDemoMode(void)
 {
     char line[50];
 
-    FILE *fd = fopen("/sdcard/demo/files.txt", "r");
+    FILE *fd = fopen(DEMO_DIR "/files.txt", "r");
 
     if (!fd)
     {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can not start Demo mode, the folder '/sdcard/demo/' does not contain the needed files!");
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can not start Demo mode, the folder '" DEMO_DIR "/' does not contain the needed files!");
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "See Details on https://jomjol.github.io/AI-on-the-edge-device-docs/Demo-Mode!");
         return;
     }
@@ -1233,11 +1236,11 @@ void CCamera::useDemoMode(void)
 
 bool CCamera::loadNextDemoImage(camera_fb_t *fb)
 {
-    char filename[50];
+    char filename[80];
     int readBytes;
     long fileSize;
 
-    snprintf(filename, sizeof(filename), "/sdcard/demo/%s", demoFiles[getCountFlowRounds() % demoFiles.size()].c_str());
+    snprintf(filename, sizeof(filename), DEMO_DIR "/%s", demoFiles[getCountFlowRounds() % demoFiles.size()].c_str());
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Using " + std::string(filename) + " as demo image");
 

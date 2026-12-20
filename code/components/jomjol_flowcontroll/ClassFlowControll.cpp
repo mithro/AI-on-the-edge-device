@@ -6,6 +6,7 @@
 #include "freertos/task.h"
 
 #include <sys/stat.h>
+#include "storage_paths.h" // STORAGE_HTML_DIR (Flowstate_*.jpg are on card partition 1)
 
 #ifdef __cplusplus
 extern "C" {
@@ -738,13 +739,13 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
     else if (_fn == "alg_roi.jpg") {
         #ifdef ALGROI_LOAD_FROM_MEM_AS_JPG      // no CImageBasis needed to create alg_roi.jpg (ca. 790kB less RAM)
             if (aktstatus.find("Initialization (delayed)") != -1) {
-                std::string filename = "/sdcard/html/Flowstate_initialization_delayed.jpg";
+                std::string filename = STORAGE_HTML_DIR "/Flowstate_initialization_delayed.jpg";
                 result = send_file(req, filename);
                 /*    
-                FILE* file = fopen("/sdcard/html/Flowstate_initialization_delayed.jpg", "rb"); 
+                FILE* file = fopen(STORAGE_HTML_DIR "/Flowstate_initialization_delayed.jpg", "rb"); 
 
                 if (!file) {
-                    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File /sdcard/html/Flowstate_initialization_delayed.jpg not found");
+                    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File " STORAGE_HTML_DIR "/Flowstate_initialization_delayed.jpg not found");
                     return ESP_FAIL;
                 }
 
@@ -769,13 +770,13 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
                 */
             }
             else if (aktstatus.find("Initialization") != -1) {
-                std::string filename = "/sdcard/html/Flowstate_initialization.jpg";
+                std::string filename = STORAGE_HTML_DIR "/Flowstate_initialization.jpg";
                 result = send_file(req, filename);
                 /*
-                FILE* file = fopen("/sdcard/html/Flowstate_initialization.jpg", "rb"); 
+                FILE* file = fopen(STORAGE_HTML_DIR "/Flowstate_initialization.jpg", "rb"); 
 
                 if (!file) {
-                    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File /sdcard/html/Flowstate_initialization.jpg not found");
+                    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File " STORAGE_HTML_DIR "/Flowstate_initialization.jpg not found");
                     return ESP_FAIL;
                 }
 
@@ -801,13 +802,13 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
             }
             else if (aktstatus.find("Take Image") != -1) {
                 if (flowalignment && flowalignment->AlgROI) {
-                    std::string filename = "/sdcard/html/Flowstate_take_image.jpg";
+                    std::string filename = STORAGE_HTML_DIR "/Flowstate_take_image.jpg";
                     result = send_file(req, filename);
                     /*
-                    FILE* file = fopen("/sdcard/html/Flowstate_take_image.jpg", "rb");    
+                    FILE* file = fopen(STORAGE_HTML_DIR "/Flowstate_take_image.jpg", "rb");    
 
                     if (!file) {
-                        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File /sdcard/html/Flowstate_take_image.jpg not found");
+                        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File " STORAGE_HTML_DIR "/Flowstate_take_image.jpg not found");
                         return ESP_FAIL;
                     }
 
@@ -816,7 +817,7 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
                     fseek(file, 0, SEEK_SET); // reset
                     
                     if (flowalignment->AlgROI->size > MAX_JPG_SIZE) {
-                        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File /sdcard/html/Flowstate_take_image.jpg (" + std::to_string(flowalignment->AlgROI->size) +
+                        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File " STORAGE_HTML_DIR "/Flowstate_take_image.jpg (" + std::to_string(flowalignment->AlgROI->size) +
                                                                 ") > allocated buffer (" + std::to_string(MAX_JPG_SIZE) + ")");
                         fclose(file);
                         return ESP_FAIL;

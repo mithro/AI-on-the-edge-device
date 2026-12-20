@@ -234,6 +234,10 @@ esp_err_t send_storage_unavailable_page(httpd_req_t *req)
         snprintf(buf, sizeof(buf), "<li>No SD card found (error 0x%x)</li>", (unsigned)sd_partitions_init_error());
         items += buf;
     }
+    else if (sd_partitions_card_failed()) {
+        items += "<li>The SD card stopped answering while running and was switched off "
+                 "(repeated timeouts). Replace or reseat the card, then reboot.</li>";
+    }
     else {
         for (int i = 0; i < STORAGE_PART_COUNT; i++) {
             storage_part_t part = (storage_part_t)i;
