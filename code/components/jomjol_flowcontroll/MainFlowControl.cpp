@@ -423,12 +423,27 @@ esp_err_t handler_get_heap(httpd_req_t *req)
     return ESP_OK;
 }
 
+// 503 reply for API endpoints that need the SD card (flow, config.ini)
+static esp_err_t send_sdcard_missing(httpd_req_t *req, const char *endpoint)
+{
+    std::string msg = std::string("SD card missing: REST API ") + endpoint + " not available";
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, msg.c_str(), msg.length());
+    return ESP_OK;
+}
+
 esp_err_t handler_init(httpd_req_t *req)
 {
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("handler_init - Start");
     ESP_LOGD(TAG, "handler_doinit uri: %s", req->uri);
 #endif
+
+    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) { // No config.ini: InitFlow / GPIO config would not work
+        return send_sdcard_missing(req, "/doinit");
+    }
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     const char *resp_str = "Init started<br>";
@@ -561,6 +576,10 @@ esp_err_t handler_json(httpd_req_t *req)
             httpd_resp_send(req, NULL, 0);
         }
     }
+    else if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING))
+    {
+        return send_sdcard_missing(req, "/json");
+    }
     else
     {
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Flow not (yet) started: REST API /json not yet available!");
@@ -598,39 +617,37 @@ esp_err_t handler_openmetrics(httpd_req_t *req)
 
     ESP_LOGD(TAG, "handler_openmetrics uri: %s", req->uri);
 
+    // Device metrics are always available (also without SD card / flow), sequence metrics only with the flow
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_type(req, "text/plain"); // application/openmetrics-text is not yet supported by prometheus so we use text/plain for now
+
+    const string metricNamePrefix = "ai_on_the_edge_device";
+
+    string response;
+
+    // get current measurement (flow)
     if (bTaskAutoFlowCreated)
     {
-        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-        httpd_resp_set_type(req, "text/plain"); // application/openmetrics-text is not yet supported by prometheus so we use text/plain for now
-
-        const string metricNamePrefix = "ai_on_the_edge_device";
-
-        // get current measurement (flow)
-        string response = createSequenceMetrics(metricNamePrefix, flowctrl.getNumbers());
-
-        // CPU Temperature
-        response += createMetric(metricNamePrefix + "_cpu_temperature_celsius", "current cpu temperature in celsius", "gauge", std::to_string((int)temperatureRead())); 
-
-        // WiFi signal strength
-        response += createMetric(metricNamePrefix + "_rssi_dbm", "current WiFi signal strength in dBm", "gauge", std::to_string(get_WIFI_RSSI())); 
-
-        // memory info
-        response += createMetric(metricNamePrefix + "_memory_heap_free_bytes", "available heap memory", "gauge", std::to_string(getESPHeapSize())); 
-
-        // device uptime
-        response += createMetric(metricNamePrefix + "_uptime_seconds", "device uptime in seconds", "gauge", std::to_string((long)getUpTime())); 
-
-        // data aquisition round
-        response += createMetric(metricNamePrefix + "_rounds_total", "data aquisition rounds since device startup", "counter", std::to_string(countRounds));
-
-        // the response always contains at least the metadata (HELP, TYPE) for the MetricFamily so no length check is needed
-        httpd_resp_send(req, response.c_str(), response.length());
+        response += createSequenceMetrics(metricNamePrefix, flowctrl.getNumbers());
     }
-    else
-    {
-        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Flow not (yet) started: REST API /metrics not yet available!");
-        return ESP_ERR_NOT_FOUND;
-    }
+
+    // CPU Temperature
+    response += createMetric(metricNamePrefix + "_cpu_temperature_celsius", "current cpu temperature in celsius", "gauge", std::to_string((int)temperatureRead())); 
+
+    // WiFi signal strength
+    response += createMetric(metricNamePrefix + "_rssi_dbm", "current WiFi signal strength in dBm", "gauge", std::to_string(get_WIFI_RSSI())); 
+
+    // memory info
+    response += createMetric(metricNamePrefix + "_memory_heap_free_bytes", "available heap memory", "gauge", std::to_string(getESPHeapSize())); 
+
+    // device uptime
+    response += createMetric(metricNamePrefix + "_uptime_seconds", "device uptime in seconds", "gauge", std::to_string((long)getUpTime())); 
+
+    // data aquisition round
+    response += createMetric(metricNamePrefix + "_rounds_total", "data aquisition rounds since device startup", "counter", std::to_string(countRounds));
+
+    // the response always contains at least the device metrics so no length check is needed
+    httpd_resp_send(req, response.c_str(), response.length());
 
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("handler_openmetrics - Done");
@@ -862,6 +879,10 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
 
         /* Respond with an empty chunk to signal HTTP response completion */
         httpd_resp_sendstr_chunk(req, NULL);
+    }
+    else if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING))
+    {
+        return send_sdcard_missing(req, "/value");
     }
     else
     {

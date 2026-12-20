@@ -96,6 +96,10 @@ esp_err_t get_data_file_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain");
 
     DIR *dir = opendir(verz_name);
+    if (!dir) { // e.g. no SD card: reply with an empty list
+        httpd_resp_sendstr_chunk(req, NULL);
+        return ESP_OK;
+    }
     while ((entry = readdir(dir)) != NULL) 
     {
         _filename = std::string(entry->d_name);
@@ -139,6 +143,10 @@ esp_err_t get_tflite_file_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain");
 
     DIR *dir = opendir(verz_name);
+    if (!dir) { // e.g. no SD card: reply with an empty list
+        httpd_resp_sendstr_chunk(req, NULL);
+        return ESP_OK;
+    }
     while ((entry = readdir(dir)) != NULL) 
     {
         _filename = std::string(entry->d_name);

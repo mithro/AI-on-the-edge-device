@@ -41,9 +41,37 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
 - Init_NVS_SDCard failure must not return from app_main. Set a new status flag
   SYSTEM_STATUS_SDCARD_MISSING (critical, so InitializeFlowTask is skipped by the
   existing gating) and skip card-only steps (log dirs, SDCardCheckRW, MakeDir,
-  CheckOTAUpdate/CheckUpdate, html version file, SDCardCheckFolderFilePresence,
-  migrateConfiguration if config.ini missing).
+  CheckUpdate, html version file, SDCardCheckFolderFilePresence,
+  migrateConfiguration if config.ini missing). SDCARD_CHECK_BAD is never set
+  together with SDCARD_MISSING.
+- CheckOTAUpdate still runs without a card: it does not use the card, it marks a
+  freshly flashed firmware (e.g. from /ota_direct) as valid, so rollback is cancelled.
+- A card that mounts but fails SDCardCheckRW (SDCARD_CHECK_BAD, the Mar-Jun 2026
+  failure mode) is treated as unusable for MakeDir, CheckUpdate, the folder/file
+  check, the html version check and the access point decision.
 - Camera/PSRAM init, time, WiFi, web server and all URI registration still run.
+  Without config.ini, NTP starts with the defaults (pool.ntp.org, default TZ string).
+- Access point (ENABLE_SOFTAP) without a usable card: only started if there are no
+  WiFi settings at all (no wlan.ini in flash or on the card, none stored by the
+  WiFi driver); CheckStartAPMode then does not require config.ini.
+- Status LED: the card init (SDCARD_INIT 1/2/3) and card R/W check (SDCARD_CHECK
+  1/2/3) error codes blink a finite number of times (2 rounds), because boot
+  continues and later codes (WiFi errors, access point) must still be shown. An
+  infinite blink would also block every later StatusLED call. The missing card
+  stays visible as status flag 0x20 and on the error page.
+- Error code (status flag) 0x20 = SYSTEM_STATUS_SDCARD_MISSING: "SD card missing
+  or not mountable, only WiFi + API available". Critical (flow not started).
+- API without the flow / card: /img_tmp/raw.jpg falls back to a plain camera
+  capture (like /capture); /metrics sends the device metrics (no sequence metrics).
+  Without card /json, /value and /doinit reply 503 "SD card missing"; /ota with a
+  .zip/.bin replies 503 pointing to /ota_direct; /editflow?task=data|tflite reply
+  with an empty list, ?task=namenumbers with an empty string. The error page
+  served for "/" only offers Reboot and mentions /ota_direct.
+- Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
+  built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
+  settings are only applied by ClassFlowTakeImage::ReadParameter, which also
+  allocates the raw image buffer and may enable demo mode from card files, so
+  applying them at boot needs that parsing split out first.
 - The status LED error blink must not block boot (StatusLED(..., true) may loop or
   hold; check and use a non-blocking form when continuing).
 

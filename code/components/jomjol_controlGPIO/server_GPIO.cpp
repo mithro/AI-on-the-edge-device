@@ -306,6 +306,8 @@ bool GpioHandler::readConfig()
         clear();
 
     ConfigFile configFile = ConfigFile(_configFile); 
+    if (!configFile.ConfigFileExists()) // e.g. no SD card: getNextLine() would never report eof
+        return false;
 
     std::vector<std::string> splitted;
     std::string line = "";

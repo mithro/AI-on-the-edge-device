@@ -525,6 +525,13 @@ void CheckStartAPMode()
     if (!isConfigINI)
         ESP_LOGW(TAG, "config.ini not found!");
 
+    // Without a usable SD card config.ini is expected to be missing: then only the WiFi settings decide.
+    // isConfigINI = true also makes the setup page skip step 1 (uploading the SD card content), which needs a card.
+    if (!isConfigINI && (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD))) {
+        ESP_LOGW(TAG, "No usable SD card: config.ini not required");
+        isConfigINI = true;
+    }
+
     if (!isWlanINI) {
         // Only checked if config.ini exists (else the access point starts anyway): needs WiFi driver init + deinit
         if (isConfigINI && WlanDriverStaConfigStored()) {

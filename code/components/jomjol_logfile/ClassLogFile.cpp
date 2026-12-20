@@ -205,6 +205,9 @@ void ClassLogFile::WriteToFile(esp_log_level_t level, std::string tag, std::stri
 
     std::string fullmessage = "[" + formatedUptime + "] "  + ntpTime + "\t<" + loglevelString + ">\t" + message + "\n";
 
+    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) { // No SD card: only skip the file write (no "Can't open log file" per line)
+        return;
+    }
 
 #ifdef KEEP_LOGFILE_OPEN_FOR_APPENDING
     if (fileNameDateNew != fileNameDate) { // Filename changed

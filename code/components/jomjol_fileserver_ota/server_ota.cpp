@@ -493,6 +493,17 @@ esp_err_t handler_ota_update(httpd_req_t *req)
            	FILE *pfile;
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Update for reboot");
             pfile = fopen("/sdcard/update.txt", "w");
+            if (pfile == NULL) { // SD card missing or not writable: the update cannot be staged
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "/ota: cannot write /sdcard/update.txt, use /ota_direct");
+                std::string msg = "Error: cannot write /sdcard/update.txt (SD card missing or not writable), so /ota cannot stage the update.\n"
+                                  "Upload the firmware .bin directly to flash instead: POST it to /ota_direct, e.g.\n"
+                                  "curl --data-binary @firmware.bin http://<host>/ota_direct\n";
+                httpd_resp_set_status(req, "503 Service Unavailable");
+                httpd_resp_set_type(req, "text/plain");
+                httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+                httpd_resp_send(req, msg.c_str(), msg.length());
+                return ESP_OK;
+            }
             fwrite(fn.c_str(), fn.length(), 1, pfile);
             fclose(pfile);
 
