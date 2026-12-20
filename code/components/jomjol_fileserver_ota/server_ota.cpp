@@ -383,6 +383,28 @@ void CheckOTAUpdate(void)
 }
 
 
+// TODO: switch to isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) once that flag exists
+static bool ota_sdcard_firmware_dir_available(void)
+{
+    struct stat st;
+    return (stat("/sdcard/firmware", &st) == 0) && S_ISDIR(st.st_mode);
+}
+
+
+static esp_err_t ota_send_sdcard_missing(httpd_req_t *req)
+{
+    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "/ota: SD card (/sdcard/firmware) not available, use /ota_direct");
+    std::string msg = "Error: SD card not available (/sdcard/firmware is not accessible), so /ota cannot stage an update.\n"
+                      "Upload the firmware .bin directly to flash instead: POST it to /ota_direct, e.g.\n"
+                      "curl --data-binary @firmware.bin http://<host>/ota_direct\n";
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, msg.c_str(), msg.length());
+    return ESP_OK;
+}
+
+
 esp_err_t handler_ota_update(httpd_req_t *req)
 {
 #ifdef DEBUG_DETAIL_ON     
@@ -390,6 +412,9 @@ esp_err_t handler_ota_update(httpd_req_t *req)
 #endif
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "handler_ota_update");
+    if (!ota_sdcard_firmware_dir_available()) {
+        return ota_send_sdcard_missing(req);
+    }
     char _query[200];
     char _filename[100];
     char _valuechar[30];    
@@ -700,6 +725,191 @@ esp_err_t handler_reboot(httpd_req_t *req)
 }
 
 
+/* Direct firmware update to flash, no SD card needed. The POST body is the raw firmware .bin
+ * (firmware.bin from the release zip). Usage for scripts (add -u user:pass if basic auth is set):
+ *   curl --data-binary @firmware.bin http://<host>/ota_direct
+ */
+#define OTA_DIRECT_BUFSIZE              4096            // Heap buffer, one flash sector
+#define OTA_DIRECT_MAX_RECV_TIMEOUTS    6               // Consecutive recv timeouts (recv_wait_timeout each) before giving up
+#define OTA_DIRECT_FLOW_STOP_TIMEOUT_MS (180 * 1000)    // Max wait for a running flow round to finish
+
+#ifndef ESP_APP_DESC_MAGIC_WORD
+#define ESP_APP_DESC_MAGIC_WORD 0xABCD5432
+#endif
+#ifndef ESP_IMAGE_HEADER_MAGIC
+#define ESP_IMAGE_HEADER_MAGIC 0xE9
+#endif
+
+static void ota_direct_send(httpd_req_t *req, const char *status, const std::string &msg)
+{
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, msg.c_str(), msg.length());
+}
+
+
+/* Log and report a failed direct update. If the flow task was stopped for the update, reboot
+ * (doRebootOTA does not touch the SD card) to bring the device back to normal operation; the
+ * boot partition was not changed, so the old firmware starts again. */
+static esp_err_t ota_direct_fail(httpd_req_t *req, const char *status, const std::string &msg, bool reboot)
+{
+    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ota_direct: " + msg);
+    std::string body = "Firmware update failed: " + msg + "\n";
+    if (reboot) {
+        body += "The flow was stopped for the update, so the device reboots now with the old firmware.\n";
+    }
+    ota_direct_send(req, status, body);
+    if (reboot) {
+        doRebootOTA(); // Does not return
+    }
+    return ESP_FAIL; // Close the connection (the rest of the body may be unread)
+}
+
+
+/* Receive up to len bytes, retrying on socket timeouts.
+ * Returns the number of bytes received (> 0), or -1 if the connection failed or was closed. */
+static int ota_direct_recv(httpd_req_t *req, char *buf, size_t len)
+{
+    int timeouts = 0;
+    while (true) {
+        int ret = httpd_req_recv(req, buf, len);
+        if (ret > 0) {
+            return ret;
+        }
+        if ((ret == HTTPD_SOCK_ERR_TIMEOUT) && (++timeouts <= OTA_DIRECT_MAX_RECV_TIMEOUTS)) {
+            ESP_LOGW(TAG, "ota_direct: receive timeout, retrying (%d)", timeouts);
+            continue;
+        }
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ota_direct: receive failed (" + std::to_string(ret) + ")");
+        return -1;
+    }
+}
+
+
+static esp_err_t handler_ota_direct(httpd_req_t *req)
+{
+    const size_t image_min_len = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
+
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: firmware upload, " + std::to_string(req->content_len) + " bytes");
+
+    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
+    if (update_partition == NULL) {
+        return ota_direct_fail(req, "500 Internal Server Error", "no OTA app partition to write to", false);
+    }
+
+    if (req->content_len == 0) {
+        return ota_direct_fail(req, "411 Length Required",
+                "empty body or no Content-Length; POST the raw firmware .bin, e.g. curl --data-binary @firmware.bin http://<host>/ota_direct", false);
+    }
+
+    if (req->content_len > update_partition->size) {
+        return ota_direct_fail(req, "413 Payload Too Large", "image (" + std::to_string(req->content_len) +
+                " bytes) is larger than the OTA partition (" + std::to_string(update_partition->size) + " bytes)", false);
+    }
+
+    if (req->content_len < image_min_len) {
+        return ota_direct_fail(req, "400 Bad Request", "body too small to be a firmware image", false);
+    }
+
+    char *buf = (char *)malloc(OTA_DIRECT_BUFSIZE);
+    if (buf == NULL) {
+        return ota_direct_fail(req, "503 Service Unavailable", "not enough memory for the receive buffer", false);
+    }
+
+    // Receive the first chunk and check the image header before stopping anything
+    size_t remaining = req->content_len;
+    size_t filled = 0;
+    size_t first_len = (remaining < OTA_DIRECT_BUFSIZE) ? remaining : OTA_DIRECT_BUFSIZE;
+    while (filled < first_len) {
+        int n = ota_direct_recv(req, buf + filled, first_len - filled);
+        if (n < 0) {
+            free(buf);
+            return ESP_FAIL; // Connection is gone, no reply possible
+        }
+        filled += n;
+    }
+    remaining -= filled;
+
+    const esp_image_header_t *image_header = (const esp_image_header_t *)buf;
+    const esp_app_desc_t *app_desc = (const esp_app_desc_t *)(buf + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t));
+    if ((image_header->magic != ESP_IMAGE_HEADER_MAGIC) || (app_desc->magic_word != ESP_APP_DESC_MAGIC_WORD)) {
+        free(buf);
+        return ota_direct_fail(req, "400 Bad Request", "not an ESP32 app image (use firmware.bin, not the zip)", false);
+    }
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: new firmware version: " +
+            std::string(app_desc->version, strnlen(app_desc->version, sizeof(app_desc->version))));
+
+    // Stop the flow at a safe point, so no round / camera / SD card access runs during the flash write
+    bool flow_was_running = false;
+    if (!StopMainFlowTaskAtSafePoint(OTA_DIRECT_FLOW_STOP_TIMEOUT_MS, &flow_was_running)) {
+        free(buf);
+        return ota_direct_fail(req, "503 Service Unavailable",
+                "flow round did not finish in time; upload again after the reboot", true);
+    }
+    if (flow_was_running) {
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: flow stopped for the update");
+    }
+
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: writing to partition " + std::string(update_partition->label) +
+            " at offset " + std::to_string(update_partition->address));
+
+    esp_ota_handle_t update_handle = 0;
+    esp_err_t err = esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle);
+    if (err != ESP_OK) {
+        free(buf);
+        return ota_direct_fail(req, "500 Internal Server Error", "esp_ota_begin failed (" + std::string(esp_err_to_name(err)) + ")",
+                flow_was_running);
+    }
+
+    bool recv_failed = false;
+    size_t written = 0;
+    err = esp_ota_write(update_handle, buf, filled);
+    if (err == ESP_OK) {
+        written += filled;
+    }
+
+    while ((err == ESP_OK) && (remaining > 0)) {
+        int n = ota_direct_recv(req, buf, (remaining < OTA_DIRECT_BUFSIZE) ? remaining : OTA_DIRECT_BUFSIZE);
+        if (n < 0) {
+            recv_failed = true;
+            break;
+        }
+        err = esp_ota_write(update_handle, buf, n);
+        if (err == ESP_OK) {
+            remaining -= n;
+            written += n;
+        }
+    }
+    free(buf);
+
+    if (recv_failed || (err != ESP_OK)) {
+        esp_ota_abort(update_handle);
+        std::string reason = recv_failed ? "connection lost after " + std::to_string(written) + " bytes"
+                                         : "esp_ota_write failed (" + std::string(esp_err_to_name(err)) + ")";
+        return ota_direct_fail(req, "500 Internal Server Error", reason, flow_was_running);
+    }
+
+    err = esp_ota_end(update_handle); // Validates the image (checksum / hash, chip id)
+    if (err != ESP_OK) {
+        std::string reason = (err == ESP_ERR_OTA_VALIDATE_FAILED) ? "image validation failed, image is corrupted"
+                                                                    : "esp_ota_end failed (" + std::string(esp_err_to_name(err)) + ")";
+        return ota_direct_fail(req, "400 Bad Request", reason, flow_was_running);
+    }
+
+    err = esp_ota_set_boot_partition(update_partition);
+    if (err != ESP_OK) {
+        return ota_direct_fail(req, "500 Internal Server Error",
+                "esp_ota_set_boot_partition failed (" + std::string(esp_err_to_name(err)) + ")", flow_was_running);
+    }
+
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: " + std::to_string(written) + " bytes written and verified, rebooting");
+    ota_direct_send(req, "200 OK", "Firmware update successful (" + std::to_string(written) + " bytes). Rebooting in 5s.\n");
+    doRebootOTA(); // Waits 5s (response goes out), then restarts; does not touch the SD card
+    return ESP_OK;
+}
+
+
 void register_server_ota_sdcard_uri(httpd_handle_t server)
 {
     ESP_LOGI(TAG, "Registering URI handlers");
@@ -715,6 +925,12 @@ void register_server_ota_sdcard_uri(httpd_handle_t server)
     camuri.uri       = "/reboot";
     camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_reboot);
     camuri.user_ctx  = (void*) "Reboot";    
+    httpd_register_uri_handler(server, &camuri);
+
+    camuri.method    = HTTP_POST;
+    camuri.uri       = "/ota_direct";
+    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_ota_direct);
+    camuri.user_ctx  = (void*) "Direct OTA";
     httpd_register_uri_handler(server, &camuri);
 
 }
