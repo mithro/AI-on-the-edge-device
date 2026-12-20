@@ -8,14 +8,17 @@ Layout (see STORAGE_DESIGN.md, "Card layout"):
     2  FAT32  AIOTE_LOG  256 MiB  log/manifest.txt + preallocated text slot files
     3  FAT32  AIOTE_IMG  rest     manifest.txt + preallocated image slot files, tmp/
 
-Every preallocated file is zero filled and is one contiguous run of clusters: the volumes are
-built from scratch and clusters are handed out strictly in order, then checked again.
+Every preallocated file is one contiguous run of clusters: the volumes are built from scratch
+and clusters are handed out strictly in order, then checked again. Text slots are zero filled;
+image slots are zero filled in an image file (free: holes) but, by default, not on a card.
 
 By default this writes an image FILE (sparse, so an 8 GB image takes seconds). Writing to a
-real card needs --device PATH --yes-really-erase.
+real card needs --device PATH --yes-really-erase, then typing the device name (or
+--expect-size BYTES when not run from a terminal).
 """
 
 import argparse
+import fnmatch
 import os
 import re
 import stat
@@ -25,7 +28,8 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fatfs  # noqa: E402
-from fatfs import MIB, SECTOR, FatBuilder, FatError, FatGeometry, ceil_div, fmt_size  # noqa: E402
+from fatfs import (MIB, SECTOR, FatBuilder, FatError, FatGeometry, FatVolume,  # noqa: E402
+                   ceil_div, fmt_size)
 
 ALIGN = 4 * MIB                     # partition and data-region alignment (SD allocation unit)
 P1_START = 4 * MIB
@@ -121,8 +125,11 @@ def parse_image_kind(spec):
 # Partition 1 contents
 
 def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=True,
-                     include_seed=True):
-    """Returns ([(path on P1, bytes)], [warnings])."""
+                     include_seed=True, old_card=None):
+    """Returns ([(path on P1, bytes)], [warnings]).
+
+    old_card: an OldCard (from --from-old-card); its seed files and models replace config_dir.
+    """
     files = []
     warnings = []
     html_dir = html_dir or os.path.join(sd_card_dir, "html")
@@ -144,6 +151,8 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
 
     models = {}
     up_cfg = os.path.join(sd_card_dir, "config")
+    if old_card is not None and config_dir:
+        raise PrepError("give --config-dir or --from-old-card, not both")
     for src in (up_cfg, config_dir):
         if not src or not os.path.isdir(src):
             continue
@@ -154,10 +163,23 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
                 if n in models and models[n] != data:
                     warnings.append("model %s from %s replaces the sd-card/ copy" % (n, src))
                 models[n] = data
+    if old_card is not None:
+        for n, data in sorted(old_card.models.items()):
+            if n in models and models[n] != data:
+                warnings.append("model %s from the old card replaces the sd-card/ copy" % n)
+            models[n] = data
     for n in sorted(models):
         files.append(("models/" + n, models[n]))
 
-    if include_seed:
+    if include_seed and old_card is not None:
+        seed_bytes = 0
+        for rel, data in old_card.seed:
+            files.append(("config_seed/" + rel, data))
+            seed_bytes += len(data)
+        if seed_bytes > 400 * 1024:
+            warnings.append("config_seed is %s; the settings flash partition is 448 KiB"
+                            % fmt_size(seed_bytes))
+    elif include_seed:
         seed_src = config_dir or up_cfg
         if config_dir and not os.path.isfile(os.path.join(config_dir, "config.ini")):
             raise PrepError("--config-dir %s has no config.ini" % config_dir)
@@ -174,6 +196,112 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
     if include_demo and os.path.isdir(demo):
         add_tree(demo, "demo")
     return files, warnings
+
+
+# ---------------------------------------------------------------------------------------------
+# --from-old-card: settings from a camera's existing single-partition card
+
+OLD_FIXED = ("config.ini", "reference.jpg", "align.txt", "prevalue.ini")
+OLD_FAT_TYPES = (0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E)
+
+
+class OldCard:
+    """What --from-old-card takes from an old card: seed files and models, nothing else.
+
+    seed: [(path under config_seed/, bytes)]; models: {name: bytes}; skipped: [old path].
+    """
+
+    def __init__(self, source):
+        self.source = source
+        self.seed = []
+        self.models = {}
+        self.skipped = []
+
+    def take(self, rel, data):
+        """rel: path below the old card's config/ folder."""
+        parts = rel.split("/")
+        name = parts[-1]
+        low = name.lower()
+        if len(parts) == 1 and low in OLD_FIXED:
+            self.seed.append((low, data))     # the firmware opens these by lower-case name
+        elif len(parts) == 1 and fnmatch.fnmatch(low, "ref*.jpg"):
+            self.seed.append((name, data))
+        elif len(parts) == 1 and low.endswith(".tflite"):
+            self.models[name] = data
+        elif len(parts) > 1 and parts[0].lower() == "certs":
+            self.seed.append(("certs/" + "/".join(parts[1:]), data))
+        else:
+            self.skipped.append("config/" + rel)
+
+    def finish(self):
+        if not any(rel == "config.ini" for rel, _ in self.seed):
+            raise PrepError("--from-old-card %s: no config/config.ini found" % self.source)
+        self.seed.sort()
+        return self
+
+
+def read_old_card(source):
+    """Reads an old card's config/ folder and wlan.ini from a directory (the card's top
+    folder, e.g. where it is mounted) or from a card image / device (opened read only)."""
+    oc = OldCard(source)
+    if os.path.isdir(source):
+        names = {n.lower(): n for n in os.listdir(source)}
+        if "config" not in names or not os.path.isdir(os.path.join(source, names["config"])):
+            raise PrepError("--from-old-card %s has no config/ folder; give the old card's top "
+                            "folder (for just a config folder use --config-dir)" % source)
+        cfg = os.path.join(source, names["config"])
+        for root, dirs, files in os.walk(cfg):
+            dirs.sort()
+            for n in sorted(files):
+                full = os.path.join(root, n)
+                with open(full, "rb") as f:
+                    oc.take(os.path.relpath(full, cfg).replace(os.sep, "/"), f.read())
+        if "wlan.ini" in names and os.path.isfile(os.path.join(source, names["wlan.ini"])):
+            with open(os.path.join(source, names["wlan.ini"]), "rb") as f:
+                oc.seed.append(("wlan.ini", f.read()))
+        return oc.finish()
+    try:
+        f = open(source, "rb")
+    except OSError as e:
+        raise PrepError("--from-old-card %s: %s" % (source, e))
+    with f:
+        vol = _find_old_volume(f)
+        if vol is None:
+            raise PrepError("--from-old-card %s: no FAT volume with a config/ folder found"
+                            % source)
+        cfg = vol.lookup("/config")
+        for path, e in vol.walk(cfg.first_cluster):
+            if not e.is_dir:
+                oc.take(path.lstrip("/"), vol.read_file(e))
+        for e in vol.listdir(0):
+            if not e.is_dir and e.name.lower() == "wlan.ini":
+                oc.seed.append(("wlan.ini", vol.read_file(e)))
+                break
+    return oc.finish()
+
+
+def _find_old_volume(f):
+    """The first FAT volume (an MBR partition, else a "super floppy" at offset 0) that has a
+    config/ directory, or None."""
+    f.seek(0)
+    sector = f.read(SECTOR)
+    offsets = []
+    try:
+        _, parts = fatfs.parse_mbr(sector)
+        offsets += [p["first_lba"] * SECTOR for p in parts
+                    if p["type"] in OLD_FAT_TYPES and p["first_lba"]]
+    except FatError:
+        pass
+    offsets.append(0)
+    for off in offsets:
+        try:
+            vol = FatVolume(f, off)
+            cfg = vol.lookup("/config")
+        except (FatError, OSError, ValueError, struct.error):
+            continue
+        if cfg is not None and cfg.is_dir:
+            return vol
+    return None
 
 
 # ---------------------------------------------------------------------------------------------
@@ -254,6 +382,7 @@ def build_p2(sectors, first_lba, text_kinds, stamp):
     cb = fatfs.choose_cluster_bytes(32, sectors, 4096, ALIGN)
     geo = FatGeometry(32, sectors, cb, ALIGN, hidden_sectors=first_lba)
     b = FatBuilder(geo, "AIOTE_LOG", _vol_id(), stamp)
+    b.pad_alignment(tail_align=ALIGN)
     b.add_file("log/manifest.txt", data="".join(k.manifest_line() for k in text_kinds).encode())
     for k in text_kinds:
         b.mkdir(k.dir)
@@ -266,7 +395,7 @@ def build_p2(sectors, first_lba, text_kinds, stamp):
     return b
 
 
-def build_p3(sectors, first_lba, image_kinds, reserve_bytes, stamp):
+def build_p3(sectors, first_lba, image_kinds, reserve_bytes, stamp, zero_images=True):
     smallest = min(k.slot_bytes for k in image_kinds)
     pref = 16 * 1024
     while pref > smallest and pref > SECTOR:
@@ -274,14 +403,26 @@ def build_p3(sectors, first_lba, image_kinds, reserve_bytes, stamp):
     cb = fatfs.choose_cluster_bytes(32, sectors, pref, ALIGN)
     geo = FatGeometry(32, sectors, cb, ALIGN, hidden_sectors=first_lba)
     reserve = ceil_div(reserve_bytes, cb)
+    # Alignment gaps: before the first slot of each kind, and after the last slot (tail pad).
     align_waste = (len(image_kinds) + 1) * ceil_div(ALIGN, cb)
-    avail = geo.clusters - reserve - align_waste - 64
+    room = geo.clusters - align_waste - 64
+    if reserve >= room:
+        raise PrepError("--img-free-mib %d is more than partition 3 (%s) can keep free; it "
+                        "must leave room for the image slots (at most about %d here)"
+                        % (reserve_bytes // MIB, fmt_size(sectors * SECTOR),
+                           max(0, room * cb // MIB - 1)))
+    avail = room - reserve
     fixed = [k for k in image_kinds if k.percent is None]
     shared = [k for k in image_kinds if k.percent is not None]
-    for k in fixed:
-        avail -= k.slots * ceil_div(k.slot_bytes, cb) + _dir_clusters_for(k.slots, cb)
-    if avail < 0:
-        raise PrepError("fixed image slot counts do not fit in partition 3")
+    need_fixed = sum(k.slots * ceil_div(k.slot_bytes, cb) + _dir_clusters_for(k.slots, cb)
+                     for k in fixed)
+    if need_fixed > avail:
+        raise PrepError("the fixed image slot counts (%s) need %s but partition 3 has %s after "
+                        "keeping %d MiB free (--img-free-mib); use fewer slots"
+                        % (", ".join("%s x%d" % (k.name, k.slots) for k in fixed),
+                           fmt_size(need_fixed * cb), fmt_size(avail * cb),
+                           reserve_bytes // MIB))
+    avail -= need_fixed
     if sum(k.percent for k in shared) > 100.0001:
         raise PrepError("image kind percentages add up to more than 100")
     scale = 1.0
@@ -294,8 +435,11 @@ def build_p3(sectors, first_lba, image_kinds, reserve_bytes, stamp):
                     _dir_clusters_for(k.slots, cb) > budget:
                 k.slots -= 1
         if any(k.slots < 1 for k in image_kinds):
-            raise PrepError("partition 3 is too small for the image kinds")
+            raise PrepError("partition 3 (%s) has no room for one slot of each image kind "
+                            "after keeping %d MiB free (--img-free-mib)"
+                            % (fmt_size(sectors * SECTOR), reserve_bytes // MIB))
         b = FatBuilder(geo, "AIOTE_IMG", _vol_id(), stamp)
+        b.pad_alignment(tail_align=ALIGN)
         b.add_file("manifest.txt",
                    data="".join(k.manifest_line() for k in image_kinds).encode())
         b.mkdir("tmp")
@@ -304,7 +448,8 @@ def build_p3(sectors, first_lba, image_kinds, reserve_bytes, stamp):
                 b.mkdir("%s/%03d" % (k.dir, d))
         for k in image_kinds:
             for i in range(k.slots):
-                b.add_file(k.slot_path(i), size=k.slot_bytes, align=ALIGN if i == 0 else 0)
+                b.add_file(k.slot_path(i), size=k.slot_bytes, align=ALIGN if i == 0 else 0,
+                           zero=zero_images)
         try:
             b.layout()
         except FatError:
@@ -318,7 +463,7 @@ def build_p3(sectors, first_lba, image_kinds, reserve_bytes, stamp):
 
 def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64, log_mib=256,
               text_specs=None, image_specs=None, img_free_mib=32, include_demo=True,
-              include_seed=True, stamp=None):
+              include_seed=True, stamp=None, old_card=None, zero_images=True):
     stamp = time.time() if stamp is None else stamp
     card_bytes -= card_bytes % SECTOR
     text_kinds = [parse_text_kind(s) for s in (text_specs or DEFAULT_TEXT)]
@@ -332,19 +477,38 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
             raise PrepError("image kind %s: slot size below 4 KiB is too small for a JPEG"
                             % k.name)
 
+    for name, val in (("--ro-mib", ro_mib), ("--log-mib", log_mib)):
+        if val <= 0 or val % 4:
+            raise PrepError("%s must be a positive multiple of 4, not %d" % (name, val))
+    if img_free_mib < 0:
+        raise PrepError("--img-free-mib must not be negative")
     p1_size = ro_mib * MIB
     p2_start = P1_START + p1_size
     p2_size = log_mib * MIB
     p3_start = p2_start + p2_size
-    if ro_mib % 4 or log_mib % 4:
-        raise PrepError("--ro-mib and --log-mib must be multiples of 4")
     p3_size = (card_bytes - p3_start) // ALIGN * ALIGN
     if p3_size < 64 * MIB:
-        raise PrepError("card of %s is too small (partition 3 would be %s)"
-                        % (fmt_size(card_bytes), fmt_size(max(p3_size, 0))))
+        max_log = (card_bytes - P1_START - p1_size - 64 * MIB) // ALIGN * 4
+        if max_log >= 4:
+            hint = "the largest --log-mib that fits with --ro-mib %d is %d" % (ro_mib, max_log)
+        else:
+            hint = "--ro-mib %d alone leaves no room; use a smaller --ro-mib or a bigger card" \
+                % ro_mib
+        raise PrepError("card of %s is too small for --ro-mib %d and --log-mib %d: partition 3 "
+                        "would be %s and needs at least 64 MiB (%s)"
+                        % (fmt_size(card_bytes), ro_mib, log_mib, fmt_size(max(p3_size, 0)),
+                           hint))
+    text_need = sum(k.slots * k.slot_bytes for k in text_kinds)
+    if text_need + 8 * MIB > p2_size:
+        raise PrepError("the text slots need %s (plus a few MiB for the file system) but "
+                        "--log-mib %d gives %s; use --log-mib %d or more, or fewer/smaller "
+                        "--text slots" % (fmt_size(text_need), log_mib, fmt_size(p2_size),
+                                          ceil_div(text_need + 8 * MIB + len(text_kinds) * ALIGN,
+                                                   ALIGN) * 4))
     warnings = []
 
-    files, w = collect_ro_files(sd_card_dir, html_dir, config_dir, include_demo, include_seed)
+    files, w = collect_ro_files(sd_card_dir, html_dir, config_dir, include_demo, include_seed,
+                                old_card)
     warnings += w
     prepared = ("created=%s\ntool=tools/sdcard/prepare_sdcard.py\ncard_bytes=%d\n"
                 % (time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(stamp)), card_bytes))
@@ -358,7 +522,7 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
         raise PrepError("partition 2 (%s): %s; try a bigger --log-mib or fewer text slots"
                         % (fmt_size(p2_size), e))
     b3 = build_p3(p3_size // SECTOR, p3_start // SECTOR, image_kinds, img_free_mib * MIB,
-                  stamp)
+                  stamp, zero_images)
     parts = [
         PartPlan(1, "AIOTE_RO", 16, PTYPE_FAT16_LBA, P1_START // SECTOR, p1_size // SECTOR, b1),
         PartPlan(2, "AIOTE_LOG", 32, PTYPE_FAT32_LBA, p2_start // SECTOR, p2_size // SECTOR, b2),
@@ -390,6 +554,9 @@ class ImageTarget:
         os.ftruncate(self.fd, size)
         self.size = size
 
+    def begin(self, total):
+        pass
+
     def write(self, off, data):
         if off + len(data) > self.size:
             raise PrepError("internal: write beyond the end of the image")
@@ -398,17 +565,31 @@ class ImageTarget:
     def zero(self, off, length):
         pass  # freshly truncated file: already reads as zero
 
+    def sync(self, label=None):
+        os.fsync(self.fd)
+
     def close(self):
         os.fsync(self.fd)
         os.close(self.fd)
 
 
+BLKRRPART = 0x125F      # re-read the partition table
+BLKFLSBUF = 0x1261      # flush and drop the device's buffer cache
+
+
 class DeviceTarget:
-    """A real card (or, for testing, an existing regular file): every zero range is written."""
+    """A real card (or, for testing, an existing regular file): every zero range is written.
+
+    Writes go through the page cache; the target syncs every SYNC_EVERY bytes so the progress
+    shown is what has reached the card, and before verifying it drops the cache (BLKFLSBUF on a
+    block device, posix_fadvise DONTNEED on a file) so the check reads the card itself.
+    """
 
     CHUNK = 4 * MIB
+    SYNC_EVERY = 64 * MIB
 
-    def __init__(self, path, allow_large=False, allow_fixed=False, quiet=False):
+    def __init__(self, path, allow_large=False, allow_fixed=False, quiet=False,
+                 sys_root="/sys", mounts="/proc/mounts"):
         st = os.stat(path)
         self.path = path
         self.quiet = quiet
@@ -416,7 +597,7 @@ class DeviceTarget:
         if not self.is_block and not stat.S_ISREG(st.st_mode):
             raise PrepError("%s is neither a block device nor a regular file" % path)
         if self.is_block:
-            check_device_safe(path, allow_fixed)
+            check_device_safe(path, allow_fixed, sys_root, mounts)
         flags = os.O_RDWR | (os.O_EXCL if self.is_block else 0)
         try:
             self.fd = os.open(path, flags)
@@ -427,12 +608,30 @@ class DeviceTarget:
             os.close(self.fd)
             raise PrepError("%s is %s; refusing a device over 64 GiB without --allow-large"
                             % (path, fmt_size(self.size)))
-        self.zero_total = 0
-        self.zero_done = 0
+        self.total = 0
+        self.done = 0
+        self.unsynced = 0
         self._last_pct = -1
+        self.ioctl = None           # tests replace it; None: fcntl.ioctl
+        self.warn = lambda msg: print("warning: " + msg, file=sys.stderr, flush=True)
+
+    def read(self, off, n):
+        return os.pread(self.fd, n, off)
+
+    def begin(self, total):
+        self.total = total
+
+    def _wrote(self, n):
+        self.done += n
+        self.unsynced += n
+        if self.unsynced >= self.SYNC_EVERY:
+            os.fdatasync(self.fd)
+            self.unsynced = 0
+            self._progress()
 
     def write(self, off, data):
         os.pwrite(self.fd, data, off)
+        self._wrote(len(data))
 
     def zero(self, off, length):
         buf = bytes(self.CHUNK)
@@ -441,73 +640,267 @@ class DeviceTarget:
             n = min(self.CHUNK, end - off)
             os.pwrite(self.fd, buf[:n] if n < self.CHUNK else buf, off)
             off += n
-            self.zero_done += n
-            self._progress()
+            self._wrote(n)
 
     def _progress(self):
-        if self.quiet or not self.zero_total:
+        if self.quiet or not self.total:
             return
-        pct = int(100 * self.zero_done / self.zero_total)
-        if pct != self._last_pct and pct % 5 == 0:
+        pct = int(100 * min(self.done, self.total) / self.total)
+        if pct != self._last_pct and (pct // 5 != self._last_pct // 5):
             self._last_pct = pct
-            print("  zero fill %3d%% (%s of %s)"
-                  % (pct, fmt_size(self.zero_done), fmt_size(self.zero_total)),
+            print("  written to the card %3d%% (%s of %s)"
+                  % (pct, fmt_size(self.done), fmt_size(self.total)),
                   file=sys.stderr, flush=True)
 
-    def close(self):
+    def sync(self, label=None):
+        if label and not self.quiet:
+            print(label, file=sys.stderr, flush=True)
         os.fsync(self.fd)
-        if self.is_block:
-            try:
-                import fcntl
-                fcntl.ioctl(self.fd, 0x125F)  # BLKRRPART: re-read the partition table
-            except OSError:
-                pass
-        os.close(self.fd)
+        self.unsynced = 0
+        self._progress()
+
+    def _do_ioctl(self, req):
+        if self.ioctl is not None:
+            return self.ioctl(self.fd, req)
+        import fcntl
+        return fcntl.ioctl(self.fd, req)
+
+    def close(self):
+        """Flush to the card, drop cached copies of its blocks, re-read its partition table."""
+        try:
+            self.sync()
+            dropped = False
+            if self.is_block:
+                try:
+                    self._do_ioctl(BLKFLSBUF)
+                    dropped = True
+                except OSError as e:
+                    self.warn("could not drop the cache of %s (BLKFLSBUF: %s); the check "
+                              "below may read cached data" % (self.path, e))
+            if not dropped and hasattr(os, "posix_fadvise"):
+                os.posix_fadvise(self.fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            if self.is_block:
+                try:
+                    self._do_ioctl(BLKRRPART)
+                except OSError as e:
+                    self.warn("the kernel did not re-read the partition table of %s (%s); run "
+                              "'sudo partprobe %s' or unplug and replug the card"
+                              % (self.path, e, self.path))
+        finally:
+            os.close(self.fd)
 
 
-def check_device_safe(path, allow_fixed):
+def _sys_read(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read().decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+
+
+def check_device_safe(path, allow_fixed, sys_root="/sys", mounts="/proc/mounts"):
     real = os.path.realpath(path)
     name = os.path.basename(real)
-    with open("/proc/mounts") as f:
+    with open(mounts) as f:
         for line in f:
-            src = line.split()[0]
-            if src.startswith("/dev/") and os.path.realpath(src).startswith(real):
-                raise PrepError("%s is mounted (%s); unmount it first" % (src, line.split()[1]))
-    sysdir = "/sys/class/block/%s" % name
+            fields = line.split()
+            if len(fields) < 2:
+                continue
+            src = fields[0]
+            if not src.startswith("/"):
+                continue
+            rsrc = os.path.realpath(src)
+            if rsrc == real or (rsrc.startswith(real) and
+                                re.match(r"^p?\d+$", rsrc[len(real):])):
+                raise PrepError("%s is mounted (%s); unmount it first" % (src, fields[1]))
+    sysdir = os.path.join(sys_root, "class", "block", name)
     if os.path.exists(os.path.join(sysdir, "partition")):
         raise PrepError("%s is a partition; give the whole card, e.g. /dev/sdX or /dev/mmcblkN"
                         % path)
-    removable = "0"
+    if allow_fixed:
+        return
+    if _sys_read(os.path.join(sysdir, "removable")) == "1":
+        return
+    if name.startswith("mmcblk"):
+        mtype = _sys_read(os.path.join(sysdir, "device", "type"))
+        if mtype == "SD":
+            return
+        raise PrepError("%s is an MMC device of type %r, not an SD card (built-in eMMC?); "
+                        "use --allow-fixed if sure" % (path, mtype))
+    raise PrepError("%s does not look like a removable card; use --allow-fixed if sure"
+                    % path)
+
+
+def device_identity(path, sys_root="/sys"):
+    """[(what, value)] about a block device from sysfs: size, vendor, model, serial, ..."""
+    name = os.path.basename(os.path.realpath(path))
+    sysdir = os.path.join(sys_root, "class", "block", name)
+    out = []
+    sectors = _sys_read(os.path.join(sysdir, "size"))
+    if sectors and sectors.isdigit():
+        out.append(("size", "%d bytes (%s)" % (int(sectors) * 512, fmt_size(int(sectors) * 512))))
+    dev = os.path.join(sysdir, "device")
+    for what, fn in (("vendor", "vendor"), ("model", "model"), ("type", "type"),
+                     ("name", "name"), ("manfid", "manfid"), ("oemid", "oemid"),
+                     ("date", "date")):
+        v = _sys_read(os.path.join(dev, fn))
+        if v:
+            out.append((what, v))
+    serial = _sys_read(os.path.join(dev, "serial"))
+    if not serial:
+        # USB card readers: the serial number sits on the USB device a few levels up.
+        d = os.path.realpath(dev) if os.path.exists(dev) else None
+        for _ in range(8):
+            if not d or d == os.path.dirname(d):
+                break
+            d = os.path.dirname(d)
+            serial = _sys_read(os.path.join(d, "serial"))
+            if serial:
+                prod = _sys_read(os.path.join(d, "product"))
+                if prod:
+                    out.append(("usb product", prod))
+                break
+    if serial:
+        out.append(("serial", serial))
+    rem = _sys_read(os.path.join(sysdir, "removable"))
+    if rem is not None:
+        out.append(("removable", "yes" if rem == "1" else "no"))
+    parts = []
+    if os.path.isdir(sysdir):
+        for n in sorted(os.listdir(sysdir)):
+            if n.startswith(name) and os.path.exists(os.path.join(sysdir, n, "partition")):
+                sz = _sys_read(os.path.join(sysdir, n, "size"))
+                parts.append("%s %s" % (n, fmt_size(int(sz) * 512) if sz and sz.isdigit()
+                                        else "?"))
+    if parts:
+        out.append(("partitions", ", ".join(parts)))
+    return out
+
+
+def existing_layout(read):
+    """Describe what is on a card now, read with read(offset, n): MBR or GPT partitions and the
+    FAT volume labels. Never raises."""
+    class _F:
+        def __init__(self):
+            self.pos = 0
+
+        def seek(self, p, whence=0):
+            self.pos = p
+
+        def read(self, n):
+            data = read(self.pos, n)
+            self.pos += len(data)
+            return data
+
+    out = []
     try:
-        with open(os.path.join(sysdir, "removable")) as f:
-            removable = f.read().strip()
-    except OSError:
-        pass
-    if removable != "1" and not name.startswith("mmcblk") and not allow_fixed:
-        raise PrepError("%s does not look like a removable card; use --allow-fixed if sure"
-                        % path)
+        sector = read(0, SECTOR)
+        _, parts = fatfs.parse_mbr(sector)
+    except (FatError, OSError) as e:
+        return ["no partition table (%s)" % e]
+    if any(p["type"] == 0xEE for p in parts):
+        return _gpt_layout(read) or ["GPT (unreadable)"]
+    for p in parts:
+        desc = "partition %d: type 0x%02X, %s at %s" % (
+            p["index"], p["type"], fmt_size(p["sector_count"] * SECTOR),
+            fmt_size(p["first_lba"] * SECTOR))
+        try:
+            v = FatVolume(_F(), p["first_lba"] * SECTOR)
+            desc += ", FAT%d label %r" % (v.fat_type, v.label)
+        except (FatError, OSError, ValueError, struct.error):
+            desc += ", no FAT file system"
+        out.append(desc)
+    return out or ["MBR with no partitions"]
+
+
+def _gpt_layout(read):
+    try:
+        hdr = read(SECTOR, SECTOR)
+        if hdr[:8] != b"EFI PART":
+            return None
+        ent_lba, count, ent_size = struct.unpack_from("<QII", hdr, 72)
+        count = min(count, 128)
+        raw = read(ent_lba * SECTOR, count * ent_size)
+        out = []
+        for i in range(count):
+            e = raw[i * ent_size:(i + 1) * ent_size]
+            if len(e) < 128 or e[:16] == bytes(16):
+                continue
+            first, last = struct.unpack_from("<QQ", e, 32)
+            label = e[56:128].decode("utf-16-le", "replace").split("\x00", 1)[0]
+            out.append("GPT partition %d: %s, name %r" % (
+                i + 1, fmt_size((last - first + 1) * SECTOR), label))
+        return out or ["GPT with no partitions"]
+    except (OSError, struct.error):
+        return None
+
+
+def confirm_device(target, expect_size=None, identity=(), stdin=None, out=None):
+    """Show what is about to be erased and get the user's confirmation: on a terminal they type
+    the device name; otherwise --expect-size must be given (and must match either way)."""
+    stdin = sys.stdin if stdin is None else stdin
+    out = sys.stderr if out is None else out
+    real = os.path.realpath(target.path)
+    print("About to ERASE %s%s:" % (target.path, "" if real == target.path else " (%s)" % real),
+          file=out)
+    print("  %-12s %d bytes (%s)" % ("size", target.size, fmt_size(target.size)), file=out)
+    for what, val in identity:
+        if what != "size":
+            print("  %-12s %s" % (what, val), file=out)
+    for line in existing_layout(target.read):
+        print("  now: " + line, file=out)
+    out.flush()
+    if expect_size is not None and expect_size != target.size:
+        raise PrepError("--expect-size %d does not match %s, which is %d bytes; wrong device?"
+                        % (expect_size, target.path, target.size))
+    try:
+        tty = stdin.isatty()
+    except (AttributeError, ValueError):
+        tty = False
+    if not tty:
+        if expect_size is None:
+            raise PrepError("not run from a terminal, so the device name cannot be typed: add "
+                            "--expect-size BYTES with the card's exact size "
+                            "(sudo blockdev --getsize64 %s)" % target.path)
+        return
+    names = {target.path, real, os.path.basename(real), os.path.basename(target.path)}
+    print("Type the device name (%s) to erase it, anything else to stop: "
+          % os.path.basename(real), end="", file=out, flush=True)
+    answer = stdin.readline().strip()
+    if answer not in names:
+        raise PrepError("not confirmed; nothing was written")
 
 
 def write_card(plan, target):
+    """Write order, so an interrupted run never leaves a card that looks prepared:
+    LBA 0 zeroed (old MBR gone), zero ranges, FATs/directories/file contents, boot sectors,
+    sync, and the new MBR last."""
     card = plan.card_bytes
-    target.write(0, plan.mbr())
     zeros = [(SECTOR, P1_START - SECTOR)]           # old partition tables, GPT header
     if card > 2 * MIB:
         tail = card - MIB                              # backup GPT lives in the last sectors
         last_end = plan.parts[-1].offset + plan.parts[-1].size
         zeros.append((max(tail, last_end), card - max(tail, last_end)))
-    writes = []
+    meta, boot = [], []
     for p in plan.parts:
         w, z = p.builder.render()
-        writes += [(p.offset + off, data) for off, data in w]
+        reserved_end = p.builder.geo.fat_start * SECTOR
+        for off, data in w:
+            (boot if off < reserved_end else meta).append((p.offset + off, data))
         zeros += [(p.offset + off, ln) for off, ln in z]
-    if isinstance(target, DeviceTarget):
-        target.zero_total = sum(ln for _, ln in zeros)
+    zeros = [(off, ln) for off, ln in zeros if ln > 0]
+    target.begin(SECTOR + sum(ln for _, ln in zeros) + sum(len(d) for _, d in meta + boot) +
+                 SECTOR)
+    target.write(0, bytes(SECTOR))
+    target.sync()
     for off, ln in zeros:
-        if ln > 0:
-            target.zero(off, ln)
-    for off, data in writes:
+        target.zero(off, ln)
+    for off, data in meta:
         target.write(off, data)
+    for off, data in boot:
+        target.write(off, data)
+    target.sync("  flushing to the card... (can take a while)")
+    target.write(0, plan.mbr())
 
 
 # ---------------------------------------------------------------------------------------------
@@ -528,7 +921,18 @@ def main(argv=None):
                     help="confirm that everything on --device is destroyed")
     ap.add_argument("--allow-large", action="store_true", help="allow a device over 64 GiB")
     ap.add_argument("--allow-fixed", action="store_true",
-                    help="allow a device not reported as removable")
+                    help="allow a device not reported as removable (or an MMC device that is "
+                         "not an SD card)")
+    ap.add_argument("--expect-size", type=int, metavar="BYTES",
+                    help="the card's exact size in bytes (blockdev --getsize64); must match. "
+                         "Needed with --device when not run from a terminal, where the device "
+                         "name cannot be typed to confirm")
+    zg = ap.add_mutually_exclusive_group()
+    zg.add_argument("--zero-images", dest="zero_images", action="store_const", const=True,
+                    help="write zeros over every image slot (on a card: nearly the whole card)")
+    zg.add_argument("--no-zero-images", dest="zero_images", action="store_const", const=False,
+                    help="leave old data in the image slots (default with --device; readers "
+                         "use only the index length)")
     ap.add_argument("--force", action="store_true", help="replace an existing image file")
     ap.add_argument("--plan-only", action="store_true", help="print the layout, write nothing")
     ap.add_argument("--sd-card-dir", default=default_sd,
@@ -538,6 +942,11 @@ def main(argv=None):
                     help="a camera's config folder (config.ini, ref*.jpg, certs/); copied to "
                          "config_seed/ on partition 1, its *.tflite to models/. "
                          "Default: <sd-card-dir>/config")
+    ap.add_argument("--from-old-card", metavar="IMAGE_OR_DIR",
+                    help="take the settings from a camera's existing (single partition) card: "
+                         "an image of it, or its top folder. Copies config/config.ini, ref*.jpg, "
+                         "reference.jpg, align.txt, prevalue.ini, certs/ and the top-level "
+                         "wlan.ini to config_seed/, config/*.tflite to models/; nothing else")
     ap.add_argument("--no-seed", action="store_true", help="no config_seed/ on partition 1")
     ap.add_argument("--no-demo", action="store_true", help="leave out demo/")
     ap.add_argument("--ro-mib", type=int, default=64, help="partition 1 size (default 64)")
@@ -568,6 +977,20 @@ def main(argv=None):
                            "raw=256KiB@%g" % (100 - args.roi_percent)]
         if args.device and args.output:
             raise PrepError("give either an image file or --device, not both")
+        if args.from_old_card and args.config_dir:
+            raise PrepError("give --config-dir or --from-old-card, not both")
+        if args.from_old_card and args.no_seed:
+            raise PrepError("--from-old-card only fills config_seed/; it makes no sense with "
+                            "--no-seed")
+        old_card = read_old_card(args.from_old_card) if args.from_old_card else None
+        if old_card is not None and not args.quiet:
+            print("From the old card %s: config_seed/ gets %s; models/ gets %s"
+                  % (args.from_old_card, ", ".join(r for r, _ in old_card.seed),
+                     ", ".join(sorted(old_card.models)) or "nothing"))
+            if old_card.skipped:
+                print("  not copied: %s" % ", ".join(old_card.skipped[:20]) +
+                      (" and %d more" % (len(old_card.skipped) - 20)
+                       if len(old_card.skipped) > 20 else ""))
         target = None
         if args.device:
             if not args.yes_really_erase and not args.plan_only:
@@ -581,6 +1004,12 @@ def main(argv=None):
             else:
                 target = DeviceTarget(args.device, args.allow_large, args.allow_fixed,
                                       args.quiet)
+                try:
+                    confirm_device(target, args.expect_size,
+                                   device_identity(args.device) if target.is_block else ())
+                except BaseException:
+                    os.close(target.fd)
+                    raise
                 card_bytes = target.size
         else:
             if not args.size:
@@ -589,9 +1018,18 @@ def main(argv=None):
                 raise PrepError("give an image file name (or --device)")
             card_bytes = fatfs.parse_size(args.size)
 
-        plan = plan_card(card_bytes, args.sd_card_dir, args.html_dir, args.config_dir,
-                         args.ro_mib, args.log_mib, args.text, image_specs, args.img_free_mib,
-                         not args.no_demo, not args.no_seed)
+        zero_images = args.zero_images
+        if zero_images is None:
+            zero_images = target is None        # free in a sparse image, slow on a card
+        try:
+            plan = plan_card(card_bytes, args.sd_card_dir, args.html_dir, args.config_dir,
+                             args.ro_mib, args.log_mib, args.text, image_specs,
+                             args.img_free_mib, not args.no_demo, not args.no_seed,
+                             old_card=old_card, zero_images=zero_images)
+        except BaseException:
+            if target is not None:
+                os.close(target.fd)         # nothing written yet
+            raise
         for w in plan.warnings:
             print("warning: " + w, file=sys.stderr)
         if not args.quiet:
@@ -600,6 +1038,9 @@ def main(argv=None):
             return 0
         if target is None:
             target = ImageTarget(args.output, plan.card_bytes, args.force)
+        elif not args.quiet:
+            print("Image slots: %s" % ("zero filled (--zero-images)" if zero_images else
+                                       "old data left in place (readers use the index length)"))
         t0 = time.time()
         try:
             write_card(plan, target)

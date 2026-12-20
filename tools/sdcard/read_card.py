@@ -8,6 +8,8 @@
 
 Text slots are trimmed at the first NUL byte. Images are cut to the length recorded in the
 image index (partition 2, log/images); the rest of an image slot is old data and is ignored.
+A slot whose FAT chain is damaged is read straight from its first cluster for the slot size
+(slot files are contiguous by construction) and the damage is listed under problems.
 """
 
 import argparse
@@ -24,6 +26,7 @@ EXPECTED = {1: ("AIOTE_RO", 16, (0x04, 0x06, 0x0E)),
             2: ("AIOTE_LOG", 32, (0x0B, 0x0C)),
             3: ("AIOTE_IMG", 32, (0x0B, 0x0C))}
 MANIFEST_PATH = {2: "/log/manifest.txt", 3: "/manifest.txt"}
+DEFAULT_EXT = {2: "txt", 3: "jpg"}
 MANIFEST_RE = re.compile(
     r"^kind=([a-z][a-z0-9_]*) dir=(\S+) slots=(\d+) bytes=(\d+)(?: ext=(txt|jpg))?$")
 HEADER_RE = re.compile(r"^# aiote slot day=(\d{4}-\d{2}-\d{2}) kind=(\S+)\s*$")
@@ -43,16 +46,19 @@ class Kind:
         return "/%s/slot_%02d.txt" % (self.dir, i)
 
 
-def parse_manifest(text):
+def parse_manifest(text, default_ext="txt"):
+    """Manifest lines -> [Kind]. A line without ext= gets default_ext (txt on partition 2,
+    jpg on partition 3). Lines may end in \\r\\n."""
     kinds = []
-    for n, line in enumerate(text.splitlines(), 1):
+    for n, line in enumerate(text.split("\n"), 1):
+        line = line.rstrip("\r")
         if not line.strip():
             continue
         m = MANIFEST_RE.match(line)
         if not m:
             raise FatError("manifest line %d not understood: %r" % (n, line))
         kinds.append(Kind(m.group(1), m.group(2).strip("/"), int(m.group(3)), int(m.group(4)),
-                          m.group(5) or "txt"))
+                          m.group(5) or default_ext))
     return kinds
 
 
@@ -81,7 +87,8 @@ class Card:
             if v is None:
                 continue
             try:
-                self.kinds[idx] = parse_manifest(v.read_path(mpath).decode("ascii"))
+                self.kinds[idx] = parse_manifest(v.read_path(mpath).decode("ascii"),
+                                                 DEFAULT_EXT[idx])
             except (FatError, UnicodeDecodeError) as e:
                 self.manifest_errors[idx] = str(e)
 
@@ -119,13 +126,33 @@ class Card:
                     out[int(m.group(1))] = e
         return out
 
-    def read_text_slot(self, entry, chunk=64 * 1024):
-        """Slot contents up to the first NUL byte."""
+    def read_raw(self, idx, entry, nbytes):
+        """nbytes straight from a file's first cluster, ignoring the FAT (for a slot file whose
+        chain is damaged: slots are contiguous by construction). Stops at the volume end."""
+        v = self.vols[idx]
+        if not 2 <= entry.first_cluster < v.clusters + 2:
+            raise FatError("first cluster %d is outside the volume" % entry.first_cluster)
+        off = v.cluster_offset(entry.first_cluster)
+        end = min(off + nbytes, v.cluster_offset(v.clusters + 2))
+        self.f.seek(v.offset + off)
+        return self.f.read(max(0, end - off))
+
+    def read_text_slot(self, entry, chunk=64 * 1024, slot_bytes=None, problems=None):
+        """Slot contents up to the first NUL byte. If the slot's FAT chain is damaged and
+        `problems` is a list, the problem is added there and the slot is read raw from its
+        first cluster for slot_bytes (default: the size in its directory entry)."""
         v = self.vols[2]
-        off, n, contiguous = v.extent(entry)
         out = bytearray()
-        if not contiguous:
-            data = v.read_file(entry)
+        try:
+            off, n, contiguous = v.extent(entry)
+            if not contiguous:
+                data = v.read_file(entry)
+                return data.split(b"\0", 1)[0]
+        except FatError as e:
+            if problems is None:
+                raise
+            problems.append("%s; read raw from its first cluster" % e)
+            data = self.read_raw(2, entry, slot_bytes or entry.size)
             return data.split(b"\0", 1)[0]
         pos, end = 0, entry.size
         while pos < end:
@@ -196,8 +223,15 @@ def verify_card(card, deep=False, notes=None):
             probs.append("partition %d: no manifest" % idx)
     for idx, kinds in card.kinds.items():
         v = card.vols[idx]
-        want_ext = "txt" if idx == 2 else "jpg"
+        want_ext = DEFAULT_EXT[idx]
         used = bytearray(v.clusters + 2)
+        pad = v.lookup("/" + fatfs.PAD_NAME)
+        if pad is not None and not pad.is_dir and pad.first_cluster:
+            try:
+                for c in v.chain(pad.first_cluster, ceil_div(pad.size, v.cluster_bytes)):
+                    used[c] = 1
+            except FatError as err:
+                probs.append("partition %d: %s: %s" % (idx, fatfs.PAD_NAME, err))
         for k in kinds:
             if k.ext != want_ext:
                 probs.append("partition %d kind %s: ext=%s, expected %s"
@@ -330,18 +364,33 @@ def _utc(t):
 
 
 def extract(card, outdir, since=None, want_text=True, want_images=True):
-    """Returns the summary text."""
+    """Returns the summary text. A damaged slot (or directory) is reported under problems and
+    the rest is still extracted."""
     summary = []
+    problems = []
     os.makedirs(outdir, exist_ok=True)
     if 2 not in card.kinds:
         raise FatError("partition 2 has no readable manifest")
-    index_lines = []   # (time, order, kind, slot, length, name, day)
-    order = 0
+    # (day, slot, line number, kind, image slot, length, name, unix time). The newest line for
+    # an image slot is the last one in slot-day order: the unix time is not used for ordering
+    # because the clock can jump (no NTP yet after a reboot).
+    index_lines = []
     for k in card.kinds[2]:
-        entries = card.slot_entries(2, k)
+        try:
+            entries = card.slot_entries(2, k)
+        except FatError as e:
+            problems.append("text %s: cannot list %s: %s" % (k.name, k.dir, e))
+            continue
         days = []
         for s in sorted(entries):
-            text = card.read_text_slot(entries[s])
+            slot_probs = []
+            try:
+                text = card.read_text_slot(entries[s], slot_bytes=k.slot_bytes,
+                                           problems=slot_probs)
+            except (FatError, OSError) as e:
+                problems.append("%s: %s" % (k.slot_path(s), e))
+                continue
+            problems += ["%s: %s" % (k.slot_path(s), p) for p in slot_probs]
             if not text:
                 continue
             first = text.split(b"\n", 1)[0].decode("utf-8", "replace")
@@ -363,15 +412,14 @@ def extract(card, outdir, since=None, want_text=True, want_images=True):
                 with open(fn, "wb") as f:
                     f.write(text)
             if k.name == INDEX_KIND:
-                for raw in text.split(b"\n"):
+                for pos, raw in enumerate(text.split(b"\n")):
                     line = raw.decode("utf-8", "replace").strip()
                     if not line or line.startswith("#"):
                         continue
                     parts = line.split(",", 4)
-                    order += 1
                     try:
-                        index_lines.append((int(parts[0]), order, parts[1], int(parts[2]),
-                                            int(parts[3]), parts[4], day))
+                        index_lines.append((day or "", s, pos, parts[1], int(parts[2]),
+                                            int(parts[3]), parts[4], int(parts[0])))
                     except (IndexError, ValueError):
                         summary.append("  bad image index line in %s: %r" % (day, line[:80]))
         summary.append("text %-8s %d slots with data" % (k.name, len(days)))
@@ -382,16 +430,15 @@ def extract(card, outdir, since=None, want_text=True, want_images=True):
     if want_images:
         newest = {}
         for item in index_lines:
-            key = (item[2], item[3])
-            if key not in newest or item[:2] > newest[key][:2]:
+            key = (item[3], item[4])
+            if key not in newest or item[:3] > newest[key][:3]:
                 newest[key] = item
         overwritten = len(index_lines) - len(newest)
         counts = {}
-        problems = []
         img_kinds = {k.name: k for k in card.kinds.get(3, [])}
         entries_cache = {}
-        for (kname, slot), (t, _, _, _, length, name, _) in sorted(newest.items(),
-                                                                   key=lambda kv: kv[1][:2]):
+        for (kname, slot), item in sorted(newest.items(), key=lambda kv: kv[1][:3]):
+            length, name, t = item[5], item[6], item[7]
             if since and _utc(t).strftime("%Y-%m-%d") < since:
                 continue
             k = img_kinds.get(kname)
@@ -403,12 +450,25 @@ def extract(card, outdir, since=None, want_text=True, want_images=True):
                                 % (kname, slot, length))
                 continue
             if kname not in entries_cache:
-                entries_cache[kname] = card.slot_entries(3, k)
+                try:
+                    entries_cache[kname] = card.slot_entries(3, k)
+                except FatError as e:
+                    problems.append("images %s: cannot list %s: %s" % (kname, k.dir, e))
+                    entries_cache[kname] = {}
             e = entries_cache[kname].get(slot)
             if e is None:
                 problems.append("%s slot %d: slot file missing" % (kname, slot))
                 continue
-            data = card.vols[3].read_file(e, length)
+            try:
+                data = card.vols[3].read_file(e, length)
+            except FatError as err:
+                problems.append("%s slot %d: %s; read raw from its first cluster"
+                                % (kname, slot, err))
+                try:
+                    data = card.read_raw(3, e, length)
+                except (FatError, OSError) as err2:
+                    problems.append("%s slot %d: %s" % (kname, slot, err2))
+                    continue
             if data[:2] != b"\xff\xd8":
                 problems.append("%s slot %d (%s): no JPEG start marker, skipped"
                                 % (kname, slot, name))
@@ -429,6 +489,8 @@ def extract(card, outdir, since=None, want_text=True, want_images=True):
                        % (len(index_lines), sum(counts.values()), overwritten))
         for kname in sorted(counts):
             summary.append("  %-8s %d images" % (kname, counts[kname]))
+    if problems:
+        summary.append("problems:")
         summary += ["  " + p for p in problems]
     text = "\n".join(summary) + "\n"
     with open(os.path.join(outdir, "summary.txt"), "w") as f:

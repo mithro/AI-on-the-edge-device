@@ -26,6 +26,13 @@ MBR with three primary partitions, each starting on a 4 MiB boundary (the SD all
 | 2 | `/sdcard`      | 256 MiB         | FAT32 | AIOTE_LOG | `log/manifest.txt`, `log/<kind>/slot_NN.txt` |
 | 3 | `/sdcard/img`  | rest of card    | FAT32 | AIOTE_IMG | `manifest.txt`, `<kind>/DDD/NNNNNN.jpg`, `tmp/` |
 
+Partitions 2 and 3 also hold `ALIGNPAD.SYS` (hidden, system, read only): it owns the clusters
+skipped to align slot files (see "Alignment" below). Do not delete it.
+
+**Windows:** Windows before Windows 10 version 1703 mounts only the first partition of a
+removable card, so it shows partition 1 (web pages, models, config seed) and not the logs or
+images. Use Linux (or `read_card.py extract`) or a newer Windows to see partitions 2 and 3.
+
 Partition 2, text slots (all preallocated and zero filled; slot = day number mod slot count):
 
 | Path                          | Slots | Slot size | Content                                   |
@@ -34,7 +41,8 @@ Partition 2, text slots (all preallocated and zero filled; slot = day number mod
 | `log/data/slot_NN.txt`        | 32    | 1 MiB     | data CSV                                  |
 | `log/images/slot_NN.txt`      | 32    | 1 MiB     | image index `<unix_time>,<kind>,<slot>,<length>,<name>` |
 
-Partition 3, image slots (all preallocated and zero filled, 1000 files per directory):
+Partition 3, image slots (all preallocated, 1000 files per directory; zero filled in an image
+file, left with the card's old data when writing a card directly unless `--zero-images`):
 
 | Kind  | Slot size | Share of partition 3 (default) |
 |-------|-----------|--------------------------------|
@@ -77,14 +85,20 @@ kind=raw dir=raw slots=1530 bytes=262144 ext=jpg
   out strictly in order (directories first, then the small files, then every slot file), so
   each preallocated file is one run of clusters. After writing, `prepare_sdcard.py` reads the
   card back with `read_card.py verify`, which follows every slot file's FAT chain and fails if
-  any is fragmented, has the wrong size, is missing or shares clusters with another file. The
+  any is fragmented, has the wrong size, is missing or shares clusters with another file (or
+  with `ALIGNPAD.SYS`). The
   tests also mount the images with ESP-IDF's own FatFS and use its fast-seek link map to check
   every slot is one fragment.
 - **Alignment.** Each volume's data area starts on a 4 MiB boundary, and the first slot of each
   kind is moved up to a 4 MiB boundary. Text slot sizes are multiples of 4 KiB, so every 4 KiB
   write block the firmware uses is 4 KiB aligned on the card, and a 4 MiB message slot is
-  exactly one allocation unit. FAT and directory updates (only from `tmp/` files) never share
-  an allocation unit with slot data.
+  exactly one allocation unit. The clusters skipped for that alignment, and those from the end
+  of the last slot up to the next 4 MiB boundary, belong to the hidden file `ALIGNPAD.SYS`, so
+  FatFS never allocates them: the free space (where `tmp/` work files go) starts on a 4 MiB
+  boundary after the last slot. So a `tmp/` file's data never shares an allocation unit with
+  slot data; the directories (including `tmp/` itself) and the small manifest share the
+  allocation units before the first slot, and the FATs sit in their own units before the data
+  area. The firmware's raw writes never touch either.
 - **Cluster sizes.** FatFS decides FAT16 or FAT32 from the cluster count alone (FAT32 needs more
   than 65,525 clusters), so the sizes are chosen per partition:
   - partition 3: 16 KiB, the `roi` slot size, so a `roi` slot is one cluster and a `raw` slot
@@ -100,8 +114,11 @@ kind=raw dir=raw slots=1530 bytes=262144 ext=jpg
   1002 entries = 32 KiB = two 16 KiB clusters to scan at most. Web pages on partition 1 keep
   their long names.
 - **Zeros.** Text slots must start all zero: the firmware finds the end of a log by binary
-  search for the first all-zero sector. Image slots are zeroed too, though only the index
-  length of each image is ever read.
+  search for the first all-zero sector, so they are always zero filled. Image slots are read
+  only up to the length in the image index, and the firmware writes a trailer (magic number and
+  CRC) after each image so leftover data is detected, so on a card they are left as they were
+  by default (zeroing them is a write of nearly the whole card); `--zero-images` zeroes them.
+  In an image file they are zero anyway (holes cost nothing).
 
 ## Prepare a card
 
@@ -117,14 +134,29 @@ python3 tools/sdcard/prepare_sdcard.py --size 2GB --plan-only
 lsblk -o NAME,SIZE,MODEL,TRAN,RM,MOUNTPOINTS     # find the card, e.g. /dev/sdX or /dev/mmcblk0
 udisksctl unmount -b /dev/sdX1                   # unmount any of its partitions
 sudo python3 tools/sdcard/prepare_sdcard.py --device /dev/sdX --yes-really-erase \
-    --config-dir ~/cameras/welland/config
+    --from-old-card ~/cameras/welland/old-card.img
 ```
 
-This erases the whole card. It writes the partition table and file systems, then writes zeros
-over every slot file (nearly the whole card, so expect several minutes for an 8 GB card), and
-finally verifies the card. It refuses a mounted device, a partition (give the whole card), a
-device that does not look removable (`--allow-fixed`) or one over 64 GiB (`--allow-large`).
-Unplug and replug the card afterwards.
+This erases the whole card. Before writing anything it prints what it is about to erase: the
+size, vendor, model and serial number from `/sys`, the partitions the kernel knows, and the
+partitions and FAT labels found on the card now. On a terminal you then type the device name
+(`sdX`) to go on; anything else stops. Run from a script (no terminal), it needs
+`--expect-size BYTES`, the card's exact size from `sudo blockdev --getsize64 /dev/sdX`, and
+stops if the device has another size. Give `--expect-size` on a terminal too as an extra check.
+
+It refuses a mounted device, a partition (give the whole card), a device that does not look
+removable (`--allow-fixed`; an `mmcblk` device counts as removable only if `/sys` says it is an
+SD card, not built-in eMMC) or one over 64 GiB (`--allow-large`).
+
+Write order, so an interrupted run never leaves a card that looks prepared: the old partition
+table is zeroed first, then the text slots are zero filled, then the FATs, directories and
+small files, then the boot sectors, and the new partition table last. Image slots keep the
+card's old data unless `--zero-images` (then expect several minutes for an 8 GB card). The
+progress shown is what has reached the card (it syncs every 64 MiB), and "flushing" is shown
+while the last data goes out. It then drops the kernel's cached copy of the card (`BLKFLSBUF`)
+so the verification that follows reads the card itself, and asks the kernel to re-read the
+partition table; if that fails it says so (run `sudo partprobe /dev/sdX`, or unplug and replug
+the card). Unplug and replug the card afterwards anyway.
 
 ### Via an image file
 
@@ -140,11 +172,23 @@ zero blocks, or old data stays inside the slot files.
 
 ### Options
 
-- `--config-dir DIR`: an existing camera's config folder (`config.ini`, `ref*.jpg`,
-  `reference.jpg`, `certs/`, ...). Copied to `config_seed/` on partition 1; its `*.tflite` go to
-  `models/`. The firmware copies `config_seed/` into its flash settings partition on first
-  boot (448 KiB, so keep the seed small). Default: `sd-card/config` (the upstream defaults);
-  `--no-seed` leaves it out.
+- `--from-old-card IMAGE_OR_DIR`: move a camera that runs the stock single-partition layout
+  to this one. IMAGE_OR_DIR is an image of its card (`sudo dd if=/dev/sdX of=old-card.img
+  bs=4M conv=sparse`; an MBR card or a card with no partition table) or the card's top folder
+  (where it is mounted, holding `config/`). From the old card's `config/` it copies only
+  `config.ini`, `ref*.jpg`, `reference.jpg`, `align.txt`, `prevalue.ini` and `certs/` (all of
+  it) to `config_seed/`, and `*.tflite` to `models/`; it also copies the top-level `wlan.ini`
+  to `config_seed/wlan.ini`. Nothing else is taken (old logs, images, web pages and other
+  files are listed as "not copied"). The firmware copies `config_seed/` into its flash settings
+  partition on first boot (rewriting `Model = /config/...` to the models on partition 1, and
+  importing `prevalue.ini` into NVS); the WiFi work reads `wlan.ini` from flash after that
+  seeding, so the camera keeps its WiFi settings. Prepare a new card (or an image of one), so
+  the old card stays as a backup.
+- `--config-dir DIR`: instead of `--from-old-card`, a config folder (`config.ini`, `ref*.jpg`,
+  `reference.jpg`, `certs/`, ...). Everything in it is copied to `config_seed/` on partition 1,
+  except its `*.tflite`, which go to `models/`. Put `wlan.ini` in it to seed the WiFi settings.
+  Default: `sd-card/config` (the upstream defaults); `--no-seed` leaves the seed out. Keep the
+  seed small: the settings partition is 448 KiB.
 - `--html-dir DIR`: web pages, default `sd-card/html` (the release build's html folder is the
   complete one). `--no-demo` leaves out `demo/`.
 - `--ro-mib N` (64), `--log-mib N` (256): partition 1 and 2 sizes, multiples of 4.
@@ -154,6 +198,10 @@ zero blocks, or old data stays inside the slot files.
   (`roi=16KiB@75 raw=256KiB@25`). `--roi-percent N` changes just the split.
   A slot must be bigger than the largest JPEG of that kind; at most 1,000,000 slots per kind.
 - `--img-free-mib N` (32): free space kept on partition 3.
+- `--zero-images` / `--no-zero-images`: zero the image slots or leave them as they are.
+  Default: zero in an image file (free), leave as they are with `--device`.
+- `--expect-size BYTES`: with `--device`, the card's exact size; must match. Needed when not
+  run from a terminal.
 - Sizes: `KiB`/`MiB`/`GiB` (or `K`/`M`/`G`) are binary, `KB`/`MB`/`GB` decimal.
 
 ## Read a card back
@@ -174,8 +222,14 @@ python3 tools/sdcard/read_card.py extract welland.img out/
   as `slot_NN_noheader.txt`);
 - `out/images/<kind>/<YYYYMMDDTHHMMSSZ>_<name>`: every image the index (`log/images`) still
   points to, cut to the index length. When a slot was reused, only its newest index line
-  counts; older lines are counted in the summary;
+  counts: the last one in day order of the index slots' headers, then position in the file
+  (not by the unix time, which can jump when the clock is set after a reboot). Older lines are
+  counted in the summary;
 - `out/summary.txt`: days, line counts, unfinished last lines, image counts and problems.
+
+A damaged FAT chain does not stop the extract: that slot is read straight from its first
+cluster for the slot size (slot files are contiguous by construction), and the damage is
+listed under "problems" in the summary.
 
 `--since YYYY-MM-DD` limits both (image times are UTC), `--no-images` and `--no-text` skip one
 side.
@@ -193,11 +247,13 @@ cd tools/sdcard && python3 -m unittest
 They build sparse 2 GB and 8 GB images (and small ones), check layout, alignment, manifests and
 contiguity, simulate firmware writes (text appended after the last newline, images written
 over older, longer ones) and extract them again, run the `--device` path on a file full of old
-data, and check that damage (a fragmented slot, a changed size) is reported. Cross-checks, each
-skipped when missing:
+data, and check that damage (a fragmented slot, a changed size, a broken chain) is reported.
+The device checks (`/sys`, `/proc/mounts`, ioctls) run against fake files; the tests never
+touch a real device. Cross-checks, each skipped when missing (the skip message says why):
 
 - ESP-IDF's FatFS compiled for the PC (`hosttest/`): needs `gcc` and an ESP-IDF tree, found via
-  `FATFS_SRC`, `IDF_PATH`, `../esp-idf` next to the repo, or `~/esp/esp-idf`. Mounts each
-  partition through the MBR and as a "super floppy" at the partition offset, like the firmware.
+  `FATFS_SRC` (a `components/fatfs/src` folder), `IDF_PATH`, `../esp-idf` next to the repo,
+  `~/esp/esp-idf` or `/home/user/fw/esp-idf`. Mounts each partition through the MBR and as a
+  "super floppy" at the partition offset, like the firmware.
 - `pyfatfs` (`pip install pyfatfs`), an independent FAT reader.
 - `file(1)` for the MBR.
