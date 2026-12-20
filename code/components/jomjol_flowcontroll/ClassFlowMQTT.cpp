@@ -32,7 +32,7 @@ void ClassFlowMQTT::SetInitialParameter(void)
     topicError = "";
     topicRate = "";
     topicTimeStamp = "";
-    maintopic = wlan_config.hostname;
+    maintopic = getHostname();
 
     topicUptime = "";
     topicFreeMem = "";
@@ -41,7 +41,7 @@ void ClassFlowMQTT::SetInitialParameter(void)
     clientCertFilename = "";
     clientKeyFilename = "";
     validateServerCert = true;
-    clientname = wlan_config.hostname;
+    clientname = getHostname();
 
     OldValue = "";
     flowpostprocessing = NULL;  

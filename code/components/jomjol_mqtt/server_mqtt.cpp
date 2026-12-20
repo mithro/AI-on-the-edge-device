@@ -158,7 +158,7 @@ bool sendHomeAssistantDiscoveryTopic(std::string group, std::string field,
         "\"model\": \"Meter Digitizer\","  +
         "\"manufacturer\": \"AI on the Edge Device\","  +
       "\"sw_version\": \"" + version + "\","  +
-      "\"configuration_url\": \"http://" + *getIPAddress() + "\""  +
+      "\"configuration_url\": \"http://" + getIPAddress() + "\""  +
     "}"  +
     "}";
 
@@ -292,8 +292,8 @@ bool publishStaticData(int qos) {
 
     allSendsSuccessed |= MQTTPublish(maintopic + "/" + "fwVersion", getFwVersion().c_str(), qos, retainFlag);
     allSendsSuccessed |= MQTTPublish(maintopic + "/" + "MAC", getMac(), qos, retainFlag);
-    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "IP", *getIPAddress(), qos, retainFlag);
-    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "hostname", wlan_config.hostname, qos, retainFlag);
+    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "IP", getIPAddress(), qos, retainFlag);
+    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "hostname", getHostname(), qos, retainFlag);
 
     std::stringstream stream;
     stream << std::fixed << std::setprecision(1) << roundInterval; // minutes
