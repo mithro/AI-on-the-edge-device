@@ -11,7 +11,13 @@
 #include "time_sntp.h"
 
 #include "esp_log.h"
+#include "nvs.h"
 #include "../../include/defines.h"
+
+#include <cinttypes>
+#include <cmath>
+#include <cstdio>
+#include <utility>
 
 static const char* TAG = "POSTPROC";
 
@@ -135,6 +141,7 @@ bool ClassFlowPostProcessing::SetPreValue(double _newvalue, string _numbers, boo
             //ESP_LOGD(TAG, "Found %d! - set to %.8f", j,  NUMBERS[j]->PreValue);
             
             UpdatePreValueINI = true;   // Only update prevalue file if a new value is set
+            PreValueSaved.erase(NUMBERS[j]->name);   // always store a value set by hand
             SavePreValue();
 
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "SetPreValue: PreValue for " + NUMBERS[j]->name + " set to " + std::to_string(NUMBERS[j]->PreValue));
@@ -146,14 +153,136 @@ bool ClassFlowPostProcessing::SetPreValue(double _newvalue, string _numbers, boo
     return false;   // No new value was set (e.g. wrong numbersname, no numbers at all)
 }
 
+// The previous values live in NVS namespace "prevalue" (one entry per number), not in
+// /sdcard/config/prevalue.ini: NVS appends entries, so a round does not rewrite a file.
+// Each value is the same text as one prevalue.ini line: "<name>\t<timestamp>\t<value>".
+static const char *PREVALUE_NVS_NAMESPACE = "prevalue";
+
+// NVS keys are at most 15 characters, so the key is a hash of the number name; the full name
+// is stored in the value and checked on load.
+static std::string PreValueNvsKey(const std::string &_name) {
+    uint32_t h = 2166136261u;   // FNV-1a
+    for (unsigned char c : _name) {
+        h ^= c;
+        h *= 16777619u;
+    }
+    char key[16];
+    snprintf(key, sizeof(key), "p%08" PRIx32, h);
+    return std::string(key);
+}
+
+static time_t ParsePreValueTime(const std::string &_zwtime) {
+    int yy = 0, month = 0, dd = 0, hh = 0, mm = 0, ss = 0;
+    struct tm whenStart = {};
+
+    sscanf(_zwtime.c_str(), PREVALUE_TIME_FORMAT_INPUT, &yy, &month, &dd, &hh, &mm, &ss);
+    whenStart.tm_year = yy - 1900;
+    whenStart.tm_mon = month - 1;
+    whenStart.tm_mday = dd;
+    whenStart.tm_hour = hh;
+    whenStart.tm_min = mm;
+    whenStart.tm_sec = ss;
+    whenStart.tm_isdst = -1;
+    return mktime(&whenStart);
+}
+
+void ClassFlowPostProcessing::ApplyLoadedPreValue(int j, const std::string &_zwtime, const std::string &_zwvalue) {
+    NUMBERS[j]->PreValue = strtod(_zwvalue.c_str(), NULL);
+    NUMBERS[j]->ReturnPreValue = RundeOutput(NUMBERS[j]->PreValue, NUMBERS[j]->Nachkomma + 1);      // To be on the safe side, 1 digit more, as Exgtended Resolution may be on (will only be set during the first run).
+    NUMBERS[j]->timeStampLastPreValue = ParsePreValueTime(_zwtime);
+
+    time_t tStart;
+    time(&tStart);
+    double difference = difftime(tStart, NUMBERS[j]->timeStampLastPreValue);
+    difference /= 60;
+
+    if (difference > PreValueAgeStartup) {
+        NUMBERS[j]->PreValueOkay = false;
+    }
+    else {
+        NUMBERS[j]->PreValueOkay = true;
+    }
+}
+
+// Returns the number of numbers that got a value from NVS.
+int ClassFlowPostProcessing::LoadPreValueNVS(void) {
+    nvs_handle_t handle;
+
+    if (nvs_open(PREVALUE_NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return 0;   // namespace does not exist yet
+    }
+
+    int found = 0;
+
+    for (int j = 0; j < NUMBERS.size(); ++j) {
+        std::string key = PreValueNvsKey(NUMBERS[j]->name);
+        size_t len = 0;
+
+        if (nvs_get_str(handle, key.c_str(), NULL, &len) != ESP_OK || len == 0 || len > 256) {
+            continue;
+        }
+
+        char buf[257];
+
+        if (nvs_get_str(handle, key.c_str(), buf, &len) != ESP_OK) {
+            continue;
+        }
+
+        std::vector<string> splitted = HelperZerlegeZeile(trim(std::string(buf)), "\t");
+
+        if ((splitted.size() < 3) || (trim(splitted[0]) != NUMBERS[j]->name)) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "LoadPreValue: NVS entry " + key + " does not belong to " + NUMBERS[j]->name + ", ignored");
+            continue;
+        }
+
+        std::string zwtime = trim(splitted[1]);
+        std::string zwvalue = trim(splitted[2]);
+        ESP_LOGD(TAG, "Read PreValue from NVS: %s", buf);
+        ApplyLoadedPreValue(j, zwtime, zwvalue);
+
+        // Remember what is stored, so that unchanged values are not written again.
+        PreValueSaved[NUMBERS[j]->name] = std::make_pair(zwvalue, NUMBERS[j]->timeStampLastPreValue);
+        ++found;
+    }
+
+    nvs_close(handle);
+    return found;
+}
+
 bool ClassFlowPostProcessing::LoadPreValue(void) {
+    UpdatePreValueINI = false;
+    PreValueSaved.clear();
+
+    if (LoadPreValueNVS() > 0) {
+        return true;
+    }
+
+    // One-time import of the old prevalue.ini, when NVS has nothing for these numbers yet.
+    if (!FileExists(FilePreValue)) {
+        return false;
+    }
+
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "LoadPreValue: importing " + FilePreValue + " into NVS");
+
+    if (!LoadPreValueINI()) {
+        return false;
+    }
+
+    UpdatePreValueINI = true;
+    SavePreValue();
+    return true;
+}
+
+bool ClassFlowPostProcessing::LoadPreValueINI(void) {
     std::vector<string> splitted;
     FILE* pFile;
     char zw[1024];
     string zwtime, zwvalue, name;
     bool _done = false;
 
-    UpdatePreValueINI = false;       // Conversion to the new format
+    if (NUMBERS.empty()) {
+        return false;
+    }
 
     pFile = fopen(FilePreValue.c_str(), "r");
 	
@@ -169,6 +298,7 @@ bool ClassFlowPostProcessing::LoadPreValue(void) {
     zwtime = trim(std::string(zw));
 	
     if (zwtime.length() == 0) {
+        fclose(pFile);
         return false;
     }
 
@@ -176,42 +306,14 @@ bool ClassFlowPostProcessing::LoadPreValue(void) {
 	
     //  Conversion to the new format
     if (splitted.size() > 1) {
-        while ((splitted.size() > 1) && !_done) {
+        while ((splitted.size() > 2) && !_done) {
             name = trim(splitted[0]);
             zwtime = trim(splitted[1]);
             zwvalue = trim(splitted[2]);
 
             for (int j = 0; j < NUMBERS.size(); ++j) {
                 if (NUMBERS[j]->name == name) {
-                    NUMBERS[j]->PreValue = stod(zwvalue.c_str());
-                    NUMBERS[j]->ReturnPreValue = RundeOutput(NUMBERS[j]->PreValue, NUMBERS[j]->Nachkomma + 1);      // To be on the safe side, 1 digit more, as Exgtended Resolution may be on (will only be set during the first run).
-
-                    time_t tStart;
-                    int yy, month, dd, hh, mm, ss;
-                    struct tm whenStart;
-
-                    sscanf(zwtime.c_str(), PREVALUE_TIME_FORMAT_INPUT, &yy, &month, &dd, &hh, &mm, &ss);
-                    whenStart.tm_year = yy - 1900;
-                    whenStart.tm_mon = month - 1;
-                    whenStart.tm_mday = dd;
-                    whenStart.tm_hour = hh;
-                    whenStart.tm_min = mm;
-                    whenStart.tm_sec = ss;
-                    whenStart.tm_isdst = -1;
-
-                    NUMBERS[j]->timeStampLastPreValue = mktime(&whenStart);
-
-                    time(&tStart);
-                    localtime(&tStart);
-                    double difference = difftime(tStart, NUMBERS[j]->timeStampLastPreValue);
-                    difference /= 60;
-			
-                    if (difference > PreValueAgeStartup) {
-                        NUMBERS[j]->PreValueOkay = false;
-                    }
-                    else {
-                        NUMBERS[j]->PreValueOkay = true;
-                    }
+                    ApplyLoadedPreValue(j, zwtime, zwvalue);
                 }
             }
 
@@ -222,7 +324,7 @@ bool ClassFlowPostProcessing::LoadPreValue(void) {
                 ESP_LOGD(TAG, "Read line Prevalue.ini: %s", zw);
                 splitted = HelperZerlegeZeile(trim(std::string(zw)), "\t");
 		    
-                if (splitted.size() > 1) {
+                if (splitted.size() > 2) {
                     name = trim(splitted[0]);
                     zwtime = trim(splitted[1]);
                     zwvalue = trim(splitted[2]);
@@ -241,7 +343,7 @@ bool ClassFlowPostProcessing::LoadPreValue(void) {
 
         time_t tStart;
         int yy, month, dd, hh, mm, ss;
-        struct tm whenStart;
+        struct tm whenStart = {};
 
         sscanf(zwtime.c_str(), PREVALUE_TIME_FORMAT_INPUT, &yy, &month, &dd, &hh, &mm, &ss);
         whenStart.tm_year = yy - 1900;
@@ -272,23 +374,33 @@ bool ClassFlowPostProcessing::LoadPreValue(void) {
             NUMBERS[0]->ReturnValue = RundeOutput(NUMBERS[0]->Value, NUMBERS[0]->Nachkomma);
         }
 
-        UpdatePreValueINI = true;       // Conversion to the new format
-        SavePreValue();
     } 
 
     return true;
 }
 
 void ClassFlowPostProcessing::SavePreValue() {
-    FILE* pFile;
-    string _zw;
-
-    // PreValues unchanged --> File does not have to be rewritten
+    // PreValues unchanged --> nothing to store
     if (!UpdatePreValueINI) {
         return;
     }
 
-    pFile = fopen(FilePreValue.c_str(), "w");
+    // An unchanged value only gets its stored timestamp refreshed this often, so that the
+    // startup age check (PreValueAgeStartup) still works while the meter stands still,
+    // without an NVS write every round.
+    double refreshSeconds = PreValueAgeStartup * 60.0 / 4;
+
+    if (refreshSeconds < 60) {
+        refreshSeconds = 60;
+    }
+
+    nvs_handle_t handle;
+    bool opened = (nvs_open(PREVALUE_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK);
+    bool written = false;
+
+    if (!opened) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SavePreValue: cannot open NVS namespace prevalue");
+    }
 
     for (int j = 0; j < NUMBERS.size(); ++j) {
         char buffer[80];
@@ -298,17 +410,41 @@ void ClassFlowPostProcessing::SavePreValue() {
         NUMBERS[j]->timeStampTimeUTC = NUMBERS[j]->timeStampLastPreValue;
         // ESP_LOGD(TAG, "SaverPreValue %d, Value: %f, Nachkomma %d", j, NUMBERS[j]->PreValue, NUMBERS[j]->Nachkomma);
 
-        _zw = NUMBERS[j]->name + "\t" + NUMBERS[j]->timeStamp + "\t" + RundeOutput(NUMBERS[j]->PreValue, NUMBERS[j]->Nachkomma) + "\n";
-        ESP_LOGD(TAG, "Write PreValue line: %s", _zw.c_str());
-			
-        if (pFile) {
-            fputs(_zw.c_str(), pFile);
+        if (!opened || (NUMBERS[j]->timeStampLastPreValue == 0)) {
+            continue;   // no NVS, or this number never had a value
+        }
+
+        std::string value = RundeOutput(NUMBERS[j]->PreValue, NUMBERS[j]->Nachkomma);
+        auto saved = PreValueSaved.find(NUMBERS[j]->name);
+
+        if (saved != PreValueSaved.end() && saved->second.first == value &&
+            fabs(difftime(NUMBERS[j]->timeStampLastPreValue, saved->second.second)) < refreshSeconds) {
+            continue;   // same value, stored timestamp recent enough
+        }
+
+        std::string _zw = NUMBERS[j]->name + "\t" + NUMBERS[j]->timeStamp + "\t" + value;
+        ESP_LOGD(TAG, "Write PreValue to NVS: %s", _zw.c_str());
+
+        esp_err_t err = nvs_set_str(handle, PreValueNvsKey(NUMBERS[j]->name).c_str(), _zw.c_str());
+
+        if (err == ESP_OK) {
+            PreValueSaved[NUMBERS[j]->name] = std::make_pair(value, NUMBERS[j]->timeStampLastPreValue);
+            written = true;
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SavePreValue: NVS write for " + NUMBERS[j]->name + " failed: " + esp_err_to_name(err));
         }
     }
 
-    UpdatePreValueINI = false;
+    if (opened) {
+        if (written && (nvs_commit(handle) != ESP_OK)) {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SavePreValue: NVS commit failed");
+        }
 
-    fclose(pFile);
+        nvs_close(handle);
+    }
+
+    UpdatePreValueINI = false;
 }
 
 ClassFlowPostProcessing::ClassFlowPostProcessing(std::vector<ClassFlow*>* lfc, ClassFlowCNNGeneral *_analog, ClassFlowCNNGeneral *_digit) {

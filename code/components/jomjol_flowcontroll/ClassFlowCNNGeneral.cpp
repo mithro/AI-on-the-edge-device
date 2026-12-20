@@ -7,6 +7,7 @@
 
 #include "CTfLiteClass.h"
 #include "ClassLogFile.h"
+#include "settings_fs.h"
 #include "esp_log.h"
 #include "../../include/defines.h"
 
@@ -567,7 +568,7 @@ bool ClassFlowCNNGeneral::getNetworkParameter() {
     }
 
     CTfLiteClass *tflite = new CTfLiteClass;  
-    string zwcnn = "/sdcard" + cnnmodelfile;
+    string zwcnn = settings_fs_resolve_model(cnnmodelfile);
     zwcnn = FormatFileName(zwcnn);
     ESP_LOGD(TAG, "%s", zwcnn.c_str());
     
@@ -641,7 +642,7 @@ bool ClassFlowCNNGeneral::doNeuralNetwork(string time) {
     string logPath = CreateLogFolder(time);
 
     CTfLiteClass *tflite = new CTfLiteClass;  
-    string zwcnn = "/sdcard" + cnnmodelfile;
+    string zwcnn = settings_fs_resolve_model(cnnmodelfile);
     zwcnn = FormatFileName(zwcnn);
     ESP_LOGD(TAG, "%s", zwcnn.c_str());
 

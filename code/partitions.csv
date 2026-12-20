@@ -1,8 +1,9 @@
-# Name,   Type, SubType, Offset,  Size, Flags
-# Note: if you have increased the bootloader size, make sure to update the offsets to avoid overlap
-nvs,      data, nvs,     ,        0x4000,
-otadata,  data, ota,     ,        0x2000,
-phy_init, data, phy,     ,        0x1000,
-# factory,  app,  factory, ,        1600k,
-ota_0,    app,  ota_0,   ,        1900k,
-ota_1,    app,  ota_1,   ,        1900k,
+# Name,   Type, SubType,  Offset,   Size, Flags
+# Storage split layout (see STORAGE_DESIGN.md). 4 MB flash; changing this table needs a USB flash.
+# Settings (config.ini, reference images, certs, wlan.ini) live in the LittleFS "settings" partition.
+nvs,      data, nvs,      0x9000,   0x4000,
+otadata,  data, ota,      0xD000,   0x2000,
+phy_init, data, phy,      0xF000,   0x1000,
+ota_0,    app,  ota_0,    0x10000,  1792K,
+ota_1,    app,  ota_1,    0x1D0000, 1792K,
+settings, data, littlefs, 0x390000, 448K,

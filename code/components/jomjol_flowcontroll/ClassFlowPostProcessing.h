@@ -8,7 +8,10 @@
 #include "ClassFlowCNNGeneral.h"
 #include "ClassFlowDefineTypes.h"
 
+#include <map>
 #include <string>
+#include <utility>
+#include <ctime>
 
 class ClassFlowPostProcessing :
     public ClassFlow
@@ -22,11 +25,17 @@ protected:
     ClassFlowCNNGeneral* flowAnalog;
     ClassFlowCNNGeneral* flowDigit;    
 
-    string FilePreValue;
+    string FilePreValue;            // old prevalue.ini, only read for a one-time import into NVS
+
+    // Last value text and timestamp stored in NVS per number name (avoids unchanged writes).
+    std::map<std::string, std::pair<std::string, time_t>> PreValueSaved;
 
     ClassFlowTakeImage *flowTakeImage;
 
     bool LoadPreValue(void);
+    bool LoadPreValueINI(void);
+    int LoadPreValueNVS(void);
+    void ApplyLoadedPreValue(int j, const std::string &_zwtime, const std::string &_zwvalue);
     string ShiftDecimal(string in, int _decShift);
 
     string ErsetzteN(string, double _prevalue);

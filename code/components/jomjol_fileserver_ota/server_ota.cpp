@@ -451,12 +451,17 @@ esp_err_t handler_ota_update(httpd_req_t *req)
 
         if ((filetype == "TFLITE") || (filetype == "TFL"))
         {
+            // Lands in the LittleFS settings partition (448 KB in flash): it can run out of space.
             std::string out = "/sdcard/config/" + getFileFullFileName(fn);
             DeleteFile(out);
-            CopyFile(fn, out);
+            bool copied = CopyFile(fn, out);
             DeleteFile(fn);
 
-            const char*  resp_str = "Neural Network File copied.";
+            if (!copied) {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Copying model " + fn + " to " + out + " failed (settings partition full?)");
+            }
+
+            const char*  resp_str = copied ? "Neural Network File copied." : "Neural Network File copy FAILED (settings partition full?).";
             httpd_resp_sendstr_chunk(req, resp_str);
             httpd_resp_sendstr_chunk(req, NULL);  
             return ESP_OK;
