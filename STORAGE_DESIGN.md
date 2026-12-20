@@ -105,11 +105,12 @@ Text append algorithm (PreallocTextFile):
    '\n' in a partly written sector are an unfinished line from a crash; they are overwritten.)
 3. Keep the current 4 KiB block (8 sectors, aligned to the slot) in RAM. Appends go into it.
    When a block fills, write it once and start the next. A flush (every 60 s by default, and on
-   reboot/OTA) writes the partly filled block; the next flush rewrites that same block. This is
-   the only repeated write, bounded to one block.
+   reboot/OTA) writes the partly filled block's changed sectors; the next flush rewrites only the
+   one partial sector the previous flush left. This is the only repeated write.
 4. Day change: switch to the new slot. If the new slot's header is for another day (a reused
-   slot), clear it first by writing zero blocks sequentially from the start up to the old end
-   (found with step 2), then write the new header. Clearing happens once per slot per cycle.
+   slot), clear it first by writing zero blocks from the old end (found with step 2) backwards
+   to the start, so a crash mid-clear still leaves "text then zeros", then write the new header
+   with the first block. Clearing happens once per slot per cycle.
 5. If a slot is full, drop further lines for that day, count them, and report the count in the
    log once per hour (syslog still gets everything).
 
