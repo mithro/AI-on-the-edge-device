@@ -20,7 +20,8 @@ int severity_for_level(int level);
 /* PRI value = facility * 8 + severity. */
 int pri(int facility, int level);
 
-/* Largest n <= max such that s[0..n) does not end in the middle of a UTF-8 sequence. */
+/* Largest n <= max such that s[0..n) does not end in the middle of a UTF-8 sequence. Looks back
+ * at most 3 bytes; if there is no lead byte that close (invalid UTF-8), returns max. */
 size_t utf8_safe_len(const char *s, size_t len, size_t max);
 
 /* Copy at most len bytes of src to dst (capacity cap, always NUL terminated when cap > 0),
@@ -49,6 +50,9 @@ struct Line {
 /* Format one syslog packet into out (capacity cap). The result is at most
  * min(cap - 1, SYSLOG_MAX_PACKET) bytes, NUL terminated, truncated in the message part on a
  * UTF-8 boundary. RFC 3164 uses local time (localtime_r, honours TZ); RFC 5424 uses UTC.
+ * Without a time, RFC 3164 sends "<PRI>TAG: msg" (no timestamp and no hostname, like Tasmota) and
+ * RFC 5424 sends "-" for the timestamp. An empty hostname is "-" (NILVALUE) in RFC 5424. An
+ * empty message leaves no trailing space after the RFC 5424 structured data.
  * Returns the packet length (excluding NUL). */
 size_t format_packet(char *out, size_t cap, int format, const Line &line);
 

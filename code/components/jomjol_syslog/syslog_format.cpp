@@ -227,12 +227,16 @@ size_t utf8_safe_len(const char *s, size_t len, size_t max)
     if (len <= max) {
         return len;
     }
-    size_t k = max;
-    /* s[k] is the first byte left out. If it continues a sequence, cut before its lead byte. */
-    while (k > 0 && (((unsigned char)s[k]) & 0xC0) == 0x80) {
-        k--;
+    /* s[max] is the first byte left out. If it continues a sequence, cut before that sequence's
+     * lead byte, which is at most 3 bytes back (UTF-8 sequences are at most 4 bytes). If there is
+     * no lead byte that close, the input is not valid UTF-8 there: cut at max. */
+    for (size_t back = 0; back <= 3 && back <= max; back++) {
+        size_t k = max - back;
+        if ((((unsigned char)s[k]) & 0xC0) != 0x80) {
+            return k;
+        }
     }
-    return k;
+    return max;
 }
 
 size_t copy_clean(char *dst, size_t cap, const char *src, size_t len)
@@ -332,7 +336,10 @@ size_t format_packet(char *out, size_t cap, int format, const Line &line)
     char host[64];
     char tag[49];
     const char *h = line.hostname != nullptr ? line.hostname : "";
-    copy_token(host, sizeof(host), h, strlen(h), 63, "aiote");
+    /* RFC 5424 has a NILVALUE for an unknown hostname; RFC 3164 needs a word there. */
+    copy_token(host, sizeof(host), h, strlen(h), 63,
+               format == SYSLOG_FORMAT_RFC5424 ? "-" : "aiote");
+    bool have_msg = line.replayed || (line.msg != nullptr && line.msg_len > 0);
 
     size_t pos = 0;
     bool ok = true;
@@ -357,8 +364,8 @@ size_t format_packet(char *out, size_t cap, int format, const Line &line)
             ok = append(out, lim, &pos, "- ");
         }
         if (ok) {
-            /* HOSTNAME APP-NAME PROCID MSGID STRUCTURED-DATA */
-            ok = append(out, lim, &pos, "%s %s - - - ", host, tag);
+            /* HOSTNAME APP-NAME PROCID MSGID STRUCTURED-DATA [SP MSG] */
+            ok = append(out, lim, &pos, "%s %s - - -%s", host, tag, have_msg ? " " : "");
         }
     }
     else {
@@ -372,8 +379,14 @@ size_t format_packet(char *out, size_t cap, int format, const Line &line)
             ok = append(out, lim, &pos, "%s %2d %02d:%02d:%02d ", kMonths[mon], tm.tm_mday,
                         tm.tm_hour, tm.tm_min, tm.tm_sec);
         }
-        if (ok) {
+        if (ok && line.have_time) {
             ok = append(out, lim, &pos, "%s %s: ", host, tag);
+        }
+        else if (ok) {
+            /* No timestamp: leave the hostname out too, like Tasmota. Receivers parse the first
+             * word after PRI as the TAG when there is no timestamp, so "<PRI>host TAG: msg"
+             * would show "host" as the tag. */
+            ok = append(out, lim, &pos, "%s: ", tag);
         }
     }
 
@@ -383,8 +396,9 @@ size_t format_packet(char *out, size_t cap, int format, const Line &line)
         return pos;
     }
 
+    bool msg_empty = line.msg == nullptr || line.msg_len == 0;
     if (line.replayed) {
-        if (!append(out, lim, &pos, "(replayed) ")) {
+        if (!append(out, lim, &pos, msg_empty ? "(replayed)" : "(replayed) ")) {
             return pos;
         }
     }

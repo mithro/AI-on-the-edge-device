@@ -585,7 +585,10 @@ bool ClassFlowControll::ReadParameter(FILE* pfile, string& aktparamgraph)
         splitted = ZerlegeZeile(aktparamgraph, " =");
 
         if (isSyslog) { // fork (jomjol_syslog)
-            if (splitted.size() > 0) {
+            if (splitted.size() > 2) { // ZerlegeZeile splits on spaces too: "Host = my host"
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "[Syslog] " + splitted[0] + " ignored: value must not contain spaces");
+            }
+            else if (splitted.size() > 0) {
                 char err[96];
                 std::string value = splitted.size() > 1 ? splitted[1] : "";
                 syslog_cfg_result_t res = syslog_config_set(&syslogPending, splitted[0].c_str(), value.c_str(), err, sizeof(err));

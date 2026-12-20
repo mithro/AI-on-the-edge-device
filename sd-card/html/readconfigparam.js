@@ -360,16 +360,19 @@ function ParseConfig() {
         param["DataLogging"]["DataFilesRetention"]["value1"] = "3";
     }
 
-    // fork: create the [Syslog] section with defaults if missing (old config.ini)
-    category["Syslog"]["found"] = true;
-    category["Syslog"]["enabled"] = true;
+    // fork: create the [Syslog] section with defaults if missing (old config.ini). A section or
+    // parameter that is in the file but commented out stays as the user left it.
+    if (category["Syslog"]["found"] == false) {
+        category["Syslog"]["found"] = true;
+        category["Syslog"]["enabled"] = true;
+    }
     var syslogDefaults = {"Enabled": "false", "Host": "", "Port": "514", "Level": "3", "Format": "3164", "Facility": "16"};
     for (var syslogName in syslogDefaults) {
         if (param["Syslog"][syslogName]["found"] == false) {
             param["Syslog"][syslogName]["found"] = true;
+            param["Syslog"][syslogName]["enabled"] = true; // same as the firmware default
             param["Syslog"][syslogName]["value1"] = syslogDefaults[syslogName];
         }
-        param["Syslog"][syslogName]["enabled"] = true;
     }
 
     // Downward compatibility: Create RSSIThreshold if not available
