@@ -205,7 +205,9 @@ void ClassLogFile::WriteToFile(esp_log_level_t level, std::string tag, std::stri
 
     std::string fullmessage = "[" + formatedUptime + "] "  + ntpTime + "\t<" + loglevelString + ">\t" + message + "\n";
 
-    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) { // No SD card: only skip the file write (no "Can't open log file" per line)
+    // No usable SD card: only skip the file write (no "Can't open log file" per line). A card that failed
+    // the R/W check is skipped too: each write on a failing card can block the caller (e.g. httpd) for seconds
+    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD)) {
         return;
     }
 

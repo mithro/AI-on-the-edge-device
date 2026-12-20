@@ -685,9 +685,16 @@ esp_err_t ClassFlowControll::SendRawJPG(httpd_req_t *req)
         return flowtakeimage->SendRawJPG(req);
     }
 
-    // No flow (e.g. booted without SD card, or flow not initialised yet): plain camera capture
-    // with the current camera settings, like /capture. Handled here and not in the caller, because
-    // the caller cannot tell "no flow" from "capture failed and an error reply was already sent".
+    // No flow (e.g. booted without SD card, or autostart off): plain camera capture with the current
+    // camera settings, like /capture. Handled here and not in the caller, because the caller cannot
+    // tell "no flow" from "capture failed and an error reply was already sent".
+    // Not while the flow task is still starting (doInit, delayed start): it may use the camera then.
+    if (isMainFlowTaskActive()) {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_hdr(req, "Retry-After", "10");
+        httpd_resp_sendstr(req, "Flow initialising: /img_tmp/raw.jpg not available yet, try again later");
+        return ESP_OK;
+    }
     if (!Camera.getCameraInitSuccessful()) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_sendstr(req, "Camera not initialized: /img_tmp/raw.jpg not available");

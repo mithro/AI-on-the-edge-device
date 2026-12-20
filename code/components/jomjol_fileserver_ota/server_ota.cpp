@@ -22,6 +22,8 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 #include <nvs.h>
 #include "esp_app_format.h"
 #include "esp_rom_sys.h"
+#include "hal/wdt_hal.h"
+#include "soc/rtc.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
 // #include "protocol_examples_common.h"
@@ -386,8 +388,8 @@ void CheckOTAUpdate(void)
 
 static bool ota_sdcard_firmware_dir_available(void)
 {
-    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
-        return false;
+    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD)) {
+        return false; // No card, or a card that failed the R/W check: do not stage an update on it
     }
     struct stat st; // Card mounted, but the folder may still be unusable (e.g. a failing card)
     return (stat("/sdcard/firmware", &st) == 0) && S_ISDIR(st.st_mode);
@@ -500,7 +502,7 @@ esp_err_t handler_ota_update(httpd_req_t *req)
                 LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "/ota: cannot write /sdcard/update.txt, use /ota_direct");
                 std::string msg = "Error: cannot write /sdcard/update.txt (SD card missing or not writable), so /ota cannot stage the update.\n"
                                   "Upload the firmware .bin directly to flash instead: POST it to /ota_direct, e.g.\n"
-                                  "curl --data-binary @firmware.bin http://<host>/ota_direct\n";
+                                  "curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://<host>/ota_direct\n";
                 httpd_resp_set_status(req, "503 Service Unavailable");
                 httpd_resp_set_type(req, "text/plain");
                 httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -757,11 +759,43 @@ esp_err_t handler_reboot(httpd_req_t *req)
 #define OTA_DIRECT_MAX_RECV_TIMEOUTS    6               // Consecutive recv timeouts (recv_wait_timeout each) before giving up
 #define OTA_DIRECT_FLOW_STOP_TIMEOUT_MS (60 * 1000)     // Max wait for a running flow round to finish (blocks the web server)
 #define OTA_DIRECT_MAX_DRAIN_LEN        (16 * 1024)     // A rejected body up to this size is read before replying
+#define OTA_DIRECT_BACKSTOP_UPDATE_MS   (5 * 60 * 1000) // Flow task suspended: hard reset if update + restart take longer
+#define OTA_DIRECT_BACKSTOP_RESTART_MS  (15 * 1000)     // Flow task suspended: hard reset if the restart itself hangs
 
 /* Set once the flow task was suspended at an unknown point (StopMainFlowTaskAtSafePoint timed out). It may hold
  * the SD card, LogFile or console (stdout) locks, so from then on only esp_rom_printf is used for logging and the
  * device restarts with esp_restart() directly. Never cleared: every such path restarts. */
 static bool ota_direct_flow_suspended = false;
+
+/* True while the OTA LED code (StatusLED(AP_OR_OTA, 1, true)) of /ota_direct blinks */
+static bool ota_direct_led_on = false;
+
+/* Stop the OTA LED code after a failed /ota_direct that does not restart, so later LED codes show again */
+static void ota_direct_led_off(void)
+{
+    if (ota_direct_led_on) {
+        StatusLEDOff();
+        ota_direct_led_on = false;
+    }
+}
+
+
+/* Arm (or re-arm) the RTC watchdog as a hard-reset backstop: it resets the chip after timeout_ms, whatever the
+ * tasks and locks do. Used once the flow task was suspended at an unknown point: it may hold a lock (console /
+ * stdout, SD card, LogFile, WiFi) that the update (ESP_LOG in esp_ota_end, httpd) or esp_restart() (shutdown
+ * handlers, e.g. esp_wifi_stop) then waits on forever. Never disarmed: every such path restarts, and
+ * esp_restart() reprograms the RTC watchdog itself. A reset during the flash write keeps the old firmware
+ * (the boot partition is only changed after the image is verified). */
+static void ota_direct_arm_reset_backstop(uint32_t timeout_ms)
+{
+    wdt_hal_context_t rtc_wdt_ctx;
+    wdt_hal_init(&rtc_wdt_ctx, WDT_RWDT, 0, false); // Disables the RTC WDT and all its stages first
+    uint32_t stage_timeout_ticks = (uint32_t)((uint64_t)timeout_ms * rtc_clk_slow_freq_get_hz() / 1000ULL);
+    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
+    wdt_hal_config_stage(&rtc_wdt_ctx, WDT_STAGE0, stage_timeout_ticks, WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_enable(&rtc_wdt_ctx);
+    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
+}
 
 static void ota_direct_log(esp_log_level_t level, const std::string &msg)
 {
@@ -790,6 +824,7 @@ static void ota_direct_send(httpd_req_t *req, const char *status, const std::str
 static void ota_direct_restart(void)
 {
     if (ota_direct_flow_suspended) {
+        ota_direct_arm_reset_backstop(OTA_DIRECT_BACKSTOP_RESTART_MS); // esp_restart() may hang on a lock
         vTaskDelay(5000 / portTICK_PERIOD_MS); // Let the response go out
         esp_restart();
     }
@@ -826,6 +861,9 @@ static esp_err_t ota_direct_fail(httpd_req_t *req, const char *status, const std
 {
     ota_direct_log(ESP_LOG_ERROR, "ota_direct: " + msg);
     std::string body = "Firmware update failed: " + msg + "\n";
+    if (!reboot) {
+        ota_direct_led_off(); // No restart follows: let later LED codes show again
+    }
 
     bool drain = !reboot && (unread <= OTA_DIRECT_MAX_DRAIN_LEN);
     while (drain && (unread > 0)) {
@@ -966,6 +1004,7 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
     bool flow_was_running = false;
     if (!StopMainFlowTaskAtSafePoint(OTA_DIRECT_FLOW_STOP_TIMEOUT_MS, &flow_was_running)) {
         ota_direct_flow_suspended = true;
+        ota_direct_arm_reset_backstop(OTA_DIRECT_BACKSTOP_UPDATE_MS); // From here on any lock may never be released
         ota_direct_log(ESP_LOG_WARN, "ota_direct: flow round did not finish in time, flow task suspended for the update");
     }
     else if (flow_was_running) {
@@ -973,6 +1012,7 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
     }
 
     StatusLED(AP_OR_OTA, 1, true);  // Signaling an OTA update
+    ota_direct_led_on = true;
 
     ota_direct_log(ESP_LOG_INFO, "ota_direct: writing to partition " + std::string(update_partition->label) +
             " at offset " + std::to_string(update_partition->address));
@@ -1010,6 +1050,7 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
                                          : "esp_ota_write failed (" + std::string(esp_err_to_name(err)) + ")";
         if (recv_failed && !flow_was_running) {
             ota_direct_log(ESP_LOG_ERROR, "ota_direct: " + reason);
+            ota_direct_led_off(); // No restart follows: let later LED codes show again
             return ESP_FAIL; // Connection is gone, no reply possible
         }
         return ota_direct_fail(req, "500 Internal Server Error", reason, remaining, flow_was_running);

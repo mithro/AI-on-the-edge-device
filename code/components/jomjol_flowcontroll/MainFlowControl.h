@@ -78,6 +78,7 @@ bool getIsPlannedReboot(void);
 void InitializeFlowTask(void);
 void DeleteMainFlowTask(void);
 bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning);
+bool isMainFlowTaskActive(void);
 bool isSetupModusActive(void);
 
 int getCountFlowRounds(void);

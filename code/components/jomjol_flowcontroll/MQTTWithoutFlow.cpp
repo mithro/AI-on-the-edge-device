@@ -172,6 +172,24 @@ static std::string describeSystemStatus(void)
 }
 
 
+/* Frees what startMQTTNoFlow() created, when MQTT is not started after all (not enabled, configuration failed) */
+static void freeNoFlowObjects(void)
+{
+    mqttServer_setParameter(NULL, 0, 0); // ClassFlowMQTT::Start() may have handed over the number list: back to the boot state
+    if (noFlowPostProcessing != NULL) {
+        for (NumberPost *number : noFlowPostProcessing->NUMBERS) {
+            delete number;
+        }
+        noFlowPostProcessing->NUMBERS.clear();
+    }
+    noFlowList.clear();
+    delete noFlowMQTT;
+    noFlowMQTT = NULL;
+    delete noFlowPostProcessing;
+    noFlowPostProcessing = NULL;
+}
+
+
 /* Publishes one state cycle. Returns true if the client was connected (the cycle was attempted) */
 static bool publishNoFlowState(void)
 {
@@ -234,6 +252,7 @@ static bool startMQTTNoFlow(void)
 
     if (!mqttFound) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "MQTT not enabled in config, not started");
+        freeNoFlowObjects();
         return false;
     }
 
@@ -275,6 +294,7 @@ static bool startMQTTNoFlow(void)
     else { // MQTT_Configure() failed and logged why: nothing to publish
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "MQTT configuration failed, not started");
         MQTTunregisterConnectFunction("noflow_state");
+        freeNoFlowObjects();
         return false;
     }
 

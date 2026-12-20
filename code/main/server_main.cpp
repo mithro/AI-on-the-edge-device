@@ -266,14 +266,17 @@ esp_err_t hello_main_handler(httpd_req_t *req)
                 }
             }
 
-            if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
-                message += "<br><b>SD card missing or unreadable</b> (API endpoints still work)<br>";
-            }
-
-            if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
-                // Log viewer, system info and OTA pages live on the SD card: only offer what works without it
+            if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD)) {
+                if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
+                    message += "<br><b>SD card missing or unreadable</b> (API endpoints still work)<br>";
+                }
+                else {
+                    message += "<br><b>SD card failed the read/write check</b> (API endpoints still work)<br>";
+                }
+                // Log viewer, system info and OTA pages live on the SD card and /ota stages the update on it:
+                // only offer what works without a usable card
                 message += "<br>Please check <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
-                message += "<br>Firmware update without SD card: POST the firmware .bin to /ota_direct, e.g. curl --data-binary @firmware.bin http://&lt;host&gt;/ota_direct";
+                message += "<br>Firmware update without SD card: POST the firmware .bin to /ota_direct, e.g. curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://&lt;host&gt;/ota_direct";
                 message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
             }
             else {
@@ -417,6 +420,17 @@ esp_err_t sysinfo_handler(httpd_req_t *req)
 }
 
 
+// Register a URI handler and log a failure (e.g. no free slot left: raise max_uri_handlers in start_webserver)
+static void registerMainUriHandler(httpd_handle_t server, const httpd_uri_t *uri_handler)
+{
+    esp_err_t err = httpd_register_uri_handler(server, uri_handler);
+    if (err != ESP_OK) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Failed to register URI handler ") + uri_handler->uri +
+                            ": " + esp_err_to_name(err));
+    }
+}
+
+
 void register_server_main_uri(httpd_handle_t server, const char *base_path)
 {
     httpd_uri_t info_get_handle = {
@@ -425,7 +439,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(info_get_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &info_get_handle);
+    registerMainUriHandler(server, &info_get_handle);
 
     httpd_uri_t sysinfo_handle = {
         .uri       = "/sysinfo",  // Match all URIs of type /path/to/file
@@ -433,7 +447,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(sysinfo_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &sysinfo_handle);
+    registerMainUriHandler(server, &sysinfo_handle);
 
     httpd_uri_t starttime_tmp_handle = {
         .uri       = "/starttime",  // Match all URIs of type /path/to/file
@@ -441,7 +455,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(starttime_get_handler),
         .user_ctx  = NULL    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &starttime_tmp_handle);
+    registerMainUriHandler(server, &starttime_tmp_handle);
 
     httpd_uri_t img_tmp_handle = {
         .uri       = "/img_tmp/*",  // Match all URIs of type /path/to/file
@@ -449,7 +463,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(img_tmp_virtual_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &img_tmp_handle);
+    registerMainUriHandler(server, &img_tmp_handle);
 
     httpd_uri_t main_rest_handle = {
         .uri       = "/*",  // Match all URIs of type /path/to/file
@@ -457,7 +471,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(hello_main_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &main_rest_handle);
+    registerMainUriHandler(server, &main_rest_handle);
 
 }
 
@@ -473,7 +487,7 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    config.max_uri_handlers = 42; // Make sure this fits all URI handlers. Memory usage in bytes: 6*max_uri_handlers
+    config.max_uri_handlers = 56; // Make sure this fits all URI handlers (42 registered today) with headroom for new endpoints; the catch-all /* is registered last and is dropped first. Memory usage in bytes: 6*max_uri_handlers
     config.max_resp_headers = 8;                        
     config.backlog_conn = 5;                        
     config.lru_purge_enable = true; // this cuts old connections if new ones are needed.               

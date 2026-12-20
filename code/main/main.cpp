@@ -417,8 +417,12 @@ extern "C" void app_main(void)
     }
 
     // Migrate parameter in config.ini to new naming (firmware 15.0 and newer)
+    // config.ini is on the SD card: skip without a usable card, so a card that failed the R/W check
+    // is not rewritten (revisit when config.ini moves to the flash settings partition)
     // ********************************************
-    migrateConfiguration();
+    if (bSDCardUsable) {
+        migrateConfiguration();
+    }
 
     // Init time (as early as possible, but SD card needs to be initialized)
     // ********************************************
