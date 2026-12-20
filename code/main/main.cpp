@@ -38,6 +38,7 @@
 #include "Helper.h"
 #include "statusled.h"
 #include "sdcard_check.h"
+#include "syslog.h"
 
 #include "../../include/defines.h"
 
@@ -145,6 +146,53 @@ static bool Init_Storage(void)
     return all_mounted;
 }
 
+// Apply the [Syslog] section of config.ini (settings partition in flash) right after storage
+// init, so remote syslog also works on a boot with no card, where InitFlow() never runs.
+// Same rules as ClassFlowControll::ReadParameter: a missing or commented-out ";[Syslog]"
+// section means off. InitFlow() applies the section again when the flow starts.
+static void Init_Syslog_From_Config(void)
+{
+    syslog_config_t cfg;
+    syslog_config_defaults(&cfg);
+
+    FILE *f = fopen(CONFIG_FILE, "r");
+    if (f == NULL) {
+        syslog_configure(&cfg);
+        return;
+    }
+
+    char buf[256];
+    bool inSection = false;
+    while (fgets(buf, sizeof(buf), f) != NULL) {
+        std::string line = trim(std::string(buf));
+        if (line.empty() || line[0] == ';' || line[0] == '#') {
+            if (line.size() > 1 && line[0] == ';' && line[1] == '[') {
+                inSection = false; // commented-out section header
+            }
+            continue;
+        }
+        if (line[0] == '[') {
+            inSection = (toUpper(line) == "[SYSLOG]");
+            continue;
+        }
+        if (!inSection) {
+            continue;
+        }
+        std::vector<std::string> splitted = ZerlegeZeile(line, " =");
+        if (splitted.empty()) {
+            continue;
+        }
+        std::string value = splitted.size() > 1 ? splitted[1] : "";
+        char err[96];
+        if (syslog_config_set(&cfg, splitted[0].c_str(), value.c_str(), err, sizeof(err)) == SYSLOG_CFG_INVALID) {
+            ESP_LOGW(TAG, "[Syslog] %s ignored: %s", splitted[0].c_str(), err);
+        }
+    }
+    fclose(f);
+
+    syslog_configure(&cfg);
+}
+
 extern "C" void app_main(void)
 {
     //#ifdef CONFIG_HEAP_TRACING_STANDALONE
@@ -176,6 +224,9 @@ extern "C" void app_main(void)
     bool bStorageOK = Init_Storage();
     if (!bStorageOK) {
         setSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
+    }
+    if (settings_fs_mounted()) {
+        Init_Syslog_From_Config(); // remote syslog with or without a card
     }
 
     // SD card: Create log directories (if not already existing; partition 2)

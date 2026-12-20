@@ -1,4 +1,5 @@
 #include "server_main.h"
+#include "syslog.h"
 
 #include <string>
 
@@ -475,6 +476,8 @@ esp_err_t storage_api_handler(httpd_req_t *req)
 
 void register_server_main_uri(httpd_handle_t server, const char *base_path)
 {
+    register_syslog_uri(server); // GET /api/v1/log/recent (RAM log ring, works with no card)
+
     httpd_uri_t storage_api_handle = {
         .uri       = "/api/v1/storage",
         .method    = HTTP_GET,
@@ -537,7 +540,7 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    config.max_uri_handlers = 48; // 42 registered now (incl. /api/v1/storage), room for the storage/syslog APIs. Make sure this fits all URI handlers. Memory usage in bytes: 6*max_uri_handlers
+    config.max_uri_handlers = 50; // 43 registered now (incl. /api/v1/storage, /api/v1/log/recent), room for /api/v1/log and /api/v1/image. Make sure this fits all URI handlers. Memory usage in bytes: 6*max_uri_handlers
     config.max_resp_headers = 8;                        
     config.backlog_conn = 5;                        
     config.lru_purge_enable = true; // this cuts old connections if new ones are needed.               
