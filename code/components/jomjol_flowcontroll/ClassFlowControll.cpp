@@ -28,6 +28,11 @@ extern "C" {
 #include "MainFlowControl.h"
 #include "basic_auth.h"
 #include "../../include/defines.h"
+#include "syslog.h" // fork: [Syslog] section (jomjol_syslog)
+
+// fork (jomjol_syslog): [Syslog] settings collected while InitFlow() reads config.ini and
+// applied at its end, so a reload (or a removed section) takes effect live.
+static syslog_config_t syslogPending;
 
 static const char* TAG = "FLOWCTRL";
 
@@ -303,6 +308,10 @@ ClassFlow* ClassFlowControll::CreateClassFlow(std::string _type)
         cfc = this;
     }
 
+    if (toUpper(_type).compare("[SYSLOG]") == 0) { // fork (jomjol_syslog)
+        cfc = this;
+    }
+
     return cfc;
 }
 
@@ -317,6 +326,7 @@ void ClassFlowControll::InitFlow(std::string config)
     
     string line;
     flowpostprocessing = NULL;
+    syslog_config_defaults(&syslogPending); // fork (jomjol_syslog): no/commented section = off
 
     ClassFlow* cfc;
     FILE* pFile;
@@ -352,6 +362,8 @@ void ClassFlowControll::InitFlow(std::string config)
     }
 
     fclose(pFile);
+
+    syslog_configure(&syslogPending); // fork (jomjol_syslog)
 }
 
 std::string* ClassFlowControll::getActStatusWithTime()
@@ -560,14 +572,32 @@ bool ClassFlowControll::ReadParameter(FILE* pfile, string& aktparamgraph)
         }
     }
 
+    // fork (jomjol_syslog): [Syslog] keys are handled by syslog_config_set()
+    bool isSyslog = (toUpper(aktparamgraph).compare("[SYSLOG]") == 0);
+
     if ((toUpper(aktparamgraph).compare("[AUTOTIMER]") != 0) && (toUpper(aktparamgraph).compare("[DEBUG]") != 0) &&
-        (toUpper(aktparamgraph).compare("[SYSTEM]") != 0 && (toUpper(aktparamgraph).compare("[DATALOGGING]") != 0))) {     
+        (toUpper(aktparamgraph).compare("[SYSTEM]") != 0 && (toUpper(aktparamgraph).compare("[DATALOGGING]") != 0)) && !isSyslog) {     
         // Paragraph passt nicht zu Debug oder DataLogging
         return false;
     }
 
     while (this->getNextLine(pfile, &aktparamgraph) && !this->isNewParagraph(aktparamgraph)) {
         splitted = ZerlegeZeile(aktparamgraph, " =");
+
+        if (isSyslog) { // fork (jomjol_syslog)
+            if (splitted.size() > 0) {
+                char err[96];
+                std::string value = splitted.size() > 1 ? splitted[1] : "";
+                syslog_cfg_result_t res = syslog_config_set(&syslogPending, splitted[0].c_str(), value.c_str(), err, sizeof(err));
+                if (res == SYSLOG_CFG_INVALID) {
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "[Syslog] " + splitted[0] + " ignored: " + err);
+                }
+                else if (res == SYSLOG_CFG_UNKNOWN_KEY) {
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "[Syslog] unknown parameter " + splitted[0]);
+                }
+            }
+            continue;
+        }
 
         if ((toUpper(splitted[0]) == "INTERVAL") && (splitted.size() > 1)) {
             if (isStringNumeric(splitted[1])) {

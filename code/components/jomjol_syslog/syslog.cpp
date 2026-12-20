@@ -1,0 +1,635 @@
+#include "syslog.h"
+
+#include <atomic>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/time.h>
+#include <time.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_timer.h"
+#include "lwip/inet.h"
+#include "lwip/netdb.h"
+#include "lwip/sockets.h"
+
+#include "basic_auth.h"
+#include "log_ring.h"
+#include "syslog_format.h"
+
+/* Note: nothing in this file may call LogFile (ClassLogFile calls us). Use ESP_LOGx only. */
+
+static const char *TAG = "SYSLOG";
+
+namespace {
+
+constexpr int64_t kResolveIntervalUs = 10LL * 60 * 1000000;  /* re-resolve the host every 10 min */
+constexpr int64_t kResolveRetryUs = 30LL * 1000000;          /* after a failed lookup */
+constexpr int64_t kTimeWaitUs = 60LL * 1000000;              /* send without time after 60 s */
+constexpr TickType_t kLockTimeoutLog = pdMS_TO_TICKS(10);
+constexpr TickType_t kLockTimeoutReader = pdMS_TO_TICKS(200);
+constexpr uint32_t kTaskStack = 4096;
+constexpr int kBurst = 32;  /* packets per burst before yielding */
+constexpr size_t kTextCap = LogRing::kMaxTag + LogRing::kMaxMsg;
+
+enum InitState { kUninit = 0, kIniting = 1, kReady = 2, kFailed = 3 };
+
+std::atomic<int> s_init{kUninit};
+StaticSemaphore_t s_mutex_buf;
+SemaphoreHandle_t s_mutex = nullptr;
+LogRing s_ring;
+TaskHandle_t s_task = nullptr;
+
+/* Read without the lock on the hot path. */
+std::atomic<uint8_t> s_level{SYSLOG_DEFAULT_LEVEL};
+
+/* Protected by s_mutex. */
+syslog_config_t s_cfg;
+bool s_cfg_changed = false;
+bool s_live = false;
+uint32_t s_unsent_from = 1;  /* first line not sent, valid while !s_live */
+
+/* Statistics. */
+std::atomic<uint32_t> s_lines{0};
+std::atomic<uint32_t> s_sent{0};
+std::atomic<uint32_t> s_replayed{0};
+std::atomic<uint32_t> s_not_replayed{0};
+std::atomic<uint32_t> s_dropped{0};
+std::atomic<uint32_t> s_busy{0};
+std::atomic<uint32_t> s_send_errors{0};
+std::atomic<uint32_t> s_resolve_errors{0};
+
+inline bool seq_before(uint32_t a, uint32_t b)
+{
+    return (int32_t)(a - b) < 0;
+}
+
+void *alloc_prefer_psram(size_t n)
+{
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p == nullptr) {
+        p = heap_caps_malloc(n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    return p;
+}
+
+int64_t now_unix_ms(bool *valid)
+{
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    if (valid != nullptr) {
+        *valid = tv.tv_sec >= syslogfmt::kTimeValidAfter;
+    }
+    return (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+int64_t uptime_ms()
+{
+    return esp_timer_get_time() / 1000;
+}
+
+/* Wall time for a record: its own if valid, else derived from the uptime if the clock is set
+ * now. Returns false if neither is possible. */
+bool record_time(const LogRecord &rec, int64_t *unix_ms)
+{
+    if (rec.time_valid) {
+        *unix_ms = rec.unix_ms;
+        return true;
+    }
+    bool valid;
+    int64_t now = now_unix_ms(&valid);
+    if (!valid) {
+        *unix_ms = rec.unix_ms;
+        return false;
+    }
+    *unix_ms = now - (uptime_ms() - rec.uptime_ms);
+    return true;
+}
+
+void sender_task(void *arg);
+
+bool ensure_init()
+{
+    int st = s_init.load(std::memory_order_acquire);
+    if (st == kReady) {
+        return true;
+    }
+    if (st != kUninit) {
+        return false;  /* failed, or another task is initialising right now */
+    }
+    int expected = kUninit;
+    if (!s_init.compare_exchange_strong(expected, kIniting)) {
+        return s_init.load(std::memory_order_acquire) == kReady;
+    }
+
+    s_mutex = xSemaphoreCreateMutexStatic(&s_mutex_buf);
+    uint8_t *buf = static_cast<uint8_t *>(alloc_prefer_psram(SYSLOG_RING_BYTES));
+    if (s_mutex == nullptr || buf == nullptr || !s_ring.init(buf, SYSLOG_RING_BYTES)) {
+        ESP_LOGE(TAG, "Cannot allocate the log ring");
+        free(buf);
+        s_init.store(kFailed, std::memory_order_release);
+        return false;
+    }
+    syslog_config_defaults(&s_cfg);
+    s_unsent_from = s_ring.next_seq();
+
+    if (xTaskCreate(sender_task, "syslog", kTaskStack, nullptr, tskIDLE_PRIORITY + 1, &s_task) !=
+        pdPASS) {
+        ESP_LOGE(TAG, "Cannot start the syslog task; RAM log ring only");
+        s_task = nullptr;
+    }
+    s_init.store(kReady, std::memory_order_release);
+    return true;
+}
+
+bool network_up(char *hostname, size_t cap)
+{
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (netif == nullptr || !esp_netif_is_netif_up(netif)) {
+        return false;
+    }
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(netif, &ip) != ESP_OK || ip.ip.addr == 0) {
+        return false;
+    }
+    const char *hn = nullptr;
+    if (esp_netif_get_hostname(netif, &hn) == ESP_OK && hn != nullptr) {
+        snprintf(hostname, cap, "%s", hn);
+    }
+    else {
+        hostname[0] = '\0';
+    }
+    return true;
+}
+
+bool resolve(const char *host, uint16_t port, struct sockaddr_in *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->sin_family = AF_INET;
+    out->sin_port = htons(port);
+    if (inet_aton(host, &out->sin_addr) != 0) {
+        return true;
+    }
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo *res = nullptr;
+    int err = getaddrinfo(host, nullptr, &hints, &res);
+    if (err != 0 || res == nullptr) {
+        if (res != nullptr) {
+            freeaddrinfo(res);
+        }
+        return false;
+    }
+    out->sin_addr = reinterpret_cast<struct sockaddr_in *>(res->ai_addr)->sin_addr;
+    freeaddrinfo(res);
+    return true;
+}
+
+/* Stop sending; lines from next_send on are kept for a later replay. */
+void go_offline(uint32_t next_send)
+{
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    if (s_live) {
+        s_live = false;
+        s_unsent_from = next_send;
+    }
+    xSemaphoreGive(s_mutex);
+}
+
+void sender_task(void *arg)
+{
+    (void)arg;
+    static char text[kTextCap];
+    static char pkt[SYSLOG_MAX_PACKET + 1];
+    char hostname[64] = "";
+
+    syslog_config_t cfg;
+    syslog_config_defaults(&cfg);
+    int sock = -1;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    bool resolved = false;
+    int64_t next_resolve_us = 0;
+    int64_t net_up_since_us = -1;
+    bool live = false;
+    uint32_t next_send = 0;
+    uint32_t replay_end = 0;
+
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+
+        bool changed = false;
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        if (s_cfg_changed) {
+            cfg = s_cfg;
+            s_cfg_changed = false;
+            changed = true;
+        }
+        xSemaphoreGive(s_mutex);
+
+        if (changed) {
+            if (live) {
+                go_offline(next_send);
+                live = false;
+            }
+            resolved = false;
+            next_resolve_us = 0;
+            if (sock >= 0) {
+                close(sock);
+                sock = -1;
+            }
+            ESP_LOGI(TAG, "Config: enabled=%d host=%s port=%u level=%u format=%s facility=%u",
+                     cfg.enabled, cfg.host, cfg.port, cfg.level,
+                     cfg.format == SYSLOG_FORMAT_RFC5424 ? "5424" : "3164", cfg.facility);
+        }
+
+        bool net = network_up(hostname, sizeof(hostname));
+        int64_t now = esp_timer_get_time();
+        if (!net) {
+            net_up_since_us = -1;
+        }
+        else if (net_up_since_us < 0) {
+            net_up_since_us = now;
+        }
+
+        if (!cfg.enabled || cfg.host[0] == '\0' || !net) {
+            if (live) {
+                go_offline(next_send);
+                live = false;
+            }
+            continue;
+        }
+
+        if (!resolved || now >= next_resolve_us) {
+            struct sockaddr_in a;
+            if (resolve(cfg.host, cfg.port, &a)) {
+                addr = a;
+                resolved = true;
+                next_resolve_us = now + kResolveIntervalUs;
+            }
+            else {
+                s_resolve_errors++;
+                next_resolve_us = now + kResolveRetryUs;
+                if (!resolved) {
+                    ESP_LOGW(TAG, "Cannot resolve %s", cfg.host);
+                    if (live) {
+                        go_offline(next_send);
+                        live = false;
+                    }
+                    continue;
+                }
+                /* keep using the last good address */
+            }
+        }
+
+        if (sock < 0) {
+            sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            if (sock < 0) {
+                s_send_errors++;
+                continue;
+            }
+            int fl = fcntl(sock, F_GETFL, 0);
+            fcntl(sock, F_SETFL, fl | O_NONBLOCK);
+        }
+
+        if (!live) {
+            bool time_ok = false;
+            now_unix_ms(&time_ok);
+            if (!time_ok && now - net_up_since_us < kTimeWaitUs) {
+                continue;  /* wait a little for SNTP so lines carry a timestamp */
+            }
+            xSemaphoreTake(s_mutex, portMAX_DELAY);
+            s_live = true;
+            uint32_t boundary = s_ring.next_seq();
+            uint32_t oldest = s_ring.oldest_seq();
+            uint32_t from = s_unsent_from;
+            xSemaphoreGive(s_mutex);
+
+            uint32_t start = from;
+            if (boundary - start > SYSLOG_REPLAY_LINES && seq_before(start, boundary)) {
+                start = boundary - SYSLOG_REPLAY_LINES;
+            }
+            if (seq_before(start, oldest)) {
+                start = oldest;
+            }
+            if (seq_before(from, start)) {
+                s_not_replayed += start - from;
+            }
+            next_send = start;
+            replay_end = boundary;
+            live = true;
+            ESP_LOGI(TAG, "Sending to %s:%u, replaying %u line(s)", cfg.host, cfg.port,
+                     (unsigned)(boundary - start));
+        }
+
+        int burst = 0;
+        for (;;) {
+            LogRecord rec;
+            bool have = false;
+            xSemaphoreTake(s_mutex, portMAX_DELAY);
+            uint32_t oldest = s_ring.oldest_seq();
+            if (seq_before(next_send, oldest)) {
+                s_dropped += oldest - next_send;
+                next_send = oldest;
+            }
+            if (next_send != s_ring.next_seq()) {
+                have = s_ring.read(next_send, &rec, text, sizeof(text));
+            }
+            bool more = next_send != s_ring.next_seq();
+            xSemaphoreGive(s_mutex);
+            if (!more) {
+                break;
+            }
+            next_send++;
+            if (!have) {
+                continue;
+            }
+
+            syslogfmt::Line line;
+            line.level = rec.level;
+            line.facility = cfg.facility;
+            line.hostname = hostname;
+            line.tag = rec.tag;
+            line.tag_len = rec.tag_len;
+            line.msg = rec.msg;
+            line.msg_len = rec.msg_len;
+            line.have_time = record_time(rec, &line.unix_ms);
+            line.replayed = seq_before(rec.seq, replay_end);
+            size_t n = syslogfmt::format_packet(pkt, sizeof(pkt), cfg.format, line);
+
+            int r = sendto(sock, pkt, n, 0, reinterpret_cast<struct sockaddr *>(&addr),
+                           sizeof(addr));
+            if (r < 0) {
+                s_send_errors++;
+            }
+            else {
+                s_sent++;
+                if (line.replayed) {
+                    s_replayed++;
+                }
+            }
+            if (++burst >= kBurst) {
+                burst = 0;
+                vTaskDelay(1);
+            }
+        }
+    }
+}
+
+/* Snapshot the ring into a freshly allocated buffer (caller frees *buf). */
+bool snapshot(LogRing *snap, uint8_t **buf)
+{
+    *buf = static_cast<uint8_t *>(alloc_prefer_psram(SYSLOG_RING_BYTES));
+    if (*buf == nullptr) {
+        return false;
+    }
+    if (xSemaphoreTake(s_mutex, kLockTimeoutReader) != pdTRUE) {
+        free(*buf);
+        *buf = nullptr;
+        return false;
+    }
+    bool ok = s_ring.snapshot_to(snap, *buf, SYSLOG_RING_BYTES);
+    xSemaphoreGive(s_mutex);
+    if (!ok) {
+        free(*buf);
+        *buf = nullptr;
+    }
+    return ok;
+}
+
+size_t format_record(char *out, size_t cap, const LogRecord &rec)
+{
+    int64_t t;
+    record_time(rec, &t);  /* falls back to the raw clock, like upstream's 1970 dates */
+    return syslogfmt::format_text_line(out, cap, rec.level, rec.uptime_ms, true, t, rec.tag,
+                                       rec.tag_len, rec.msg, rec.msg_len);
+}
+
+constexpr size_t kLineCap = kTextCap + 96;
+
+esp_err_t recent_handler(httpd_req_t *req)
+{
+    LogRing snap;
+    uint8_t *snapbuf = nullptr;
+    char *work = nullptr;  /* text (kTextCap) + line (kLineCap) + chunk (2048) */
+    constexpr size_t kChunk = 2048;
+
+    if (!ensure_init() || !snapshot(&snap, &snapbuf)) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "log ring not available");
+        return ESP_FAIL;
+    }
+    work = static_cast<char *>(alloc_prefer_psram(kTextCap + kLineCap + kChunk));
+    if (work == nullptr) {
+        free(snapbuf);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        return ESP_FAIL;
+    }
+    char *text = work;
+    char *line = work + kTextCap;
+    char *chunk = line + kLineCap;
+    size_t fill = 0;
+
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    esp_err_t err = ESP_OK;
+    LogRing::Cursor c = snap.begin();
+    LogRecord rec;
+    while (err == ESP_OK && snap.next(&c, &rec, text, kTextCap)) {
+        size_t n = format_record(line, kLineCap, rec);
+        if (fill + n > kChunk) {
+            err = httpd_resp_send_chunk(req, chunk, fill);
+            fill = 0;
+        }
+        if (n > kChunk) {
+            if (err == ESP_OK) {
+                err = httpd_resp_send_chunk(req, line, n);
+            }
+            continue;
+        }
+        memcpy(chunk + fill, line, n);
+        fill += n;
+    }
+    if (err == ESP_OK && fill > 0) {
+        err = httpd_resp_send_chunk(req, chunk, fill);
+    }
+    if (err == ESP_OK) {
+        err = httpd_resp_send_chunk(req, nullptr, 0);
+    }
+    free(work);
+    free(snapbuf);
+    return err;
+}
+
+}  // namespace
+
+extern "C" void syslog_configure(const syslog_config_t *cfg)
+{
+    if (cfg == nullptr || !ensure_init()) {
+        return;
+    }
+    syslog_config_t c = *cfg;
+    c.host[SYSLOG_HOST_MAX - 1] = '\0';
+    if (c.level < 1) {
+        c.level = 1;
+    }
+    if (c.level > 4) {
+        c.level = 4;
+    }
+    if (c.facility < 16 || c.facility > 23) {
+        c.facility = SYSLOG_DEFAULT_FACILITY;
+    }
+    if (c.format != SYSLOG_FORMAT_RFC5424) {
+        c.format = SYSLOG_FORMAT_RFC3164;
+    }
+    if (c.port == 0) {
+        c.port = SYSLOG_DEFAULT_PORT;
+    }
+
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool same = c.enabled == s_cfg.enabled && strcmp(c.host, s_cfg.host) == 0 &&
+                c.port == s_cfg.port && c.level == s_cfg.level && c.format == s_cfg.format &&
+                c.facility == s_cfg.facility;
+    if (!same) {
+        s_cfg = c;
+        s_cfg_changed = true;
+    }
+    xSemaphoreGive(s_mutex);
+    s_level.store(c.level);
+    if (!same && s_task != nullptr) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+extern "C" void syslog_get_config(syslog_config_t *out)
+{
+    if (out == nullptr) {
+        return;
+    }
+    if (!ensure_init()) {
+        syslog_config_defaults(out);
+        return;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    *out = s_cfg;
+    xSemaphoreGive(s_mutex);
+}
+
+extern "C" void syslog_log(int level, const char *tag, const char *message)
+{
+    if (level < 1 || message == nullptr) {
+        return;
+    }
+    if (level > s_level.load(std::memory_order_relaxed)) {
+        return;
+    }
+    if (!ensure_init()) {
+        return;
+    }
+    bool valid;
+    int64_t unix_ms = now_unix_ms(&valid);
+    int64_t up = uptime_ms();
+    size_t tag_len = tag != nullptr ? strlen(tag) : 0;
+    size_t msg_len = strlen(message);
+
+    if (xSemaphoreTake(s_mutex, kLockTimeoutLog) != pdTRUE) {
+        s_busy++;
+        return;
+    }
+    s_ring.append((uint8_t)level, valid, unix_ms, up, tag, tag_len, message, msg_len);
+    bool wake = s_live;
+    xSemaphoreGive(s_mutex);
+    s_lines++;
+    if (wake && s_task != nullptr) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+extern "C" size_t syslog_copy_recent(char *buf, size_t size)
+{
+    if (buf == nullptr || size == 0) {
+        return 0;
+    }
+    buf[0] = '\0';
+    LogRing snap;
+    uint8_t *snapbuf = nullptr;
+    if (!ensure_init() || !snapshot(&snap, &snapbuf)) {
+        return 0;
+    }
+    char *work = static_cast<char *>(alloc_prefer_psram(kTextCap + kLineCap));
+    if (work == nullptr) {
+        free(snapbuf);
+        return 0;
+    }
+    char *text = work;
+    char *line = work + kTextCap;
+    LogRecord rec;
+
+    /* Pass 1: total length, to know how many of the oldest lines to skip. */
+    size_t total = 0;
+    LogRing::Cursor c = snap.begin();
+    while (snap.next(&c, &rec, text, kTextCap)) {
+        total += format_record(line, kLineCap, rec);
+    }
+    /* Pass 2: skip the oldest lines until the rest fits, then copy. */
+    size_t pos = 0;
+    c = snap.begin();
+    while (snap.next(&c, &rec, text, kTextCap)) {
+        size_t n = format_record(line, kLineCap, rec);
+        if (total > size - 1) {
+            total -= n;
+            continue;
+        }
+        if (pos + n > size - 1) {
+            break;  /* should not happen; be safe */
+        }
+        memcpy(buf + pos, line, n);
+        pos += n;
+    }
+    buf[pos] = '\0';
+    free(work);
+    free(snapbuf);
+    return pos;
+}
+
+extern "C" void syslog_get_stats(syslog_stats_t *out)
+{
+    if (out == nullptr) {
+        return;
+    }
+    memset(out, 0, sizeof(*out));
+    out->lines = s_lines.load();
+    out->sent = s_sent.load();
+    out->replayed = s_replayed.load();
+    out->not_replayed = s_not_replayed.load();
+    out->dropped = s_dropped.load();
+    out->busy = s_busy.load();
+    out->send_errors = s_send_errors.load();
+    out->resolve_errors = s_resolve_errors.load();
+    if (ensure_init()) {
+        xSemaphoreTake(s_mutex, portMAX_DELAY);
+        out->live = s_live;
+        xSemaphoreGive(s_mutex);
+    }
+}
+
+extern "C" void register_syslog_uri(httpd_handle_t server)
+{
+    httpd_uri_t uri = {};
+    uri.uri = "/api/v1/log/recent";
+    uri.method = HTTP_GET;
+    uri.handler = APPLY_BASIC_AUTH_FILTER(recent_handler);
+    uri.user_ctx = nullptr;
+    if (httpd_register_uri_handler(server, &uri) != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot register /api/v1/log/recent (raise max_uri_handlers?)");
+    }
+}

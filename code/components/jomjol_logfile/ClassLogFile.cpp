@@ -17,6 +17,7 @@ extern "C" {
 #include "Helper.h"
 #include "time_sntp.h"
 #include "../../include/defines.h"
+#include "syslog.h" // fork: remote syslog + RAM log ring (jomjol_syslog)
 
 static const char *TAG = "LOGFILE";
 
@@ -156,6 +157,10 @@ void ClassLogFile::WriteToFile(esp_log_level_t level, std::string tag, std::stri
     fileNameDateNew = std::string(buf);
 
     std::replace(message.begin(), message.end(), '\n', ' '); // Replace all newline characters
+
+    // fork (jomjol_syslog): every line goes to the RAM ring / remote syslog, filtered by the
+    // [Syslog] Level, before and independent of the SD card file below.
+    syslog_log(level, tag.c_str(), message.c_str());
 
     if (tag != "") {
         ESP_LOG_LEVEL(level, tag.c_str(), "%s", message.c_str());
