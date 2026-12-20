@@ -2114,6 +2114,91 @@
             </td>
             <td></td>
         </tr>
+
+        <!------------- Syslog (fork: jomjol_syslog) ------------------>
+        <tr style="border-bottom: 2px solid lightgray;">
+            <td colspan="3" style="padding-left: 0px; padding-bottom: 3px;"><h4>Syslog (remote logging)</h4></td>
+        </tr>
+
+        <tr>
+            <td class="indent1">
+                <class id="Syslog_Enabled_text" style="color:black;">Send to syslog server</class>
+            </td>
+            <td>
+                <select id="Syslog_Enabled_value1">
+                    <option value="true">enabled (true)</option>
+                    <option value="false" selected>disabled (false)</option>
+                </select>
+            </td>
+            <td>$TOOLTIP_Syslog_Enabled</td>
+        </tr>
+
+        <tr>
+            <td class="indent1">
+                <class id="Syslog_Host_text" style="color:black;">Server</class>
+            </td>
+            <td>
+                <input type="text" id="Syslog_Host_value1" maxlength="63" pattern="[A-Za-z0-9._\-]*" placeholder="192.168.1.10">
+            </td>
+            <td>$TOOLTIP_Syslog_Host</td>
+        </tr>
+
+        <tr>
+            <td class="indent1">
+                <class id="Syslog_Port_text" style="color:black;">Port (UDP)</class>
+            </td>
+            <td>
+                <input required type="number" id="Syslog_Port_value1" size="13" min="1" max="65535" step="1">
+            </td>
+            <td>$TOOLTIP_Syslog_Port</td>
+        </tr>
+
+        <tr>
+            <td class="indent1">
+                <class id="Syslog_Level_text" style="color:black;">Syslog Log Level</class>
+            </td>
+            <td>
+                <select id="Syslog_Level_value1">
+                    <option value="1">ERROR</option> <!-- same scale as Debug LogLevel -->
+                    <option value="2">WARNING</option>
+                    <option value="3" selected>INFO</option>
+                    <option value="4">DEBUG</option>
+                </select>
+            </td>
+            <td>$TOOLTIP_Syslog_Level</td>
+        </tr>
+
+        <tr>
+            <td class="indent1">
+                <class id="Syslog_Format_text" style="color:black;">Format</class>
+            </td>
+            <td>
+                <select id="Syslog_Format_value1">
+                    <option value="3164" selected>RFC 3164 (BSD, like Tasmota)</option>
+                    <option value="5424">RFC 5424</option>
+                </select>
+            </td>
+            <td>$TOOLTIP_Syslog_Format</td>
+        </tr>
+
+        <tr>
+            <td class="indent1">
+                <class id="Syslog_Facility_text" style="color:black;">Facility</class>
+            </td>
+            <td>
+                <select id="Syslog_Facility_value1">
+                    <option value="16" selected>local0</option>
+                    <option value="17">local1</option>
+                    <option value="18">local2</option>
+                    <option value="19">local3</option>
+                    <option value="20">local4</option>
+                    <option value="21">local5</option>
+                    <option value="22">local6</option>
+                    <option value="23">local7</option>
+                </select>
+            </td>
+            <td>$TOOLTIP_Syslog_Facility</td>
+        </tr>
     </table>
 
     <hr>
@@ -2417,6 +2502,13 @@ function UpdateInput() {
     WriteParameter(param, category, "System", "RSSIThreshold", true);
     WriteParameter(param, category, "System", "CPUFrequency", true);
 
+    WriteParameter(param, category, "Syslog", "Enabled", false);
+    WriteParameter(param, category, "Syslog", "Host", false);
+    WriteParameter(param, category, "Syslog", "Port", false);
+    WriteParameter(param, category, "Syslog", "Level", false);
+    WriteParameter(param, category, "Syslog", "Format", false);
+    WriteParameter(param, category, "Syslog", "Facility", false);
+
     WriteModelFiles();
 }
 
@@ -2592,6 +2684,13 @@ function ReadParameterAll() {
     ReadParameter(param, "System", "TimeServer", true);
     ReadParameter(param, "System", "RSSIThreshold", true);
     ReadParameter(param, "System", "CPUFrequency", true);
+
+    ReadParameter(param, "Syslog", "Enabled", false);
+    ReadParameter(param, "Syslog", "Host", false);
+    ReadParameter(param, "Syslog", "Port", false);
+    ReadParameter(param, "Syslog", "Level", false);
+    ReadParameter(param, "Syslog", "Format", false);
+    ReadParameter(param, "Syslog", "Facility", false);
 
     var sel = document.getElementById("Numbers_value1");
     UpdateInputIndividual(sel);

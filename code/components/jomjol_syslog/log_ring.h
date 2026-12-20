@@ -1,0 +1,73 @@
+#pragma once
+
+/* Byte ring of variable-length log records. Not thread safe: the caller locks.
+ * No ESP-IDF dependencies (host tested). The buffer is owned by the caller. */
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct LogRecord {
+    uint32_t seq;        /* increases by one per appended record */
+    uint8_t level;       /* esp_log_level_t value */
+    bool time_valid;     /* wall clock was set when the line was logged */
+    int64_t unix_ms;     /* wall clock at log time (raw, even if not valid) */
+    int64_t uptime_ms;   /* since boot */
+    const char *tag;     /* points into the caller's text buffer, not NUL terminated */
+    size_t tag_len;
+    const char *msg;     /* follows tag in the text buffer */
+    size_t msg_len;
+};
+
+class LogRing {
+public:
+    static constexpr size_t kHeaderSize = 24;
+    static constexpr size_t kMaxTag = 32;
+    static constexpr size_t kMaxMsg = 1024;
+    static constexpr size_t kMaxRecord = kHeaderSize + kMaxTag + kMaxMsg;
+
+    LogRing() = default;
+
+    /* Use buf[0..cap) as storage. cap must be at least kMaxRecord. Clears the ring. */
+    bool init(uint8_t *buf, size_t cap);
+
+    /* Append a record, evicting the oldest ones as needed. tag/msg are cut to kMaxTag/kMaxMsg
+     * on a UTF-8 boundary. Returns the record's sequence number. */
+    uint32_t append(uint8_t level, bool time_valid, int64_t unix_ms, int64_t uptime_ms,
+                    const char *tag, size_t tag_len, const char *msg, size_t msg_len);
+
+    /* Read the record with sequence number seq into rec; its text is copied to text
+     * (capacity >= kMaxTag + kMaxMsg). Returns false if seq is not (or no longer) held. */
+    bool read(uint32_t seq, LogRecord *rec, char *text, size_t text_cap) const;
+
+    /* Sequential reading, oldest first: Cursor c = begin(); while (next(&c, ...)) {...} */
+    struct Cursor {
+        size_t pos;
+        uint32_t idx;
+    };
+    Cursor begin() const { return Cursor{tail_, 0}; }
+    bool next(Cursor *c, LogRecord *rec, char *text, size_t text_cap) const;
+
+    uint32_t next_seq() const { return next_seq_; }     /* seq the next append will get */
+    uint32_t oldest_seq() const { return next_seq_ - count_; }
+    uint32_t count() const { return count_; }
+    size_t used() const { return used_; }
+    size_t capacity() const { return cap_; }
+    bool ready() const { return buf_ != nullptr; }
+
+    /* Copy this ring's state and bytes into dst, using dst_buf (capacity >= capacity()). */
+    bool snapshot_to(LogRing *dst, uint8_t *dst_buf, size_t dst_cap) const;
+
+private:
+    void put(size_t pos, const void *src, size_t n);
+    void get(size_t pos, void *dst, size_t n) const;
+    uint16_t record_len_at(size_t pos) const;
+    bool decode(size_t pos, LogRecord *rec, char *text, size_t text_cap) const;
+
+    uint8_t *buf_ = nullptr;
+    size_t cap_ = 0;
+    size_t head_ = 0;   /* write position */
+    size_t tail_ = 0;   /* oldest record */
+    size_t used_ = 0;
+    uint32_t count_ = 0;
+    uint32_t next_seq_ = 1;
+};

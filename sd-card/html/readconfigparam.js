@@ -295,6 +295,19 @@ function ParseConfig() {
     ParamAddValue(param, catname, "RSSIThreshold");   
     ParamAddValue(param, catname, "CPUFrequency");
     ParamAddValue(param, catname, "SetupMode"); 
+
+    // fork: remote syslog (jomjol_syslog)
+    var catname = "Syslog";
+    category[catname] = new Object();
+    category[catname]["enabled"] = false;
+    category[catname]["found"] = false;
+    param[catname] = new Object();
+    ParamAddValue(param, catname, "Enabled");
+    ParamAddValue(param, catname, "Host");
+    ParamAddValue(param, catname, "Port");
+    ParamAddValue(param, catname, "Level");
+    ParamAddValue(param, catname, "Format");
+    ParamAddValue(param, catname, "Facility");
      
     while (aktline < config_split.length){
         for (var cat in category) {
@@ -345,6 +358,18 @@ function ParseConfig() {
         param["DataLogging"]["DataFilesRetention"]["found"] = true;
         param["DataLogging"]["DataFilesRetention"]["enabled"] = true;
         param["DataLogging"]["DataFilesRetention"]["value1"] = "3";
+    }
+
+    // fork: create the [Syslog] section with defaults if missing (old config.ini)
+    category["Syslog"]["found"] = true;
+    category["Syslog"]["enabled"] = true;
+    var syslogDefaults = {"Enabled": "false", "Host": "", "Port": "514", "Level": "3", "Format": "3164", "Facility": "16"};
+    for (var syslogName in syslogDefaults) {
+        if (param["Syslog"][syslogName]["found"] == false) {
+            param["Syslog"][syslogName]["found"] = true;
+            param["Syslog"][syslogName]["value1"] = syslogDefaults[syslogName];
+        }
+        param["Syslog"][syslogName]["enabled"] = true;
     }
 
     // Downward compatibility: Create RSSIThreshold if not available
