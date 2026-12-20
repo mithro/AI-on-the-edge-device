@@ -143,26 +143,60 @@ Directory layout (slot = day number since 1970 modulo slot count):
 | /sdcard/log/data/slot_NN.txt           | 32    | 1 MiB     | data CSV (one line per round)  |
 | /sdcard/log/images/slot_NN.txt         | 32    | 1 MiB     | image index (slot,time,len,..) |
 
-Each slot's first line is a header: `# aiote slot day=YYYY-MM-DD kind=<kind>\n`.
+Each slot's first line is a header: `# aiote slot day=YYYY-MM-DD kind=<kind>`, padded with spaces
+to exactly one sector (511 bytes + `\n`). So sector 0 is written once per day and never rewritten
+by a later flush: a torn rewrite cannot damage the header of a slot that holds data.
 
-Text append algorithm (PreallocTextFile):
-1. Open the slot via FatFS once to learn its first cluster and size; verify the cluster chain is
-   contiguous (the prep script guarantees this; if not, refuse and log). Translate to a partition
-   LBA range. Close the FatFS handle. Never write through FatFS (that would rewrite the directory
-   entry and FAT on close).
-2. Find the end: binary search for the first 512-byte sector that is all 0x00, then within the
-   previous sector find the last '\n'. The write position is right after it. (Bytes after the last
-   '\n' in a partly written sector are an unfinished line from a crash; they are overwritten.)
+Text append algorithm (PreallocTextLog, `prealloc_text.{h,cpp}`):
+1. Resolve the slot's extent (first LBA, sector count, contiguity checked by the resolver) when a
+   day is opened, always afresh (a cached extent could be from another card). Never write through
+   FatFS.
+2. Find the end: binary search for the first all-zero sector, then check that the 64 sectors after
+   it are zero too. If one is not, the zero sector was a hole (card fault or torn write) inside
+   the text: search again after it. Within the last 64 sectors find the last `\n`; the write
+   position is right after it. The bytes after it are an unfinished line from a crash and are
+   overwritten, but only if they are one unbroken non-zero run. If there is a 0x00 among them (a
+   hole took the end of a real line), or no `\n` within 64 sectors, nothing is overwritten: the
+   next line starts after the last non-zero byte, preceded by `#TRUNC\n` to end the broken line.
+   If sector 0 is zero but text follows (lost header), the header is written into that zero
+   sector and appends continue after the text.
 3. Keep the current 4 KiB block (8 sectors, aligned to the slot) in RAM. Appends go into it.
    When a block fills, write it once and start the next. A flush (every 60 s by default, and on
    reboot/OTA) writes the partly filled block's changed sectors; the next flush rewrites only the
-   one partial sector the previous flush left. This is the only repeated write.
-4. Day change: switch to the new slot. If the new slot's header is for another day (a reused
-   slot), clear it first by writing zero blocks from the old end (found with step 2) backwards
-   to the start, so a crash mid-clear still leaves "text then zeros", then write the new header
-   with the first block. Clearing happens once per slot per cycle.
+   one partial sector the previous flush left, with its existing bytes unchanged. This is the only
+   repeated write. A line whose head reached the card in an earlier block before a write failure
+   is ended with `#TRUNC\n` (unparseable, so it is never taken for a complete line).
+4. Day change: switch to the new slot. If it holds an older day (a reused slot), it must be
+   cleared. `tick()` does this ahead of time: in the last 6 hours before local midnight it clears
+   tomorrow's slot at most 128 sectors per call (both configurable), writing zero sectors from the
+   old end backwards, 8 sectors per write, and sector 0 (the header) alone and last. So a crash
+   mid-clear still leaves "header, text, zeros" (a torn 8-sector write leaves at most a short hole,
+   which step 2 handles), and a re-run finds the remaining end. If `tick()` was not called enough,
+   the day change clears what is left synchronously. The pre-clear costs the oldest retained day
+   its last hours of data (32 slots keep 31 full days). A slot whose header is for a later day
+   (the clock went back) is never pre-cleared.
 5. If a slot is full, drop further lines for that day, count them, and report the count in the
    log once per hour (syslog still gets everything).
+6. Card failure: after a resolve or I/O error the log stops touching the card for 30 s
+   (configurable); lines in that time are dropped and counted (`dropped()`, `io_errors()`), lines
+   that fit the RAM block are kept. Every error also drops the extent cache; before the next write
+   the open slot is re-resolved and its header re-checked (`invalidate()` does the same after a
+   remount). If the slot is no longer the same file, its RAM lines are counted as dropped and the
+   day is opened again.
+7. Clock sanity: lines with a clock before 2020-01-01 are dropped. A day more than one day after
+   the newest day in use (the open day, or at boot the newest slot header on the card), or older
+   than the retained window, is only opened after it has been seen on appends at least 10 minutes
+   apart (configurable, clock time); until then lines go to the day already in use. A single bad
+   timestamp therefore cannot wipe a retained day. After a long power-off the first 10 minutes of
+   lines go into the last day used before it.
+8. Reading: `read_day_chunk()` streams a day through a fixed caller buffer (RAM lines included for
+   the open day), skipping 0x00 bytes (holes). `read_day()` is a convenience capped at 16 KiB.
+9. Limits: at most 400 text slots per kind and 64 KiB blocks; more disables the log instead of
+   allocating huge tables (a bad manifest must not crash-loop the device).
+
+Thread-safety: one external mutex for each log, and the image store shares its index log's mutex.
+Each public call is also a try-lock on an atomic flag, so an overlapping call is refused (and an
+append counted as dropped) instead of interleaving.
 
 ### Partition 3: images (all preallocated)
 
@@ -170,13 +204,26 @@ Text append algorithm (PreallocTextFile):
   chosen by the prep script from the card size; defaults: `roi` slots of 16 KiB, `raw` slots of
   256 KiB. A slot size must exceed the largest JPEG; if an image does not fit, skip it and log.
 - Write: compute the slot path from the slot number, open via FatFS to get its first cluster,
-  verify contiguity, close, then raw-write the JPEG from the start of the slot, padding only the
-  final sector. The rest of the slot is left as whatever was there ("extra garbage").
+  verify contiguity, close, then raw-write the JPEG from the start of the slot in whole sectors.
+  The last sector written ends with a 20-byte trailer: `AIMG`, length (u32 LE), unix time (i64
+  LE), CRC-32 of the JPEG (u32 LE); the bytes between the JPEG and the trailer are 0x00, and one
+  extra sector is used when the JPEG's last sector has no room. Everything is written once, front
+  to back, trailer last. The rest of the slot is left as whatever was there ("extra garbage").
+  The largest image is the slot size minus 20 bytes; data that does not start with FF D8 and end
+  with FF D9 is refused.
 - Ring: next slot = (last slot + 1) mod count. The last slot used is recovered at boot from the
-  newest line of the image index (partition 2). Each saved image appends an index line:
-  `<unix_time>,<kind>,<slot>,<length>,<name>\n` where name is the upstream file name (e.g.
-  `20261221-083000_dig1.jpg`).
-- Readers must use the index length (or the JPEG end marker FF D9) and ignore the tail.
+  newest index line of that kind, searching every day the index retains, newest day first (a day
+  without captures does not restart the ring at 0). If an index day cannot be read, `begin()`
+  does not start (`save()` retries) and after three failures starts with what it found. Each saved
+  image appends an index line: `<unix_time>,<kind>,<slot>,<length>,<name>\n` where name is the
+  upstream file name (e.g. `20261221-083000_dig1.jpg`). A line ending in `#TRUNC` is ignored.
+- No image is written and no index line appended while the clock is before 2020-01-01; `save()`
+  recovers the ring itself on the first call after the time is set, and `begin()` may be called
+  again at any time.
+- Readers must use the index length and ignore the tail. The firmware's `read()` checks the
+  trailer (magic, length, the index line's time, CRC) and FF D8 / FF D9, so a stale index line
+  (slot reused after the ring wrapped) or a torn write never serves the wrong image.
+- Limits: at most 1,000,000 slots and 8 MiB per slot (at least 1 KiB); more disables the store.
 
 ### Things that still write through FatFS (rare, accepted)
 
@@ -238,6 +285,8 @@ the owner will decide licensing for the fork and its tools.
 `kind=<name> dir=<path relative to mount> slots=<N> bytes=<slot size> [ext=txt|jpg]`
 Example (partition 2): `kind=message dir=log/message slots=32 bytes=4194304 ext=txt`.
 Example (partition 3): `kind=roi dir=roi slots=65536 bytes=16384 ext=jpg`.
-Text slot file name: `slot_NN.txt` (NN two digits, zero based). Image slot file name:
+Text slot file name: `slot_NN.txt` (NN two digits, zero based).
+Sanity caps checked by the parser: `ext=txt` slots 1..400 and bytes 4 KiB..256 MiB; `ext=jpg`
+slots 1..1,000,000 and bytes 1 KiB..8 MiB; without ext slots 1..1,000,000 and bytes up to 256 MiB. Image slot file name:
 `<dir>/DDD/NNNNNN.jpg` where DDD = slot / 1000 (three digits) and NNNNNN = slot (six digits).
 The headers in code/components/jomjol_storage/*.h are the contract between work packages.

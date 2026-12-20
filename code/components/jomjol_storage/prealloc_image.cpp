@@ -1,6 +1,7 @@
 // Images in preallocated fixed-size slot files. See STORAGE_DESIGN.md ("Partition 3: images").
-// Each JPEG is written once from the start of its slot in whole sectors; only the last sector
-// is padded (with 0x00). Whatever follows in the slot is left untouched ("extra garbage").
+// Each JPEG is written once from the start of its slot in whole sectors, followed in the same
+// write order by a 20-byte trailer at the end of the last sector written; the rest of that sector
+// is 0x00. Whatever follows in the slot is left untouched ("extra garbage").
 #include "prealloc_image.h"
 
 #include <climits>
@@ -10,8 +11,57 @@
 namespace {
 
 const uint32_t SECTOR = 512;
-const uint32_t MAX_SLOTS = 1000000;           // NNNNNN has six digits
-const uint32_t WRITE_CHUNK_SECTORS = 32;      // 16 KiB per write call
+const uint32_t IO_CHUNK_SECTORS = 32;         // 16 KiB per read/write call
+const unsigned MAX_BEGIN_ERRORS = 3;
+const char TRAILER_MAGIC[4] = {'A', 'I', 'M', 'G'};
+const char TRUNC_SUFFIX[] = "#TRUNC";
+
+struct CrcTable {
+    uint32_t t[256];
+    constexpr CrcTable() : t()
+    {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) {
+                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+            }
+            t[i] = c;
+        }
+    }
+};
+constexpr CrcTable kCrc;
+
+struct BusyGuard {
+    std::atomic<bool> &flag;
+    bool ok;
+    explicit BusyGuard(std::atomic<bool> &f) : flag(f)
+    {
+        bool expected = false;
+        ok = flag.compare_exchange_strong(expected, true, std::memory_order_acquire);
+    }
+    ~BusyGuard()
+    {
+        if (ok) {
+            flag.store(false, std::memory_order_release);
+        }
+    }
+};
+
+void put_le(uint8_t *p, uint64_t v, int n)
+{
+    for (int i = 0; i < n; i++) {
+        p[i] = (uint8_t)(v >> (8 * i));
+    }
+}
+
+uint64_t get_le(const uint8_t *p, int n)
+{
+    uint64_t v = 0;
+    for (int i = n; i-- > 0;) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
 
 bool parse_u64(const char *p, size_t n, unsigned long long max, unsigned long long &v)
 {
@@ -63,23 +113,45 @@ void sanitize_field(std::string &s)
     }
 }
 
+bool is_jpeg(const uint8_t *p, size_t len)
+{
+    return len >= 4 && p[0] == 0xFF && p[1] == 0xD8 && p[len - 2] == 0xFF && p[len - 1] == 0xD9;
+}
+
 }  // namespace
+
+uint32_t PreallocImageStore::crc32(const uint8_t *data, size_t len, uint32_t crc)
+{
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc = kCrc.t[(crc ^ data[i]) & 0xff] ^ (crc >> 8);
+    }
+    return ~crc;
+}
 
 PreallocImageStore::PreallocImageStore(ExtentResolver *resolver, const std::string &root,
                                        const std::string &kind, uint32_t slot_count,
                                        uint32_t slot_bytes, PreallocTextLog *index,
                                        const std::string &dir)
-    : resolver_(resolver), root_(root), kind_(kind),
-      slot_count_(slot_count > MAX_SLOTS ? MAX_SLOTS : slot_count), slot_bytes_(slot_bytes),
-      index_(index), dir_(dir.empty() ? kind : dir)
+    : resolver_(resolver), root_(root), kind_(kind), slot_count_(slot_count),
+      slot_bytes_(slot_bytes), index_(index), dir_(dir.empty() ? kind : dir)
 {
     sanitize_field(kind_);
+    // A bad manifest disables the store (no clamping: that would change the slot mapping).
+    if (slot_count_ > MAX_SLOTS || slot_bytes_ > MAX_SLOT_BYTES || slot_bytes_ < MIN_SLOT_BYTES) {
+        slot_count_ = 0;
+        slot_bytes_ = 0;
+    }
 }
 
 bool PreallocImageStore::parse_index_line(const char *line, size_t len, std::string *kind,
                                           uint32_t *slot, uint32_t *length, long long *unix_time)
 {
     // <unix_time>,<kind>,<slot>,<length>,<name>
+    const size_t tl = sizeof(TRUNC_SUFFIX) - 1;
+    if (len >= tl && memcmp(line + len - tl, TRUNC_SUFFIX, tl) == 0) {
+        return false;   // the line was cut short by a write failure
+    }
     size_t comma[4];
     size_t found = 0;
     for (size_t i = 0; i < len && found < 4; i++) {
@@ -116,23 +188,49 @@ bool PreallocImageStore::parse_index_line(const char *line, size_t len, std::str
 
 bool PreallocImageStore::begin(time_t now)
 {
-    next_slot_ = 0;
-    if (!index_ || slot_count_ == 0) {
+    BusyGuard guard(busy_);
+    if (!guard.ok) {
         return false;
     }
+    return begin_locked(now);
+}
+
+bool PreallocImageStore::begin_locked(time_t now)
+{
+    if (!PreallocTextLog::clock_valid(now)) {
+        return false;   // images and index days need a set clock; call again after sync
+    }
+    unsigned days = index_ ? index_->slot_count() : 0;
+    if (slot_count_ == 0 || days == 0) {
+        next_slot_ = 0;
+        started_ = slot_count_ != 0;
+        return false;
+    }
+    long today = PreallocTextLog::day_number(now);
     MatchCtx ctx = {&kind_, slot_count_, 0};
-    long day = PreallocTextLog::day_number(now);
-    if (day == LONG_MIN) {
-        return false;
-    }
     std::string line;
-    for (long back = 0; back <= 1; back++) {
-        if (index_->find_last(day - back, match_kind, &ctx, line)) {
-            next_slot_ = (ctx.slot + 1) % slot_count_;
-            return true;
+    bool error = false, found = false;
+    uint32_t slot = 0;
+    for (unsigned back = 0; back < days && !found; back++) {
+        switch (index_->find_last_status(today - (long)back, match_kind, &ctx, line)) {
+        case PreallocTextLog::FIND_FOUND:
+            found = true;
+            slot = ctx.slot;
+            break;
+        case PreallocTextLog::FIND_ERROR:
+            error = true;   // a newer line may be in that day: keep looking, but do not trust
+            break;
+        default:
+            break;
         }
     }
-    return false;
+    if (error && ++begin_errors_ < MAX_BEGIN_ERRORS) {
+        return false;
+    }
+    begin_errors_ = 0;
+    next_slot_ = found ? (slot + 1) % slot_count_ : 0;
+    started_ = true;
+    return found;
 }
 
 std::string PreallocImageStore::slot_path(uint32_t slot) const
@@ -145,8 +243,21 @@ std::string PreallocImageStore::slot_path(uint32_t slot) const
 bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t *jpeg,
                               size_t len, uint32_t *slot_out)
 {
-    if (!resolver_ || slot_count_ == 0 || !jpeg || len == 0 || len > slot_bytes_) {
+    BusyGuard guard(busy_);
+    if (!guard.ok) {
         return false;
+    }
+    if (!resolver_ || slot_count_ == 0 || !jpeg || len > max_image_bytes() || !is_jpeg(jpeg, len)) {
+        return false;
+    }
+    if (!PreallocTextLog::clock_valid(now)) {
+        return false;
+    }
+    if (!started_) {
+        begin_locked(now);
+        if (!started_) {
+            return false;
+        }
     }
     uint32_t slot = next_slot_ % slot_count_;
     Extent e;
@@ -157,23 +268,35 @@ bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t
     if (slot_out) {
         *slot_out = slot;
     }
-    if ((uint64_t)e.sector_count * SECTOR < len) {
+    const uint32_t sectors = (uint32_t)((len + TRAILER_BYTES + SECTOR - 1) / SECTOR);
+    if (sectors > e.sector_count) {
         return false;   // slot file smaller than the manifest says
     }
-    uint32_t full = (uint32_t)(len / SECTOR);
+    const uint32_t full = (uint32_t)(len / SECTOR);
     for (uint32_t s = 0; s < full;) {
-        uint32_t n = full - s < WRITE_CHUNK_SECTORS ? full - s : WRITE_CHUNK_SECTORS;
+        uint32_t n = full - s < IO_CHUNK_SECTORS ? full - s : IO_CHUNK_SECTORS;
         if (!e.dev->write(e.first_lba + s, jpeg + (size_t)s * SECTOR, n)) {
             return false;
         }
         s += n;
     }
-    size_t rem = len % SECTOR;
-    if (rem) {
-        uint8_t tail[SECTOR];
+    // The JPEG's last partial sector and the trailer (last 20 bytes of the last sector).
+    uint8_t tail[SECTOR];
+    for (uint32_t s = full; s < sectors; s++) {
         memset(tail, 0, sizeof(tail));
-        memcpy(tail, jpeg + (size_t)full * SECTOR, rem);
-        if (!e.dev->write(e.first_lba + full, tail, 1)) {
+        size_t at = (size_t)s * SECTOR;
+        if (at < len) {
+            size_t n = len - at < SECTOR ? len - at : SECTOR;
+            memcpy(tail, jpeg + at, n);
+        }
+        if (s == sectors - 1) {
+            uint8_t *t = tail + SECTOR - TRAILER_BYTES;
+            memcpy(t, TRAILER_MAGIC, 4);
+            put_le(t + 4, (uint64_t)len, 4);
+            put_le(t + 8, (uint64_t)(int64_t)now, 8);
+            put_le(t + 16, crc32(jpeg, len), 4);
+        }
+        if (!e.dev->write(e.first_lba + s, tail, 1)) {
             return false;
         }
     }
@@ -189,25 +312,74 @@ bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t
     return index_->append(now, std::string(head) + kind_ + nums + n);
 }
 
-bool PreallocImageStore::read(uint32_t slot, size_t len, std::vector<uint8_t> &out)
+bool PreallocImageStore::read(uint32_t slot, size_t len, std::vector<uint8_t> &out,
+                              long long unix_time)
 {
     out.clear();
-    if (!resolver_ || slot >= slot_count_ || len == 0 || len > slot_bytes_) {
+    BusyGuard guard(busy_);
+    if (!guard.ok || len == 0 || len > max_image_bytes()) {
+        return false;
+    }
+    out.resize(len);
+    if (!read_locked(slot, len, out.data(), unix_time)) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+bool PreallocImageStore::read(uint32_t slot, size_t len, uint8_t *buf, size_t buf_len,
+                              long long unix_time)
+{
+    BusyGuard guard(busy_);
+    if (!guard.ok || !buf || buf_len < len) {
+        return false;
+    }
+    return read_locked(slot, len, buf, unix_time);
+}
+
+bool PreallocImageStore::read_locked(uint32_t slot, size_t len, uint8_t *buf, long long unix_time)
+{
+    if (!resolver_ || slot >= slot_count_ || len < 4 || len > max_image_bytes()) {
         return false;
     }
     Extent e;
     if (!resolver_->resolve(slot_path(slot), e) || !e.dev) {
         return false;
     }
-    uint32_t sectors = (uint32_t)((len + SECTOR - 1) / SECTOR);
+    const uint32_t sectors = (uint32_t)((len + TRAILER_BYTES + SECTOR - 1) / SECTOR);
     if (sectors > e.sector_count) {
         return false;
     }
-    out.resize((size_t)sectors * SECTOR);
-    if (!e.dev->read(e.first_lba, out.data(), sectors)) {
-        out.clear();
+    const uint32_t full = (uint32_t)(len / SECTOR);
+    for (uint32_t s = 0; s < full;) {
+        uint32_t n = full - s < IO_CHUNK_SECTORS ? full - s : IO_CHUNK_SECTORS;
+        if (!e.dev->read(e.first_lba + s, buf + (size_t)s * SECTOR, n)) {
+            return false;
+        }
+        s += n;
+    }
+    uint8_t tail[SECTOR];
+    for (uint32_t s = full; s < sectors; s++) {
+        if (!e.dev->read(e.first_lba + s, tail, 1)) {
+            return false;
+        }
+        size_t at = (size_t)s * SECTOR;
+        if (at < len) {
+            size_t n = len - at < SECTOR ? len - at : SECTOR;
+            memcpy(buf + at, tail, n);
+        }
+    }
+    // tail now holds the last sector: check the trailer against the index line.
+    const uint8_t *t = tail + SECTOR - TRAILER_BYTES;
+    if (memcmp(t, TRAILER_MAGIC, 4) != 0 || get_le(t + 4, 4) != (uint64_t)len) {
         return false;
     }
-    out.resize(len);
+    if (unix_time >= 0 && (long long)(int64_t)get_le(t + 8, 8) != unix_time) {
+        return false;
+    }
+    if (!is_jpeg(buf, len) || (uint32_t)get_le(t + 16, 4) != crc32(buf, len)) {
+        return false;
+    }
     return true;
 }

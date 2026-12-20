@@ -1,16 +1,20 @@
 // Append-only text logs in preallocated, zero-filled slot files. See STORAGE_DESIGN.md
 // ("Partition 2: text files") and prealloc_text.h.
 //
-// On-card invariant kept by this writer: a slot holds non-zero text bytes from its start up to
-// some point and only 0x00 bytes after it (lines never contain '\0'). This lets the end be found
-// with a binary search for the first all-zero sector, and keeps the format readable on a PC.
+// On-card format kept by this writer: a slot holds text bytes from its start up to some point
+// and 0x00 bytes after it (lines never contain '\0'). Card faults or torn writes can leave short
+// runs of 0x00 inside the text; the end search tolerates them (a zero sector only counts as the
+// end when the VERIFY_SECTORS sectors after it are zero too) and readers skip them.
 //
 // Writes: the current block (block_size bytes, aligned to the slot) is held in RAM. A block is
 // written once when it fills. flush() writes only the sectors that changed since the previous
 // flush of the same block, so the only sector ever rewritten with new data is the one partial
-// sector left by the previous flush. Reusing a slot for a new day clears it once, writing zero
-// sectors from the old end backwards to the start (so the invariant also holds after a crash in
-// the middle of clearing), and writes the new header with the first block.
+// sector left by the previous flush (the bytes already there are written again unchanged).
+// Non-zero bytes are only ever overwritten in two cases: crash garbage after the last complete
+// line (found when a slot is reopened), and clearing a slot that holds an expired day. Clearing
+// writes zero sectors from the old end backwards to sector 0 (the header goes last), so a crash
+// in the middle still leaves "text then zeros". tick() does this for tomorrow's slot a few
+// sectors at a time before midnight; the day change only clears synchronously what is left.
 #include "prealloc_text.h"
 
 #include <climits>
@@ -21,12 +25,18 @@
 namespace {
 
 const uint32_t SECTOR = 512;
-const long MIN_VALID_DAY = 18262;              // 2020-01-01: earlier clocks are not set yet
 const uint32_t MAX_LINE_SCAN_SECTORS = 64;     // look back this far for the last '\n'
+const uint32_t VERIFY_SECTORS = 64;            // zero sectors that must follow the end
 const uint32_t READ_CHUNK_SECTORS = 16;
+const uint32_t ZERO_SECTORS = 8;               // sectors per clearing write
+const uint32_t MAX_BLOCK = 65536;
 const size_t MAX_MATCH_LINE = 1024;
 const size_t MAX_KIND_LEN = 64;
 const char HEADER_PREFIX[] = "# aiote slot day=";
+const char TRUNC_MARK[] = "#TRUNC\n";
+
+// Source of zero sectors for clearing. Never written; in RAM (not flash) so DMA can read it.
+uint8_t s_zero[ZERO_SECTORS * SECTOR];
 
 long days_from_civil(long y, unsigned m, unsigned d)
 {
@@ -62,31 +72,67 @@ bool all_zero(const uint8_t *p, size_t n)
     return true;
 }
 
-// First all-zero sector at or after lo (binary search; relies on the slot invariant).
-// Returns e.sector_count when there is none. scratch must hold one sector.
-bool first_zero_sector(const Extent &e, uint8_t *scratch, uint32_t lo, uint32_t &z)
+// Copies n bytes from src to dst leaving out 0x00 bytes; returns the number copied. dst may
+// equal src (in-place compaction).
+size_t copy_skip_nul(uint8_t *dst, const uint8_t *src, size_t n)
 {
-    uint32_t hi = e.sector_count;
-    while (lo < hi) {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (!e.dev->read(e.first_lba + mid, scratch, 1)) {
-            return false;
-        }
-        if (all_zero(scratch, SECTOR)) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
+    size_t k = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (src[i]) {
+            dst[k++] = src[i];
         }
     }
-    z = lo;
-    return true;
+    return k;
+}
+
+// End of the text in a slot: the first all-zero sector at or after lo that is followed by
+// VERIFY_SECTORS more zero sectors (or by the end of the slot). Sector lo - 1, if any, must
+// hold text. Sets z to e.sector_count when the slot is full. scratch must hold one sector.
+bool find_text_end(const Extent &e, uint8_t *scratch, uint32_t lo, uint32_t &z)
+{
+    const uint32_t hi0 = e.sector_count;
+    for (;;) {
+        uint32_t hi = hi0;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            if (!e.dev->read(e.first_lba + mid, scratch, 1)) {
+                return false;
+            }
+            if (all_zero(scratch, SECTOR)) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (lo >= hi0) {
+            z = hi0;
+            return true;
+        }
+        // lo is a zero sector after text. Text after a short zero run is a hole, not the end.
+        uint32_t stop = hi0 - lo - 1 > VERIFY_SECTORS ? lo + 1 + VERIFY_SECTORS : hi0;
+        uint32_t bad = UINT32_MAX;
+        for (uint32_t s = lo + 1; s < stop; s++) {
+            if (!e.dev->read(e.first_lba + s, scratch, 1)) {
+                return false;
+            }
+            if (!all_zero(scratch, SECTOR)) {
+                bad = s;
+                break;
+            }
+        }
+        if (bad == UINT32_MAX) {
+            z = lo;
+            return true;
+        }
+        lo = bad + 1;
+    }
 }
 
 // Byte reader over a slot with an optional RAM overlay for the block not yet on the card.
 struct SectorReader {
     const Extent *e = nullptr;
     uint32_t cached = UINT32_MAX;
-    uint8_t data[SECTOR];
+    uint8_t *data = nullptr;   // one sector of scratch
     const uint8_t *ram = nullptr;
     uint64_t ram_start = UINT64_MAX;
     uint64_t ram_len = 0;
@@ -110,13 +156,31 @@ struct SectorReader {
     }
 };
 
+// Try-lock on the object's busy flag (see "Thread-safety" in prealloc_text.h).
 struct BusyGuard {
-    bool &flag;
-    explicit BusyGuard(bool &f) : flag(f) { flag = true; }
-    ~BusyGuard() { flag = false; }
+    std::atomic<bool> &flag;
+    bool ok;
+    explicit BusyGuard(std::atomic<bool> &f) : flag(f)
+    {
+        bool expected = false;
+        ok = flag.compare_exchange_strong(expected, true, std::memory_order_acquire);
+    }
+    ~BusyGuard()
+    {
+        if (ok) {
+            flag.store(false, std::memory_order_release);
+        }
+    }
 };
 
 bool match_any(const char *, size_t, void *) { return true; }
+
+bool same_extent(const Extent &a, const Extent &b)
+{
+    return a.dev == b.dev && a.first_lba == b.first_lba && a.sector_count == b.sector_count;
+}
+
+enum LoadStatus { LOAD_OK, LOAD_NONE, LOAD_ERROR };
 
 }  // namespace
 
@@ -127,9 +191,13 @@ struct PreallocTextLog::Impl {
     uint32_t bs = 4096;      // block size in bytes
     uint32_t spb = 8;        // sectors per block
     unsigned flush_seconds = 60;
-    std::vector<Extent> extents;
-    std::vector<uint8_t> extent_ok;
-    uint8_t *buf = nullptr;  // one block
+    PreallocTextOptions opt;
+    Extent *extents = nullptr;
+    uint8_t *extent_ok = nullptr;
+    uint8_t *mem = nullptr;  // buf (one block), then two scratch sectors
+    uint8_t *buf = nullptr;
+    uint8_t *sec = nullptr;  // scratch sector for header checks and end searches
+    uint8_t *rsec = nullptr; // scratch sector for SectorReader
 
     bool open = false;
     long day = 0;
@@ -146,8 +214,35 @@ struct PreallocTextLog::Impl {
     time_t dirty_since = 0;
     bool pending_newline = false;
     uint32_t unflushed_lines = 0;
-    uint32_t dropped = 0;
-    bool busy = false;
+    std::atomic<uint32_t> dropped{0};
+    std::atomic<uint32_t> io_errors{0};
+    std::atomic<bool> busy{false};
+
+    // I/O back-off.
+    time_t cur_now = 0;
+    bool backoff = false;
+    time_t fail_time = 0;
+    bool need_revalidate = false;
+
+    // Pre-clearing of tomorrow's slot.
+    bool pc_known = false, pc_done = false;
+    long pc_day = 0;
+    unsigned pc_slot = 0;
+    Extent pc_ext;
+    uint32_t pc_pos = 0;       // sectors at and after pc_pos are zero
+
+    // Clock-jump check.
+    long ref_day = LONG_MIN;   // newest day in use (open, or found on the card)
+    bool ref_scanned = false;
+    bool pending = false;
+    long pending_day = 0;
+    time_t pending_since = 0;
+
+    // End of the last closed day read (read_day_chunk is called many times per day).
+    bool rc_valid = false;
+    long rc_day = 0;
+    Extent rc_ext;
+    uint64_t rc_end = 0;
 
     unsigned slot_of(long d) const
     {
@@ -176,13 +271,61 @@ struct PreallocTextLog::Impl {
                 k[i] = '_';
             }
         }
-        return std::string(HEADER_PREFIX) + date + " kind=" + k + "\n";
+        // Padded with spaces to fill sector 0 exactly: the header sector is then written once
+        // per day and never rewritten by a later flush (a torn rewrite cannot damage it).
+        std::string h = std::string(HEADER_PREFIX) + date + " kind=" + k;
+        h.resize(SECTOR - 1, ' ');
+        h.push_back('\n');
+        return h;
     }
 
-    bool get_extent(unsigned s, Extent &e)
+    // Day of a slot header sector written by this log's kind, or LONG_MIN.
+    long header_day(const uint8_t *s) const
+    {
+        const size_t pl = sizeof(HEADER_PREFIX) - 1;
+        if (memcmp(s, HEADER_PREFIX, pl) != 0) {
+            return LONG_MIN;
+        }
+        const char *p = (const char *)s + pl;
+        unsigned v[3] = {0, 0, 0};
+        const unsigned len[3] = {4, 2, 2};
+        size_t at = 0;
+        for (int f = 0; f < 3; f++) {
+            for (unsigned i = 0; i < len[f]; i++, at++) {
+                if (p[at] < '0' || p[at] > '9') {
+                    return LONG_MIN;
+                }
+                v[f] = v[f] * 10 + (unsigned)(p[at] - '0');
+            }
+            if (f < 2 && p[at++] != '-') {
+                return LONG_MIN;
+            }
+        }
+        if (v[1] < 1 || v[1] > 12 || v[2] < 1 || v[2] > 31) {
+            return LONG_MIN;
+        }
+        long d = days_from_civil((long)v[0], v[1], v[2]);
+        std::string h = make_header(d);
+        if (h.size() > SECTOR || memcmp(s, h.data(), h.size()) != 0) {
+            return LONG_MIN;
+        }
+        return d;
+    }
+
+    void drop_extent_cache()
+    {
+        if (extent_ok) {
+            memset(extent_ok, 0, slot_count);
+        }
+    }
+
+    bool get_extent(unsigned s, Extent &e, bool fresh)
     {
         if (s >= slot_count) {
             return false;
+        }
+        if (fresh) {
+            extent_ok[s] = 0;
         }
         if (extent_ok[s]) {
             e = extents[s];
@@ -200,6 +343,79 @@ struct PreallocTextLog::Impl {
         e = r;
         return true;
     }
+
+    // --- I/O failure handling ---------------------------------------------------------------
+
+    bool io_blocked()
+    {
+        if (!backoff) {
+            return false;
+        }
+        if (cur_now < fail_time ||
+            (unsigned long long)(cur_now - fail_time) >= opt.retry_seconds) {
+            backoff = false;   // allow one probe; a new failure starts a new back-off
+            return false;
+        }
+        return true;
+    }
+
+    void io_failed()
+    {
+        io_errors++;
+        backoff = true;
+        fail_time = cur_now;
+        drop_extent_cache();
+        if (open) {
+            need_revalidate = true;
+        }
+        pc_known = false;
+        rc_valid = false;
+    }
+
+    // The open slot is gone (other file at that place, or another card): forget it.
+    void lose_open()
+    {
+        dropped += unflushed_lines;
+        unflushed_lines = 0;
+        open = false;
+        dirty = false;
+        pending_newline = false;
+        need_revalidate = false;
+    }
+
+    // Before writing after an I/O error or invalidate(): make sure ext still is the open
+    // slot's file and still holds this day (or, before the first write, nothing).
+    bool revalidate()
+    {
+        if (!need_revalidate) {
+            return true;
+        }
+        Extent r;
+        if (!resolver || !resolver->resolve(path(slot), r) || !r.dev || r.sector_count == 0) {
+            io_failed();
+            return false;
+        }
+        if (!same_extent(r, ext)) {
+            lose_open();
+            return false;
+        }
+        if (!ext.dev->read(ext.first_lba, sec, 1)) {
+            io_failed();
+            return false;
+        }
+        bool ok = memcmp(sec, hdr.data(), hdr.size()) == 0 ||
+                  (block == 0 && flushed == 0 && all_zero(sec, SECTOR));
+        if (!ok) {
+            lose_open();
+            return false;
+        }
+        extents[slot] = r;
+        extent_ok[slot] = 1;
+        need_revalidate = false;
+        return true;
+    }
+
+    // --- writing ----------------------------------------------------------------------------
 
     uint32_t blen(uint32_t b) const
     {
@@ -228,18 +444,26 @@ struct PreallocTextLog::Impl {
         dirty = d;
     }
 
-    // Write the sectors of the current block that changed since its last write.
-    bool flush_block()
+    // Write the sectors of the current block that changed since its last write. force: ignore
+    // the retry back-off (explicit flush, destructor).
+    bool flush_block(bool force)
     {
         uint32_t end = fill > dirty_to ? fill : dirty_to;
         if (end <= flushed) {
             dirty = false;
             return true;
         }
+        if (!force && io_blocked()) {
+            return false;
+        }
+        if (!revalidate()) {
+            return false;
+        }
         uint32_t s0 = flushed / SECTOR;
         uint32_t s1 = (end + SECTOR - 1) / SECTOR;
         if (s1 > s0) {
             if (!ext.dev->write(ext.first_lba + block * spb + s0, buf + s0 * SECTOR, s1 - s0)) {
+                io_failed();
                 return false;
             }
         }
@@ -253,7 +477,7 @@ struct PreallocTextLog::Impl {
     // The current block is full: write it and move to the next block (if the slot has one).
     bool advance()
     {
-        if (!flush_block()) {
+        if (!flush_block(false)) {
             return false;
         }
         if ((uint64_t)(block + 1) * bs < capacity) {
@@ -268,8 +492,11 @@ struct PreallocTextLog::Impl {
 
     bool put(char c)
     {
+        if (!open) {
+            return false;
+        }
         if (fill >= blen(block)) {
-            if (!advance() || fill >= blen(block)) {
+            if (!advance() || !open || fill >= blen(block)) {
                 return false;
             }
         }
@@ -283,10 +510,13 @@ struct PreallocTextLog::Impl {
             memset(buf + start_fill, 0, bs - start_fill);
             fill = start_fill;
         } else {
-            // The head of the line is already on the card in an earlier block: end it there.
+            // The head of the line is already on the card in an earlier block: end it there with
+            // a marker, so it cannot be taken for a complete line.
             memset(buf, 0, bs);
             fill = 0;
-            buf[fill++] = '\n';
+            for (const char *p = TRUNC_MARK; *p && fill < blen(block); p++) {
+                buf[fill++] = (uint8_t)*p;
+            }
             pending_newline = false;
         }
         update_dirty(now);
@@ -296,25 +526,31 @@ struct PreallocTextLog::Impl {
     {
         uint32_t len = blen(b);
         memset(buf, 0, bs);
-        return ext.dev->read(ext.first_lba + b * spb, buf, len / SECTOR);
+        if (!ext.dev->read(ext.first_lba + b * spb, buf, len / SECTOR)) {
+            io_failed();
+            return false;
+        }
+        return true;
     }
 
     // Same day as the header: find the end of the text and load the block holding it.
-    bool find_end(time_t now)
+    bool find_end()
     {
         uint32_t z;
-        if (!first_zero_sector(ext, buf, 1, z)) {
+        if (!find_text_end(ext, sec, 1, z)) {
+            io_failed();
             return false;
         }
         uint64_t pos = 0;
         bool found = false;
         uint32_t lower = z > MAX_LINE_SCAN_SECTORS ? z - MAX_LINE_SCAN_SECTORS : 0;
         for (uint32_t s = z; s-- > lower;) {
-            if (!ext.dev->read(ext.first_lba + s, buf, 1)) {
+            if (!ext.dev->read(ext.first_lba + s, sec, 1)) {
+                io_failed();
                 return false;
             }
             for (uint32_t i = SECTOR; i-- > 0;) {
-                if (buf[i] == '\n') {
+                if (sec[i] == '\n') {
                     pos = (uint64_t)s * SECTOR + i + 1;
                     found = true;
                     break;
@@ -324,24 +560,48 @@ struct PreallocTextLog::Impl {
                 break;
             }
         }
-        pending_newline = false;
-        if (!found) {
-            // A crash left a line longer than the scan window: append right after its last
-            // byte and end it with '\n' first, so no 0x00 is left inside the text.
-            pos = (uint64_t)z * SECTOR;
-            if (z > 0) {
-                if (!ext.dev->read(ext.first_lba + z - 1, buf, 1)) {
-                    return false;
-                }
-                uint32_t i = SECTOR;
-                while (i > 0 && buf[i - 1] == 0) {
-                    i--;
-                }
-                pos = (uint64_t)(z - 1) * SECTOR + i;
+        // Last non-zero byte of the text (sector z - 1 holds text by construction).
+        uint64_t text_end = 0;
+        if (z > 0) {
+            if (!ext.dev->read(ext.first_lba + z - 1, sec, 1)) {
+                io_failed();
+                return false;
             }
+            uint32_t i = SECTOR;
+            while (i > 0 && sec[i - 1] == 0) {
+                i--;
+            }
+            text_end = (uint64_t)(z - 1) * SECTOR + i;
+        }
+        // Bytes after the last '\n' are an unfinished line from a crash, overwritten by the next
+        // write ("start writing at the last newline"). Only if they are one unbroken run,
+        // though: a 0x00 among them means a hole (card fault) took the end of a real line, and
+        // then nothing is overwritten.
+        bool overwrite = found;
+        for (uint64_t s = pos / SECTOR; overwrite && pos < text_end && s * SECTOR < text_end; s++) {
+            if (!ext.dev->read(ext.first_lba + (uint32_t)s, sec, 1)) {
+                io_failed();
+                return false;
+            }
+            uint64_t from = pos > s * SECTOR ? pos - s * SECTOR : 0;
+            uint64_t to = text_end - s * SECTOR < SECTOR ? text_end - s * SECTOR : SECTOR;
+            for (uint64_t i = from; i < to; i++) {
+                if (sec[i] == 0) {
+                    overwrite = false;
+                    break;
+                }
+            }
+        }
+        pending_newline = false;
+        garbage_end = 0;
+        if (overwrite) {
+            garbage_end = text_end;
+        } else {
+            // No '\n' in the scan window, or a hole in the unfinished line: keep every byte,
+            // append right after the last one and end that line with "#TRUNC\n" first.
+            pos = text_end;
             pending_newline = true;
         }
-        garbage_end = (uint64_t)z * SECTOR;
         block = (uint32_t)((pos >= capacity ? capacity - 1 : pos) / bs);
         if (!read_block(block)) {
             return false;
@@ -354,47 +614,59 @@ struct PreallocTextLog::Impl {
             dirty_to = 0;
         }
         dirty = false;
-        update_dirty(now);
+        update_dirty(cur_now);
         unflushed_lines = 0;
         return true;
     }
 
-    // The slot holds another day: zero it from the old end backwards, then write the header.
-    bool clear_and_start()
+    // Zero sectors [.., pos) backwards, at most budget sectors, down to sector 0. Sector 0 (the
+    // header) is always written alone and last, so a torn write can never leave a zero header
+    // in front of old text; inside a chunk a torn write leaves at most ZERO_SECTORS - 1 text
+    // sectors behind zeros, which the end search treats as a hole.
+    static bool clear_down(const Extent &e, uint32_t &pos, uint32_t budget)
     {
-        uint32_t z;
-        if (!first_zero_sector(ext, buf, 1, z)) {
-            return false;
-        }
-        memset(buf, 0, bs);
-        for (uint32_t b = (z - 1) / spb; b >= 1; --b) {
-            uint32_t s0 = b * spb;
-            uint32_t s1 = s0 + spb < z ? s0 + spb : z;
-            if (!ext.dev->write(ext.first_lba + s0, buf, s1 - s0)) {
+        while (pos > 1 && budget > 0) {
+            uint32_t lo = pos - 1;
+            lo -= lo % ZERO_SECTORS;
+            if (lo < 1) {
+                lo = 1;
+            }
+            if (pos - lo > budget) {
+                lo = pos - budget;
+            }
+            if (!e.dev->write(e.first_lba + lo, s_zero, pos - lo)) {
                 return false;
             }
+            budget -= pos - lo;
+            pos = lo;
         }
-        memcpy(buf, hdr.data(), hdr.size());
-        uint32_t s1 = spb < z ? spb : z;
-        uint32_t hs = (uint32_t)((hdr.size() + SECTOR - 1) / SECTOR);
-        if (s1 < hs) {
-            s1 = hs;
+        if (pos == 1 && budget > 0) {
+            if (!e.dev->write(e.first_lba, s_zero, 1)) {
+                return false;
+            }
+            pos = 0;
         }
-        if (!ext.dev->write(ext.first_lba, buf, s1)) {
-            return false;
-        }
-        block = 0;
-        fill = (uint32_t)hdr.size();
-        flushed = fill;
-        dirty_to = 0;
-        dirty = false;
-        unflushed_lines = 0;
         return true;
     }
 
-    bool open_day(long d, time_t now)
+    void start_empty()
     {
-        if (open && dirty && !flush_block()) {
+        memset(buf, 0, bs);
+        memcpy(buf, hdr.data(), hdr.size());
+        block = 0;
+        fill = (uint32_t)hdr.size();
+        flushed = 0;
+        dirty_to = 0;
+        garbage_end = 0;
+        pending_newline = false;
+        dirty = false;
+        unflushed_lines = 0;
+        update_dirty(cur_now);
+    }
+
+    bool open_day(long d)
+    {
+        if (open && dirty && !flush_block(false)) {
             dropped += unflushed_lines;
         }
         open = false;
@@ -403,52 +675,478 @@ struct PreallocTextLog::Impl {
         garbage_end = 0;
         dirty_to = 0;
         unflushed_lines = 0;
+        need_revalidate = false;
+        rc_valid = false;
 
+        // Always resolve afresh when opening a day (once per day): a cached extent could be
+        // from another card, and opening may clear the slot.
         unsigned s = slot_of(d);
         Extent e;
-        if (!get_extent(s, e)) {
+        if (!get_extent(s, e, true)) {
+            io_failed();
             return false;
         }
+        hdr = make_header(d);
         ext = e;
         slot = s;
         capacity = (uint64_t)e.sector_count * SECTOR;
-        hdr = make_header(d);
-        if (hdr.size() >= capacity) {
+        if (hdr.size() >= capacity || hdr.size() > SECTOR) {
             return false;
         }
-        if (!ext.dev->read(ext.first_lba, buf, 1)) {
+        if (!ext.dev->read(ext.first_lba, sec, 1)) {
+            io_failed();
             return false;
         }
-        if (all_zero(buf, SECTOR)) {
-            memset(buf, 0, bs);
-            memcpy(buf, hdr.data(), hdr.size());
-            block = 0;
-            fill = (uint32_t)hdr.size();
-            flushed = 0;
-            dirty = false;
-            update_dirty(now);
-        } else if (memcmp(buf, hdr.data(), hdr.size()) == 0) {
-            if (!find_end(now)) {
+        do {
+            if (all_zero(sec, SECTOR)) {
+                uint32_t z;
+                if (!find_text_end(ext, sec, 0, z)) {
+                    io_failed();
+                    return false;
+                }
+                if (z == 0) {
+                    start_empty();
+                    break;
+                }
+                // The header sector was lost (card fault) but text follows. Write the header
+                // into the zero sector and append after the existing text: nothing is
+                // overwritten, the old text just shows up under this day.
+                memset(sec, 0, SECTOR);
+                memcpy(sec, hdr.data(), hdr.size());
+                if (!ext.dev->write(ext.first_lba, sec, 1)) {
+                    io_failed();
+                    return false;
+                }
+                if (!find_end()) {
+                    return false;
+                }
+                break;
+            }
+            if (memcmp(sec, hdr.data(), hdr.size()) == 0) {
+                if (!find_end()) {
+                    return false;
+                }
+                break;
+            }
+            // Another day (or a damaged header) is in the slot: clear it.
+            uint32_t z;
+            if (!find_text_end(ext, sec, 1, z)) {
+                io_failed();
                 return false;
             }
-        } else if (!clear_and_start()) {
-            return false;
+            if (!clear_down(ext, z, UINT32_MAX)) {
+                io_failed();
+                return false;
+            }
+            start_empty();
+        } while (false);
+        if (pc_known && pc_slot == s) {
+            pc_known = false;
         }
         open = true;
         day = d;
+        if (ref_day == LONG_MIN || d > ref_day) {
+            ref_day = d;
+        }
         return true;
     }
 
-    bool load_day(long d, Extent &e, uint8_t *scratch)
+    // Newest day in any slot header (once per card), the reference for the clock-jump check.
+    bool scan_ref()
     {
-        if (slot_count == 0 || !get_extent(slot_of(d), e)) {
+        long best = LONG_MIN;
+        unsigned resolved = 0;
+        for (unsigned s = 0; s < slot_count; s++) {
+            Extent e;
+            if (!get_extent(s, e, false)) {
+                continue;   // a missing slot file cannot be opened anyway
+            }
+            resolved++;
+            if (!e.dev->read(e.first_lba, sec, 1)) {
+                io_failed();
+                return false;
+            }
+            long h = header_day(sec);
+            if (h != LONG_MIN && h > best) {
+                best = h;
+            }
+        }
+        if (resolved == 0) {
+            io_failed();
             return false;
+        }
+        if (best != LONG_MIN && (ref_day == LONG_MIN || best > ref_day)) {
+            ref_day = best;
+        }
+        ref_scanned = true;
+        return true;
+    }
+
+    // Day to write a line of day d to. A day more than one day after the newest day in use, or
+    // older than the retained window, is taken only once seen on appends jump_confirm_seconds
+    // apart; until then the day already in use is kept.
+    bool choose_day(long d, time_t now, long &target)
+    {
+        target = d;
+        if (!open && !ref_scanned && (io_blocked() || !scan_ref())) {
+            return false;
+        }
+        long ref = ref_day;
+        if (open && (ref == LONG_MIN || day > ref)) {
+            ref = day;
+        }
+        if (ref == LONG_MIN || opt.jump_confirm_seconds == 0) {
+            pending = false;
+            return true;
+        }
+        bool odd = d > ref + 1 || d < ref - (long)(slot_count - 1);
+        if (!odd) {
+            pending = false;
+            return true;
+        }
+        if (!pending || pending_day != d || now < pending_since) {
+            pending = true;
+            pending_day = d;
+            pending_since = now;
+        } else if ((unsigned long long)(now - pending_since) >= opt.jump_confirm_seconds) {
+            pending = false;
+            ref_day = d;   // confirmed: the new date becomes the reference
+            return true;
+        }
+        target = open ? day : ref;
+        return true;
+    }
+
+    bool append(time_t now, const char *line, size_t n)
+    {
+        cur_now = now;
+        long d = PreallocTextLog::day_number(now);
+        if (d < MIN_VALID_DAY || !buf || slot_count == 0) {
+            dropped++;
+            return false;
+        }
+        if (!open || d != day) {
+            long target;
+            if (!choose_day(d, now, target)) {
+                dropped++;
+                return false;
+            }
+            if (!open || target != day) {
+                if (io_blocked() || !open_day(target)) {
+                    dropped++;
+                    return false;
+                }
+            }
+        }
+        if (n > 0 && line[n - 1] == '\n') {
+            n--;
+        }
+        uint64_t pos = (uint64_t)block * bs + fill;
+        uint64_t need = (uint64_t)n + 1 + (pending_newline ? sizeof(TRUNC_MARK) - 1 : 0);
+        if (pos + need > capacity) {
+            dropped++;
+            return false;
+        }
+        const uint32_t start_block = block, start_fill = fill;
+        bool ok = true;
+        for (const char *p = TRUNC_MARK; ok && pending_newline && *p; p++) {
+            ok = put(*p);   // ends the unfinished line found at resume
+        }
+        for (size_t i = 0; ok && i < n; i++) {
+            char c = line[i];
+            ok = put((c == '\0' || c == '\n') ? ' ' : c);
+        }
+        if (ok) {
+            ok = put('\n');
+        }
+        if (!ok) {
+            if (open) {
+                rollback(start_block, start_fill, now);
+            }
+            dropped++;
+            return false;
+        }
+        pending_newline = false;
+        unflushed_lines++;
+        update_dirty(now);
+        if (fill == blen(block) && dirty) {
+            advance();   // write a full block at once; on failure it stays in RAM and dirty
+        }
+        return true;
+    }
+
+    // Clear tomorrow's slot a bounded number of sectors per call, close to midnight.
+    void preclear(time_t now)
+    {
+        if (!open || slot_count < 2 || opt.preclear_window_seconds == 0 ||
+            opt.preclear_sectors_per_tick == 0) {
+            return;
+        }
+        long nd = day + 1;
+        unsigned ns = slot_of(nd);
+        if (ns == slot) {
+            return;
+        }
+        long today = PreallocTextLog::day_number(now);
+        if (today < day) {
+            return;
+        }
+        if (today == day) {
+            struct tm tm;
+            if (!localtime_r(&now, &tm)) {
+                return;
+            }
+            long left = 86400L - (tm.tm_hour * 3600L + tm.tm_min * 60L + tm.tm_sec);
+            if (left > (long)opt.preclear_window_seconds) {
+                return;
+            }
+        }
+        if (pc_known && pc_day == nd && pc_done) {
+            return;
+        }
+        if (io_blocked()) {
+            return;
+        }
+        if (!pc_known || pc_day != nd) {
+            pc_known = false;
+            Extent e;
+            // A fresh resolve before clearing anything: the cache may be from another card.
+            if (!get_extent(ns, e, true)) {
+                io_failed();
+                return;
+            }
+            if (!e.dev->read(e.first_lba, sec, 1)) {
+                io_failed();
+                return;
+            }
+            pc_day = nd;
+            pc_slot = ns;
+            pc_ext = e;
+            pc_pos = 0;
+            pc_done = true;
+            if (!all_zero(sec, SECTOR)) {
+                long h = header_day(sec);
+                // Leave the slot if it already is tomorrow's, or holds a later day (the clock
+                // went back): opening that day decides.
+                if (h == LONG_MIN || h < nd) {
+                    uint32_t z;
+                    if (!find_text_end(e, sec, 1, z)) {
+                        io_failed();
+                        return;
+                    }
+                    pc_pos = z;
+                    pc_done = false;
+                    if (rc_valid && same_extent(rc_ext, e)) {
+                        rc_valid = false;
+                    }
+                }
+            }
+            pc_known = true;
+        }
+        if (!pc_done) {
+            if (!clear_down(pc_ext, pc_pos, opt.preclear_sectors_per_tick)) {
+                io_failed();
+                return;
+            }
+            if (pc_pos == 0) {
+                pc_done = true;
+            }
+        }
+    }
+
+    // --- reading ----------------------------------------------------------------------------
+
+    LoadStatus load_day(long d, Extent &e)
+    {
+        if (slot_count == 0 || !get_extent(slot_of(d), e, false)) {
+            return LOAD_NONE;
         }
         std::string h = make_header(d);
-        if (!e.dev->read(e.first_lba, scratch, 1)) {
+        if (!e.dev->read(e.first_lba, sec, 1)) {
+            io_failed();
+            return LOAD_ERROR;
+        }
+        if (h.size() <= SECTOR && memcmp(sec, h.data(), h.size()) == 0) {
+            return LOAD_OK;
+        }
+        return LOAD_NONE;
+    }
+
+    // Where a day's text ends (after its last complete line on the card, or the RAM end for the
+    // day open for writing).
+    LoadStatus day_end(long d, Extent &e, uint64_t &end, bool &live)
+    {
+        live = open && d == day;
+        if (live) {
+            e = ext;
+            end = (uint64_t)block * bs + fill;
+            return LOAD_OK;
+        }
+        LoadStatus st = load_day(d, e);
+        if (st != LOAD_OK) {
+            return st;
+        }
+        if (rc_valid && rc_day == d && same_extent(rc_ext, e)) {
+            end = rc_end;
+            return LOAD_OK;
+        }
+        uint32_t z;
+        if (!find_text_end(e, sec, 1, z)) {
+            io_failed();
+            return LOAD_ERROR;
+        }
+        end = (uint64_t)z * SECTOR;
+        uint32_t lower = z > MAX_LINE_SCAN_SECTORS ? z - MAX_LINE_SCAN_SECTORS : 0;
+        for (uint32_t s = z; s-- > lower;) {
+            if (!e.dev->read(e.first_lba + s, sec, 1)) {
+                io_failed();
+                return LOAD_ERROR;
+            }
+            bool found = false;
+            for (uint32_t i = SECTOR; i-- > 0;) {
+                if (sec[i] == '\n') {
+                    end = (uint64_t)s * SECTOR + i + 1;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) {
+                break;
+            }
+        }
+        rc_valid = true;
+        rc_day = d;
+        rc_ext = e;
+        rc_end = end;
+        return LOAD_OK;
+    }
+
+    bool read_chunk(long d, uint64_t offset, char *outc, size_t out_max, size_t *out_len,
+                    uint64_t *next_offset, bool *eof)
+    {
+        Extent e;
+        uint64_t end;
+        bool live;
+        if (day_end(d, e, end, live) != LOAD_OK) {
             return false;
         }
-        return h.size() < SECTOR && memcmp(scratch, h.data(), h.size()) == 0;
+        uint8_t *out = (uint8_t *)outc;
+        uint64_t card_end = live ? (uint64_t)block * bs : end;
+        uint64_t pos = offset;
+        size_t n = 0;
+        while (n < out_max && pos < end) {
+            if (pos >= card_end) {
+                uint64_t avail = end - pos;
+                size_t take = avail < out_max - n ? (size_t)avail : out_max - n;
+                n += copy_skip_nul(out + n, buf + (pos - card_end), take);
+                pos += take;
+                continue;
+            }
+            uint64_t lim = end < card_end ? end : card_end;
+            uint32_t s = (uint32_t)(pos / SECTOR);
+            uint32_t off = (uint32_t)(pos % SECTOR);
+            if (off == 0 && out_max - n >= SECTOR && lim - pos >= SECTOR) {
+                uint64_t k = (out_max - n) / SECTOR;
+                if ((lim - pos) / SECTOR < k) {
+                    k = (lim - pos) / SECTOR;
+                }
+                if (k > READ_CHUNK_SECTORS) {
+                    k = READ_CHUNK_SECTORS;
+                }
+                if (!e.dev->read(e.first_lba + s, out + n, (uint32_t)k)) {
+                    io_failed();
+                    return false;
+                }
+                n += copy_skip_nul(out + n, out + n, (size_t)k * SECTOR);
+                pos += k * SECTOR;
+            } else {
+                if (!e.dev->read(e.first_lba + s, sec, 1)) {
+                    io_failed();
+                    return false;
+                }
+                uint64_t avail = SECTOR - off;
+                if (lim - pos < avail) {
+                    avail = lim - pos;
+                }
+                size_t take = avail < out_max - n ? (size_t)avail : out_max - n;
+                n += copy_skip_nul(out + n, sec + off, take);
+                pos += take;
+            }
+        }
+        *out_len = n;
+        *next_offset = pos;
+        *eof = pos >= end;
+        return true;
+    }
+
+    PreallocTextLog::FindResult find_last(long d, LineMatch match, void *ctx, std::string &out)
+    {
+        Extent e;
+        uint64_t end;
+        bool live;
+        LoadStatus st = day_end(d, e, end, live);
+        if (st != LOAD_OK) {
+            return st == LOAD_NONE ? FIND_NONE : FIND_ERROR;
+        }
+        SectorReader rd;
+        rd.e = &e;
+        rd.data = rsec;
+        if (live) {
+            rd.ram = buf;
+            rd.ram_start = (uint64_t)block * bs;
+            rd.ram_len = fill;
+        }
+        // Step back over an unfinished line to just after the last '\n'.
+        uint64_t p = end;
+        while (p > 0) {
+            uint8_t c;
+            if (!rd.byte_at(p - 1, c)) {
+                io_failed();
+                return FIND_ERROR;
+            }
+            if (c == '\n') {
+                break;
+            }
+            p--;
+        }
+        std::string line;
+        line.reserve(MAX_MATCH_LINE);
+        while (p > 0) {
+            // [q, p - 1) is a line; p - 1 holds its '\n'. NUL bytes (holes) are skipped.
+            uint64_t q = p - 1;
+            bool too_long = false;
+            line.clear();
+            while (q > 0) {
+                uint8_t c;
+                if (!rd.byte_at(q - 1, c)) {
+                    io_failed();
+                    return FIND_ERROR;
+                }
+                if (c == '\n') {
+                    break;
+                }
+                if (c != 0) {
+                    if (line.size() < MAX_MATCH_LINE) {
+                        line.push_back((char)c);
+                    } else {
+                        too_long = true;
+                    }
+                }
+                q--;
+            }
+            if (q == 0) {
+                return FIND_NONE;   // reached the header line
+            }
+            if (!too_long) {
+                std::string fwd(line.rbegin(), line.rend());
+                if (match(fwd.data(), fwd.size(), ctx)) {
+                    out.swap(fwd);
+                    return FIND_FOUND;
+                }
+            }
+            p = q;
+        }
+        return FIND_NONE;
     }
 };
 
@@ -464,16 +1162,29 @@ PreallocTextLog::PreallocTextLog(ExtentResolver *resolver, const std::string &di
     m.resolver = resolver;
     m.dir = dir;
     m.kind = kind;
-    m.slot_count = slot_count;
-    m.bs = (block_size >= SECTOR && block_size % SECTOR == 0) ? block_size : 4096;
+    m.bs = (block_size >= SECTOR && block_size <= MAX_BLOCK && block_size % SECTOR == 0)
+               ? block_size
+               : 4096;
     m.spb = m.bs / SECTOR;
     m.flush_seconds = flush_seconds;
-    m.extents.resize(slot_count);
-    m.extent_ok.assign(slot_count, 0);
-    m.buf = new (std::nothrow) uint8_t[m.bs];
-    if (m.buf) {
-        memset(m.buf, 0, m.bs);
+    // A bad manifest must not crash-loop the device: too many slots disables the log.
+    unsigned n = slot_count <= MAX_SLOTS ? slot_count : 0;
+    if (n) {
+        m.extents = new (std::nothrow) Extent[n];
+        m.extent_ok = new (std::nothrow) uint8_t[n];
+        m.mem = new (std::nothrow) uint8_t[m.bs + 2 * SECTOR];
+        if (!m.extents || !m.extent_ok || !m.mem) {
+            n = 0;
+        }
     }
+    if (n) {
+        memset(m.extent_ok, 0, n);
+        memset(m.mem, 0, m.bs + 2 * SECTOR);
+        m.buf = m.mem;
+        m.sec = m.mem + m.bs;
+        m.rsec = m.sec + SECTOR;
+    }
+    m.slot_count = n;
 }
 
 PreallocTextLog::~PreallocTextLog()
@@ -481,104 +1192,104 @@ PreallocTextLog::~PreallocTextLog()
     if (!impl_) {
         return;
     }
-    if (impl_->open && impl_->dirty && !impl_->busy) {
-        impl_->flush_block();
+    Impl &m = *impl_;
+    {
+        BusyGuard guard(m.busy);
+        if (guard.ok && m.open && m.dirty) {
+            m.flush_block(true);
+        }
     }
-    delete[] impl_->buf;
+    delete[] m.extents;
+    delete[] m.extent_ok;
+    delete[] m.mem;
     delete impl_;
+}
+
+void PreallocTextLog::set_options(const PreallocTextOptions &opts)
+{
+    if (!impl_) {
+        return;
+    }
+    BusyGuard guard(impl_->busy);
+    if (guard.ok) {
+        impl_->opt = opts;
+    }
 }
 
 bool PreallocTextLog::append(time_t now, const std::string &line)
 {
+    return append(now, line.data(), line.size());
+}
+
+bool PreallocTextLog::append(time_t now, const char *line, size_t len)
+{
     if (!impl_) {
         return false;
     }
-    Impl &m = *impl_;
-    if (m.busy) {
-        m.dropped++;
+    BusyGuard guard(impl_->busy);
+    if (!guard.ok || (!line && len)) {
+        impl_->dropped++;
         return false;
     }
-    BusyGuard guard(m.busy);
-    long d = day_number(now);
-    if (d < MIN_VALID_DAY || !m.buf || m.slot_count == 0) {
-        m.dropped++;
-        return false;
-    }
-    if (!m.open || d != m.day) {
-        if (!m.open_day(d, now)) {
-            m.dropped++;
-            return false;
-        }
-    }
-    size_t n = line.size();
-    if (n > 0 && line[n - 1] == '\n') {
-        n--;
-    }
-    uint64_t pos = (uint64_t)m.block * m.bs + m.fill;
-    uint64_t need = (uint64_t)n + 1 + (m.pending_newline ? 1 : 0);
-    if (pos + need > m.capacity) {
-        m.dropped++;
-        return false;
-    }
-    const uint32_t start_block = m.block, start_fill = m.fill;
-    bool ok = true;
-    if (m.pending_newline) {
-        ok = m.put('\n');
-    }
-    for (size_t i = 0; ok && i < n; i++) {
-        char c = line[i];
-        ok = m.put((c == '\0' || c == '\n') ? ' ' : c);
-    }
-    if (ok) {
-        ok = m.put('\n');
-    }
-    if (!ok) {
-        m.rollback(start_block, start_fill, now);
-        m.dropped++;
-        return false;
-    }
-    m.pending_newline = false;
-    m.unflushed_lines++;
-    m.update_dirty(now);
-    if (m.fill == m.blen(m.block) && m.dirty) {
-        m.advance();   // write a full block at once; on failure it stays in RAM and dirty
-    }
-    return true;
+    return impl_->append(now, line, len);
 }
 
 bool PreallocTextLog::flush()
 {
-    if (!impl_ || impl_->busy) {
+    if (!impl_) {
         return false;
     }
     BusyGuard guard(impl_->busy);
+    if (!guard.ok) {
+        return false;
+    }
     if (!impl_->open) {
         return true;
     }
-    return impl_->flush_block();
+    return impl_->flush_block(true);
 }
 
 void PreallocTextLog::tick(time_t now)
 {
-    if (!impl_ || impl_->busy) {
+    if (!impl_) {
         return;
     }
     Impl &m = *impl_;
     BusyGuard guard(m.busy);
+    if (!guard.ok || m.slot_count == 0) {
+        return;
+    }
+    m.cur_now = now;
     if (m.open && m.dirty &&
         (now < m.dirty_since || (unsigned long long)(now - m.dirty_since) >= m.flush_seconds)) {
-        m.flush_block();
+        m.flush_block(false);
     }
+    m.preclear(now);
 }
 
 uint32_t PreallocTextLog::dropped() const
 {
-    return impl_ ? impl_->dropped : 0;
+    return impl_ ? impl_->dropped.load() : 0;
+}
+
+uint32_t PreallocTextLog::io_errors() const
+{
+    return impl_ ? impl_->io_errors.load() : 0;
+}
+
+unsigned PreallocTextLog::slot_count() const
+{
+    return impl_ ? impl_->slot_count : 0;
 }
 
 std::string PreallocTextLog::slot_path(unsigned slot) const
 {
     return impl_ ? impl_->path(slot) : std::string();
+}
+
+long PreallocTextLog::current_day() const
+{
+    return impl_ && impl_->open ? impl_->day : LONG_MIN;
 }
 
 long PreallocTextLog::day_number(time_t t)
@@ -590,134 +1301,87 @@ long PreallocTextLog::day_number(time_t t)
     return days_from_civil((long)tm.tm_year + 1900, (unsigned)tm.tm_mon + 1, (unsigned)tm.tm_mday);
 }
 
+bool PreallocTextLog::read_day_chunk(long day, uint64_t offset, char *buf, size_t buf_len,
+                                     size_t *out_len, uint64_t *next_offset, bool *eof)
+{
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (next_offset) {
+        *next_offset = offset;
+    }
+    if (eof) {
+        *eof = false;
+    }
+    if (!impl_ || !out_len || !next_offset || !eof || (!buf && buf_len)) {
+        return false;
+    }
+    BusyGuard guard(impl_->busy);
+    if (!guard.ok || impl_->slot_count == 0) {
+        return false;
+    }
+    return impl_->read_chunk(day, offset, buf, buf_len, out_len, next_offset, eof);
+}
+
 bool PreallocTextLog::read_day(long day, std::string &out, size_t max_bytes)
 {
     out.clear();
-    if (!impl_ || impl_->busy) {
+    if (!impl_) {
         return false;
     }
-    Impl &m = *impl_;
-    BusyGuard guard(m.busy);
-    Extent e;
-    uint32_t limit;
-    bool from_ram = m.open && day == m.day;
-    if (from_ram) {
-        e = m.ext;
-        limit = m.block * m.spb;
-    } else {
-        uint8_t sector[SECTOR];
-        if (!m.load_day(day, e, sector)) {
-            return false;
-        }
-        limit = e.sector_count;
+    BusyGuard guard(impl_->busy);
+    if (!guard.ok || impl_->slot_count == 0) {
+        return false;
     }
-    bool hit_nul = false;
-    for (uint32_t s = 0; s < limit && out.size() < max_bytes;) {
-        uint32_t n = limit - s < READ_CHUNK_SECTORS ? limit - s : READ_CHUNK_SECTORS;
-        size_t at = out.size();
-        out.resize(at + (size_t)n * SECTOR);
-        if (!e.dev->read(e.first_lba + s, &out[at], n)) {
+    if (max_bytes > READ_DAY_MAX) {
+        max_bytes = READ_DAY_MAX;
+    }
+    out.resize(max_bytes + 1);   // + 1: never pass an empty buffer
+    size_t got = 0;
+    uint64_t off = 0;
+    bool eof = false;
+    while (got < max_bytes && !eof) {
+        size_t n = 0;
+        if (!impl_->read_chunk(day, off, &out[got], max_bytes - got, &n, &off, &eof)) {
             out.clear();
             return false;
         }
-        const void *nul = memchr(&out[at], 0, (size_t)n * SECTOR);
-        if (nul) {
-            out.resize((const char *)nul - out.data());
-            hit_nul = true;
-            break;
+        got += n;
+    }
+    if (max_bytes == 0) {
+        // Still tell "slot holds this day" from "it does not".
+        size_t n;
+        if (!impl_->read_chunk(day, 0, &out[0], 0, &n, &off, &eof)) {
+            out.clear();
+            return false;
         }
-        s += n;
     }
-    if (from_ram && !hit_nul && out.size() < max_bytes) {
-        out.append((const char *)m.buf, m.fill);
-    }
-    if (out.size() > max_bytes) {
-        out.resize(max_bytes);
-    }
-    size_t nul = out.find('\0');
-    if (nul != std::string::npos) {
-        out.resize(nul);
-    }
+    out.resize(got);
     size_t nl = out.rfind('\n');
     out.resize(nl == std::string::npos ? 0 : nl + 1);
     return true;
 }
 
-bool PreallocTextLog::find_last(long day, LineMatch match, void *ctx, std::string &out)
+PreallocTextLog::FindResult PreallocTextLog::find_last_status(long day, LineMatch match,
+                                                              void *ctx, std::string &out)
 {
     out.clear();
-    if (!impl_ || impl_->busy || !match) {
-        return false;
+    if (!impl_ || !match) {
+        return FIND_ERROR;
     }
-    Impl &m = *impl_;
-    BusyGuard guard(m.busy);
-    Extent e;
-    SectorReader rd;
-    uint64_t end;
-    if (m.open && day == m.day) {
-        e = m.ext;
-        rd.ram = m.buf;
-        rd.ram_start = (uint64_t)m.block * m.bs;
-        rd.ram_len = m.fill;
-        end = rd.ram_start + m.fill;
-    } else {
-        if (!m.load_day(day, e, rd.data)) {
-            return false;
-        }
-        uint32_t z;
-        if (!first_zero_sector(e, rd.data, 1, z)) {
-            return false;
-        }
-        end = (uint64_t)z * SECTOR;
+    BusyGuard guard(impl_->busy);
+    if (!guard.ok) {
+        return FIND_ERROR;
     }
-    rd.e = &e;
-    // Step back over padding or an unfinished line to just after the last '\n'.
-    uint64_t p = end;
-    while (p > 0) {
-        uint8_t c;
-        if (!rd.byte_at(p - 1, c)) {
-            return false;
-        }
-        if (c == '\n') {
-            break;
-        }
-        p--;
+    if (impl_->slot_count == 0) {
+        return FIND_NONE;
     }
-    std::string line;
-    line.reserve(MAX_MATCH_LINE);
-    while (p > 0) {
-        // [q, p - 1) is a line; p - 1 holds its '\n'.
-        uint64_t q = p - 1;
-        bool too_long = false;
-        line.clear();
-        while (q > 0) {
-            uint8_t c;
-            if (!rd.byte_at(q - 1, c)) {
-                return false;
-            }
-            if (c == '\n') {
-                break;
-            }
-            if (line.size() < MAX_MATCH_LINE) {
-                line.push_back((char)c);
-            } else {
-                too_long = true;
-            }
-            q--;
-        }
-        if (q == 0) {
-            return false;   // reached the header line
-        }
-        if (!too_long) {
-            std::string fwd(line.rbegin(), line.rend());
-            if (match(fwd.data(), fwd.size(), ctx)) {
-                out.swap(fwd);
-                return true;
-            }
-        }
-        p = q;
-    }
-    return false;
+    return impl_->find_last(day, match, ctx, out);
+}
+
+bool PreallocTextLog::find_last(long day, LineMatch match, void *ctx, std::string &out)
+{
+    return find_last_status(day, match, ctx, out) == FIND_FOUND;
 }
 
 bool PreallocTextLog::last_line(time_t now, std::string &out)
@@ -725,17 +1389,44 @@ bool PreallocTextLog::last_line(time_t now, std::string &out)
     return find_last(day_number(now), match_any, nullptr, out);
 }
 
-void PreallocTextLog::reset()
+void PreallocTextLog::invalidate()
 {
-    if (!impl_ || impl_->busy) {
+    if (!impl_) {
         return;
     }
     Impl &m = *impl_;
+    BusyGuard guard(m.busy);
+    if (!guard.ok) {
+        return;
+    }
+    m.drop_extent_cache();
+    m.need_revalidate = m.open;
+    m.pc_known = false;
+    m.rc_valid = false;
+    m.ref_scanned = false;
+}
+
+void PreallocTextLog::reset()
+{
+    if (!impl_) {
+        return;
+    }
+    Impl &m = *impl_;
+    BusyGuard guard(m.busy);
+    if (!guard.ok) {
+        return;
+    }
     m.open = false;
     m.dirty = false;
     m.pending_newline = false;
     m.fill = m.flushed = m.dirty_to = 0;
     m.garbage_end = 0;
     m.unflushed_lines = 0;
-    m.extent_ok.assign(m.slot_count, 0);
+    m.need_revalidate = false;
+    m.backoff = false;
+    m.pc_known = false;
+    m.rc_valid = false;
+    m.ref_scanned = false;
+    m.pending = false;
+    m.drop_extent_cache();
 }

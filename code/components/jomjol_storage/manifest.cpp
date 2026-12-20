@@ -6,6 +6,11 @@
 namespace {
 
 const uint32_t MAX_SLOTS = 1000000;
+const uint32_t MAX_TEXT_SLOTS = 400;                  // PreallocTextLog::MAX_SLOTS
+const uint32_t MAX_TEXT_BYTES = 256u * 1024 * 1024;
+const uint32_t MIN_TEXT_BYTES = 4096;
+const uint32_t MAX_IMAGE_BYTES = 8u * 1024 * 1024;    // PreallocImageStore::MAX_SLOT_BYTES
+const uint32_t MIN_IMAGE_BYTES = 1024;                // room for a JPEG and its trailer
 const size_t MAX_KIND = 32;
 const size_t MAX_DIR = 64;
 
@@ -183,6 +188,20 @@ bool parse_manifest(const std::string &text, std::vector<ManifestEntry> &out,
         }
         if (!have_kind || !have_dir || !have_slots || !have_bytes) {
             return fail(error, line_no, "missing kind, dir, slots or bytes", out);
+        }
+        if (e.ext == "txt") {
+            if (e.slots > MAX_TEXT_SLOTS) {
+                return fail(error, line_no, "too many text slots", out);
+            }
+            if (e.bytes < MIN_TEXT_BYTES || e.bytes > MAX_TEXT_BYTES) {
+                return fail(error, line_no, "bad text slot size", out);
+            }
+        } else if (e.ext == "jpg") {
+            if (e.bytes < MIN_IMAGE_BYTES || e.bytes > MAX_IMAGE_BYTES) {
+                return fail(error, line_no, "bad image slot size", out);
+            }
+        } else if (e.bytes > MAX_TEXT_BYTES) {
+            return fail(error, line_no, "slot too big", out);
         }
         if (manifest_find(out, e.kind)) {
             return fail(error, line_no, "duplicate kind name", out);
