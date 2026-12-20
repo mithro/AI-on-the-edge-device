@@ -16,6 +16,7 @@ std::size_t file_size(const std::string& file_name);
 void FindReplace(std::string& line, std::string& oldString, std::string& newString);
 
 bool CopyFile(string input, string output);
+bool isWlanSecretFile(const char* path);    // wlan.ini and its copies (.tmp, .imported, ...) in any folder: hold the WiFi + HTTP passwords
 bool DeleteFile(string filename);
 bool RenameFile(string from, string to);
 bool RenameFolder(string from, string to);
