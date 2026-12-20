@@ -19,8 +19,20 @@ struct wlan_config {
 };
 extern struct wlan_config wlan_config;
 
+/* Where the active WiFi settings came from */
+enum WlanConfigSource {
+    WLAN_CONFIG_SOURCE_NONE = 0,
+    WLAN_CONFIG_SOURCE_CARD,        // WLAN_CONFIG_FILE_CARD, imported into flash after a successful connection
+    WLAN_CONFIG_SOURCE_FLASH,       // WLAN_CONFIG_FILE (master copy)
+    WLAN_CONFIG_SOURCE_DRIVER       // Settings stored by the ESP-IDF WiFi driver (NVS)
+};
+extern WlanConfigSource wlanConfigSource;
+
 
 int LoadWlanFromFile(std::string fn);
+int LoadWlanFromFile(std::string fn, struct wlan_config &cfg);
+int LoadWlanConfig(void);
+bool ImportWlanCardFile(void);
 bool ChangeHostName(std::string fn, std::string _newhostname);
 bool ChangeRSSIThreshold(std::string fn, int _newrssithreshold);
 
