@@ -48,6 +48,7 @@ extern "C" {
 #include "sd_partitions.h"
 #include "settings_fs.h"
 #include "storage_paths.h"
+#include "img_tmp.h"
 
 static const char *TAG = "OTA FILE";
 
@@ -729,6 +730,7 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    storage_img_tmp_prepare_for(filepath);   // setup pages upload into /img/tmp (made on demand)
     fd = fopen(filepath, "w");
     if (!fd) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to create file: " + string(filepath));
@@ -846,11 +848,11 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
             strcmp(filename, "/config/ref1.jpg") == 0 ||
             strcmp(filename, "/config/ref1_org.jpg") == 0 ||
             strcmp(filename, "/config/reference.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref0.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref0_org.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref1.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref1_org.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/reference.jpg") == 0 ) 
+            strcmp(filename, "/img/tmp/ref0.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/ref0_org.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/ref1.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/ref1_org.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/reference.jpg") == 0 ) 
         { 
             httpd_resp_set_status(req, HTTPD_200); // Avoid reloading of folder content
         }
@@ -981,11 +983,11 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
             strcmp(filename, "/config/ref1.jpg") == 0 ||
             strcmp(filename, "/config/ref1_org.jpg") == 0 ||
             strcmp(filename, "/config/reference.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref0.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref0_org.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref1.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/ref1_org.jpg") == 0 ||
-            strcmp(filename, "/img_tmp/reference.jpg") == 0 ) 
+            strcmp(filename, "/img/tmp/ref0.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/ref0_org.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/ref1.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/ref1_org.jpg") == 0 ||
+            strcmp(filename, "/img/tmp/reference.jpg") == 0 ) 
         { 
             httpd_resp_set_status(req, HTTPD_200); // Avoid reloading of folder content
         }

@@ -230,6 +230,20 @@ append counted as dropped) instead of interleaving.
 - img_tmp work files used during manual alignment and reference image setup in the web UI: these
   move to RAM where upstream allows, otherwise to `/sdcard/img/tmp/` as normal files. Only happen
   when a human is configuring the camera.
+  - Implemented (int-B): `STORAGE_IMG_TMP_DIR` (`img_tmp.h`). The URL stays `/img_tmp/<name>`:
+    raw.jpg, alg.jpg, alg_roi.jpg and the ROI pictures are served from RAM, anything else from
+    `/sdcard/img/tmp/`. The setup pages use `/img/tmp/...` as file paths (editflow copy/cutref,
+    upload, delete, /fileserver); editflow also maps an old page's `/img_tmp/...` there.
+  - Written only by: the reference/alignment setup pages (copy, cutref, upload), `SaveAllFiles`
+    (raw.jpg, rot.jpg, alg.jpg, alg_roi.jpg, ROI crops) and `/save?filename=` (a path the client
+    names). Upstream also wrote every ROI picture to img_tmp each time the Recognition page loaded
+    one; that write is gone (they are served from RAM).
+- Saved round images (int-B): `ClassFlowImage::LogImage` encodes the JPEG into a PSRAM buffer
+  (`CImageBasis::writeToPSRAMAsJPG`, 64 KiB first, doubling up to the slot's largest image) and
+  calls `storage_image_save("roi"|"raw", "<location label>/<upstream file name>", ...)`. No
+  folders are made and nothing is deleted; `*ImagesRetention` is parsed and ignored (logged once).
+  Readers: `GET /api/v1/images?kind=&day=&offset=&limit=` and `GET /api/v1/image?kind=&slot=[&day=]`
+  (`code/main/server_images.h`), and the page `images.html`.
 
 ## Remote syslog
 

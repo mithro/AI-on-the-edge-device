@@ -2,6 +2,7 @@
 #include "syslog.h"
 
 #include <string>
+#include <cstring>
 
 #include "server_help.h"
 #include "ClassLogFile.h"
@@ -28,6 +29,7 @@
 #include "settings_fs.h"
 #include "storage_paths.h"
 #include "storage_service.h"
+#include "server_images.h"   // int-B: /api/v1/images, /api/v1/image
 
 httpd_handle_t server = NULL;   
 std::string starttime = "";
@@ -329,9 +331,14 @@ esp_err_t img_tmp_handler(httpd_req_t *req)
 
     const char *filename = get_path_from_uri(filepath, base_path,
                                              req->uri  + sizeof("/img_tmp/") - 1, sizeof(filepath));    
+    if (!filename || strstr(filename, "..")) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid file name");
+        return ESP_FAIL;
+    }
     ESP_LOGD(TAG, "1 uri: %s, filename: %s, filepath: %s", req->uri, filename, filepath);
 
-    filetosend = filetosend + "/img_tmp/" + std::string(filename);
+    // URL /img_tmp/<name> -> STORAGE_IMG_TMP_DIR (card partition 3); upstream used /sdcard/img_tmp.
+    filetosend = std::string(STORAGE_IMG_TMP_DIR "/") + std::string(filename);
     ESP_LOGD(TAG, "File to upload: %s", filetosend.c_str());
 
     esp_err_t res = send_file(req, filetosend); 
@@ -359,6 +366,10 @@ esp_err_t img_tmp_virtual_handler(httpd_req_t *req)
 
     const char *filename = get_path_from_uri(filepath, base_path,
                                              req->uri  + sizeof("/img_tmp/") - 1, sizeof(filepath));    
+    if (!filename) {
+        httpd_resp_send_err(req, HTTPD_414_URI_TOO_LONG, "File name too long");
+        return ESP_FAIL;
+    }
     ESP_LOGD(TAG, "1 uri: %s, filename: %s, filepath: %s", req->uri, filename, filepath);
 
     filetosend = std::string(filename);
@@ -540,6 +551,10 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .user_ctx  = NULL    // Pass server data as context
     };
     httpd_register_uri_handler(server, &starttime_tmp_handle);
+
+    // ---- int-B: saved round images (card partition 3 rings) -- 2 handlers ----
+    register_server_images_uri(server);   // GET /api/v1/images, GET /api/v1/image
+    // ---- end int-B ----
 
     httpd_uri_t img_tmp_handle = {
         .uri       = "/img_tmp/*",  // Match all URIs of type /path/to/file

@@ -15,6 +15,8 @@
 #include "esp_log.h"
 #include "../../include/defines.h"
 #include "psram.h"
+#include "img_tmp.h"
+#include "storage_paths.h"
 
 #include <time.h>
 
@@ -26,6 +28,7 @@ static const char *TAG = "TAKEIMAGE";
 esp_err_t ClassFlowTakeImage::camera_capture(void)
 {
     string nm = namerawimage;
+    storage_img_tmp_ensure_dir();
     Camera.CaptureToFile(nm);
     time(&TimeImageTaken);
     localtime(&TimeImageTaken);
@@ -48,6 +51,7 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
 
     if (CCstatus.SaveAllFiles)
     {
+        storage_img_tmp_ensure_dir();
         rawImage->SaveToFile(namerawimage);
     }
 }
@@ -57,7 +61,7 @@ void ClassFlowTakeImage::SetInitialParameter(void)
     TimeImageTaken = 0;
     rawImage = NULL;
     disabled = false;
-    namerawimage = "/sdcard/img_tmp/raw.jpg";
+    namerawimage = STORAGE_IMG_TMP_DIR "/raw.jpg";   // written only with SaveAllFiles
 }
 
 // auslesen der Kameraeinstellungen aus der config.ini
@@ -90,7 +94,9 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
 
         if ((toUpper(splitted[0]) == "RAWIMAGESLOCATION") && (splitted.size() > 1))
         {
-            imagesLocation = "/sdcard" + splitted[1];
+            // Raw images go to the "raw" image ring on card partition 3; the location only
+            // names them in the image index (e.g. "source/raw_20261221-083000.jpg").
+            SetImagesLocation(splitted[1]);
             isLogImage = true;
         }
 
@@ -99,6 +105,7 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
             if (isStringNumeric(splitted[1]))
             {
                 this->imagesRetention = std::stod(splitted[1]);
+                NoteRetentionIgnored("RawImagesRetention", this->imagesRetention);
             }          
         }
 
@@ -525,7 +532,8 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
 
 ClassFlowTakeImage::ClassFlowTakeImage(std::vector<ClassFlow *> *lfc) : ClassFlowImage(lfc, TAG)
 {
-    imagesLocation = "/log/source";
+    imagesKind = "raw";
+    imagesLocation = "source";
     imagesRetention = 5;
     SetInitialParameter();
 }
@@ -541,8 +549,6 @@ string ClassFlowTakeImage::getHTMLSingleStep(string host)
 bool ClassFlowTakeImage::doFlow(string zwtime)
 {
     psram_init_shared_memory_for_take_image_step();
-
-    string logPath = CreateLogFolder(zwtime);
 
     int flash_duration = (int)(CCstatus.WaitBeforePicture * 1000);
 
@@ -573,12 +579,10 @@ bool ClassFlowTakeImage::doFlow(string zwtime)
     LogFile.WriteHeapInfo("ClassFlowTakeImage::doFlow - After takePictureWithFlash");
 #endif
 
-    LogImage(logPath, "raw", NULL, NULL, zwtime, rawImage);
-
-    RemoveOldLogs();
+    LogImage("raw", NULL, NULL, zwtime, rawImage);   // "raw" image ring (no folders, no deletion)
 
 #ifdef DEBUG_DETAIL_ON
-    LogFile.WriteHeapInfo("ClassFlowTakeImage::doFlow - After RemoveOldLogs");
+    LogFile.WriteHeapInfo("ClassFlowTakeImage::doFlow - After LogImage");
 #endif
 
     psram_deinit_shared_memory_for_take_image_step();

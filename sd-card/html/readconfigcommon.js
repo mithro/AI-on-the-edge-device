@@ -20,9 +20,9 @@ function SaveConfigToServer(_domainname){
 
 function UpdateConfig(zw, _index, _enhance, _domainname){
      var namezw = zw["name"];
-     FileCopyOnServer("/img_tmp/ref_zw.jpg", namezw, _domainname);
+     FileCopyOnServer("/img/tmp/ref_zw.jpg", namezw, _domainname);
      var namezw = zw["name"].replace(".jpg", "_org.jpg");
-     FileCopyOnServer("/img_tmp/ref_zw_org.jpg", namezw, _domainname);     
+     FileCopyOnServer("/img/tmp/ref_zw_org.jpg", namezw, _domainname);     
 }
 
 
@@ -229,7 +229,7 @@ function FileSendContent(_content, _filename, _domainname = "") {
 
 
 function MakeRefImageZW(zw, _enhance, _domainname){
-    var _filename = zw["name"].replace("/config/", "/img_tmp/");
+    var _filename = zw["name"].replace("/config/", "/img/tmp/");
 	 
     var url = _domainname + "/editflow?task=cutref&in=/config/reference.jpg&out=" + _filename + "&x=" + zw["x"] + "&y="  + zw["y"] + "&dx=" + zw["dx"] + "&dy=" + zw["dy"];
      

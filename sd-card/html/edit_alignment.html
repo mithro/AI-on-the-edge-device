@@ -164,8 +164,8 @@
         </tr> 
 	  
         <tr>
-            <td style="height:70px; vertical-align: top;"><img id="img_ref_org" src = ""></td>    <!--/img_tmp/ref_zw_org.jpg-->
-            <td style="height:70px; vertical-align: top;"><img id="img_ref" src = ""></td>        <!--/img_tmp/ref_zw.jpg-->
+            <td style="height:70px; vertical-align: top;"><img id="img_ref_org" src = ""></td>    <!--/img/tmp/ref_zw_org.jpg-->
+            <td style="height:70px; vertical-align: top;"><img id="img_ref" src = ""></td>        <!--/img/tmp/ref_zw.jpg-->
         </tr>
 	  
         <tr>
@@ -340,7 +340,7 @@
                 draw();
             }
 
-            var _filenameurl = refInfo[aktindex]["name"].replace("/config/", "/img_tmp/");
+            var _filenameurl = refInfo[aktindex]["name"].replace("/config/", "/img/tmp/");
             var url = domainname + "/fileserver" + _filenameurl + "?"  + Date.now();
             document.getElementById("img_ref").src = url;
 

@@ -132,12 +132,12 @@ bool SDCardCheckFolderFilePresence()
     bRetval &= check_path(STORAGE_LOG_MANIFEST, "File");
     bRetval &= check_path(STORAGE_LOG_MOUNT "/log", "Folder");
     bRetval &= check_path(STORAGE_LOG_MOUNT "/firmware", "Folder");
-    bRetval &= check_path(STORAGE_LOG_MOUNT "/img_tmp", "Folder");
     /* wlan.ini: still on the card until the "WiFi config into ESP32 flash" work moves it */
     bRetval &= check_path(STORAGE_LOG_MOUNT "/wlan.ini", "File");
 
     /* Card partition 3 (images) */
     bRetval &= check_path(STORAGE_IMG_MANIFEST, "File");
+    bRetval &= check_path(STORAGE_IMG_TMP_DIR, "Folder");   /* setup work files (upstream img_tmp) */
 
     if (bRetval) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Folder/file presence check successful");

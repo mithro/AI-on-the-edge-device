@@ -10,6 +10,9 @@
 #define STORAGE_HTML_DIR   STORAGE_RO_MOUNT "/html"
 #define STORAGE_MODELS_DIR STORAGE_RO_MOUNT "/models"
 #define STORAGE_SEED_DIR   STORAGE_RO_MOUNT "/config_seed"
+// Work files of the human setup pages (upstream /sdcard/img_tmp): normal FatFS files on card
+// partition 3. The HTTP URL stays /img_tmp/<name>. See img_tmp.h.
+#define STORAGE_IMG_TMP_DIR STORAGE_IMG_MOUNT "/tmp"
 
 #define STORAGE_LOG_MANIFEST STORAGE_LOG_MOUNT "/log/manifest.txt"
 #define STORAGE_IMG_MANIFEST STORAGE_IMG_MOUNT "/manifest.txt"
