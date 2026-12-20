@@ -20,8 +20,8 @@ so the code must also work (and be testable) in that case.
 ## Rules (decided by the owner, 21 Dec 2026)
 1. WiFi settings live in flash beside config.ini. Flash copy is the master.
 2. Import: if the card has /sdcard/wlan.ini, try to connect with it. Only after a
-   successful connection (got IP), copy it to the flash path and rename the card
-   copy to wlan.ini.imported (delete an old .imported first). A later wlan.ini on
+   successful connection (got IP), copy it to the flash path and delete the card
+   copy once the flash copy reads back equal (no password stays on the card). A later wlan.ini on
    the card is treated as an update, same rule. If the card settings fail to
    connect within a timeout, fall back to the flash copy and leave the card file
    as is (log a warning).

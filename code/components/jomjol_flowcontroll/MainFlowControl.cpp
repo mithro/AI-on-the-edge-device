@@ -1036,6 +1036,12 @@ esp_err_t handler_editflow(httpd_req_t *req)
 
         std::string out2 = out.substr(0, out.length() - 4) + "_org.jpg";
 
+        if (isWlanSecretFile(in.c_str()) || isWlanSecretFile(out.c_str()) || isWlanSecretFile(out2.c_str())) // WiFi settings (passwords)
+        {
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to use wlan.ini");
+            return ESP_FAIL;
+        }
+
         if ((flowctrl.SetupModeActive || (*flowctrl.getActStatus() == std::string("Flow finished"))) && psram_init_shared_memory_for_take_image_step())
         {
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Taking image for Alignment Mark Update...");

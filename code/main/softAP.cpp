@@ -13,6 +13,7 @@
 */
 #include <string.h>
 #include <string>
+#include <vector>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_mac.h"
@@ -199,8 +200,8 @@ esp_err_t config_ini_handler(httpd_req_t *req)
 #endif
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "config_ini_handler");
-    char _query[400];
-    char _valuechar[100];    
+    std::vector<char> query(1024);      // Heap, not the small httpd stack: URL encoded values take up to 3 bytes per character
+    std::vector<char> valuechar(256);
     std::string fn = "/sdcard/firmware/";
     std::string _task = "";
     std::string ssid = "";
@@ -212,64 +213,44 @@ esp_err_t config_ini_handler(httpd_req_t *req)
     std::string dns = "";
     std::string rssithreshold = ""; //rssi threshold for WIFI roaming
     std::string text = "";
+    bool badValue = false;  // Cut (too long) or holds a control character (would add lines to wlan.ini)
 
+    // Never log the query or the values: they hold the WiFi password
+    auto getValue = [&](const char *key, std::string &value) {
+        esp_err_t result = httpd_query_key_value(query.data(), key, valuechar.data(), valuechar.size());
+        if (result == ESP_OK) {
+            value = UrlDecode(std::string(valuechar.data()));
+            for (size_t i = 0; i < value.length(); ++i) {
+                if (((unsigned char)value[i] < 0x20) || (value[i] == 0x7F))
+                    badValue = true;
+            }
+        }
+        else if (result == ESP_ERR_HTTPD_RESULT_TRUNC) {
+            badValue = true;
+        }
+    };
 
-    if (httpd_req_get_url_query_str(req, _query, 400) == ESP_OK)
+    esp_err_t queryResult = httpd_req_get_url_query_str(req, query.data(), query.size());
+    if (queryResult == ESP_OK)
     {
-        // Never log the query: it holds the WiFi password
-        if (httpd_query_key_value(_query, "ssid", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "ssid is found: %s", _valuechar);
-            ssid = UrlDecode(std::string(_valuechar));
-        }
+        getValue("ssid", ssid);
+        getValue("pwd", pwd);
+        getValue("hn", hn);
+        getValue("ip", ip);
+        getValue("gw", gw);
+        getValue("nm", nm);
+        getValue("dns", dns);
+        getValue("rssithreshold", rssithreshold);
+    }
+    else if (queryResult == ESP_ERR_HTTPD_RESULT_TRUNC) {
+        badValue = true;
+    }
 
-        if (httpd_query_key_value(_query, "pwd", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "pwd is found");
-            pwd = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "ssid", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "ssid is found: %s", _valuechar);
-            ssid = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "hn", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "hostname is found: %s", _valuechar);
-            hn = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "ip", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "ip is found: %s", _valuechar);
-            ip = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "gw", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "gateway is found: %s", _valuechar);
-            gw = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "nm", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "netmask is found: %s", _valuechar);
-            nm = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "dns", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "dns is found: %s", _valuechar);
-            dns = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "rssithreshold", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "rssithreshold is found: %s", _valuechar);
-            rssithreshold = UrlDecode(std::string(_valuechar));
-        }
+    if (badValue || (ssid.length() > 32) || (pwd.length() > 64) || (hn.length() > 63)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: WiFi settings refused (value too long or with a line break / control character)");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid value: too long, or with a line break or control character. "
+                                                        "SSID: at most 32, password: at most 64, hostname: at most 63 characters");
+        return ESP_FAIL;
     }
 
     std::string content = "";
@@ -354,9 +335,13 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         rssithreshold = "RSSIThreshold = 0\n";
     content += rssithreshold;
 
-    // Write to the SD card: imported into flash after a successful connection (see connect_wlan.cpp).
-    // Without SD card write the flash copy directly. Both via temporary file + rename (no half written file).
-    if (!WriteWlanFileSafely(WLAN_CONFIG_FILE_CARD, content) && !WriteWlanFileSafely(WLAN_CONFIG_FILE, content)) {
+    // With a usable SD card: write the SD card copy, imported into flash after a successful connection and then deleted
+    // from the card (see connect_wlan.cpp). Without (missing, or failed the read/write check): write the flash copy directly.
+    // Both via temporary file + rename (no half written file).
+    bool cardUsable = !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
+    const char *firstFile = cardUsable ? WLAN_CONFIG_FILE_CARD : WLAN_CONFIG_FILE;
+    const char *secondFile = cardUsable ? WLAN_CONFIG_FILE : WLAN_CONFIG_FILE_CARD;
+    if (!WriteWlanFileSafely(firstFile, content) && !WriteWlanFileSafely(secondFile, content)) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: Unable to write wlan.ini");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini");
         return ESP_FAIL;

@@ -67,7 +67,9 @@ static bool wifiInitDone = false;				// wifi_init_sta() initialized the WiFi dri
 static int driverStaConfigStoredCache = -1;		// Result of WlanDriverStaConfigStored() before wifi_init_sta(): -1 unknown, 0 no, 1 yes
 
 static EventGroupHandle_t wifiEventGroup = NULL;
-#define WIFI_GOT_IP_BIT BIT0					// Sticky: set at the first IP_EVENT_STA_GOT_IP of this boot, never cleared
+#define WIFI_GOT_IP_BIT BIT0					// The active STA settings got an IP (never cleared: settings are only replaced while it is not set)
+#define WIFI_STA_STOPPED_BIT BIT1				// WIFI_EVENT_STA_STOP was processed (after the default esp_netif handler)
+#define WIFI_STOP_EVENT_TIMEOUT_MS 30000		// Longer than the 5s delay of the disconnect handler
 
 esp_netif_t *my_sta;
 
@@ -295,9 +297,14 @@ static void esp_bss_rssi_low_handler(void* arg, esp_event_base_t event_base, int
 {
 	int retval = -1;
 	wifi_event_bss_rssi_low_t *event = (wifi_event_bss_rssi_low_t*) event_data;
+	int rssi_threshold;
+	{
+		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+		rssi_threshold = wlan_config.rssi_threshold;
+	}
 
 	LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Roaming Event: RSSI " + std::to_string(event->rssi) + 
-								" < RSSI_Threshold " + std::to_string(wlan_config.rssi_threshold));
+								" < RSSI_Threshold " + std::to_string(rssi_threshold));
 
 	/* If RRM is supported, call RRM and then send BTM query to AP */
 	if (esp_rrm_is_rrm_supported_connection() && esp_wnm_is_btm_supported_connection()) 
@@ -350,9 +357,14 @@ void wifiRoamingQuery(void)
 		/* Note 1: Set RSSI threshold funtion needs to be called to trigger WIFI_EVENT_STA_BSS_RSSI_LOW */
 		/* Note 2: Additional querys will be sent after flow round is finshed --> server_tflite.cpp - function "task_autodoFlow" */
 		/* Note 3: RSSI_Threshold = 0 --> Disable client query by application (WebUI parameter) */
+		int rssi_threshold;
+		{
+			std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+			rssi_threshold = wlan_config.rssi_threshold;
+		}
 		
-		if (wlan_config.rssi_threshold != 0 && get_WIFI_RSSI() != -127 && (get_WIFI_RSSI() < wlan_config.rssi_threshold))
-			esp_wifi_set_rssi_threshold(wlan_config.rssi_threshold);
+		if (rssi_threshold != 0 && get_WIFI_RSSI() != -127 && (get_WIFI_RSSI() < rssi_threshold))
+			esp_wifi_set_rssi_threshold(rssi_threshold);
 	}
 }
 #endif // WLAN_USE_MESH_ROAMING_ACTIVATE_CLIENT_TRIGGERED_QUERIES
@@ -477,6 +489,13 @@ static void event_handler(void* arg, esp_event_base_t event_base, int32_t event_
 		WIFIReconfiguring = false;
         esp_wifi_connect();
     }
+	else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_STOP)
+	{
+		/* This handler is registered after the default handlers of esp_netif (esp_netif_create_default_wifi_sta), and the
+		 * event loop calls handlers in the order of registration: the default handler already reset the IP settings */
+		if (wifiEventGroup != NULL)
+			xEventGroupSetBits(wifiEventGroup, WIFI_STA_STOPPED_BIT);
+	}
 	else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) 
 	{
 		/* Disconnect reason: https://github.com/espressif/esp-idf/blob/d825753387c1a64463779bbd2369e177e5d59a79/components/esp_wifi/include/esp_wifi_types.h */
@@ -588,6 +607,7 @@ static esp_err_t wifi_apply_ip_config(const struct wlan_config &cfg, bool reconf
         retval = esp_netif_set_ip_info(my_sta, &ip_info);	// Set static IP configuration
 		if (retval != ESP_OK) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_netif_set_ip_info: Error: "  + std::to_string(retval));
+			return retval;
 		}
 
 		std::string dns = cfg.dns;
@@ -711,125 +731,231 @@ static bool wifiGotIP(void)
 }
 
 
-/* SD card WiFi settings did not get an IP in time: switch to the flash copy, else to the settings
- * the WiFi driver had stored before this boot. Returns false if nothing got switched (nothing to switch
- * to, got an IP meanwhile, or the driver did not take the new settings): the SD card settings stay in use. */
-static bool wifi_fallback_from_card(void)
+static std::string wifi_source_name(WlanConfigSource source)
 {
-	struct wlan_config fallback;	// Defaults
-	struct wlan_config active;
-	WlanConfigSource newSource;
-
-	{
-		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
-		active = wlan_config;
+	switch (source) {
+		case WLAN_CONFIG_SOURCE_CARD:	return "the SD card (" WLAN_CONFIG_FILE_CARD ")";
+		case WLAN_CONFIG_SOURCE_FLASH:	return "flash (" WLAN_CONFIG_FILE ")";
+		case WLAN_CONFIG_SOURCE_DRIVER:	return "the WiFi driver, SSID: " + driverStoredSSID;
+		default:						return "nowhere";
 	}
+}
 
-	if (FileExists(WLAN_CONFIG_FILE) && (LoadWlanFromFile(WLAN_CONFIG_FILE, fallback) == 0)) {
-		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD ") did not connect within " +
-												std::to_string(WLAN_CARD_CONNECT_TIMEOUT_MS / 1000) + "s, falling back to "
-												WLAN_CONFIG_FILE " (SD card file left as is)");
-		newSource = WLAN_CONFIG_SOURCE_FLASH;
+
+/* WiFi settings to fall back to from the active ones (from = their source): the flash copy (only from the SD card
+ * settings), else the settings the WiFi driver had stored before this boot. requireDifferent: the driver settings must
+ * differ in SSID or password from the active ones (identical ones can't connect either). Returns false if there is
+ * nothing to fall back to. Hostname and RSSI threshold of the driver fallback, and the HTTP credentials if the
+ * fallback has none, come from the active settings: never fall back to "no authentication". */
+static bool wifi_get_fallback(WlanConfigSource from, const struct wlan_config &active, bool requireDifferent,
+							  struct wlan_config &fallback, WlanConfigSource &fallbackSource)
+{
+	struct wlan_config cfg;	// Defaults (DHCP)
+
+	if ((from == WLAN_CONFIG_SOURCE_CARD) && FileExists(WLAN_CONFIG_FILE) && (LoadWlanFromFile(WLAN_CONFIG_FILE, cfg) == 0)) {
+		fallbackSource = WLAN_CONFIG_SOURCE_FLASH;
 	}
-	else if (!driverStoredSSID.empty() &&
-			 ((driverStoredSSID != active.ssid) || (driverStoredPassword != active.password))) {
-		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD ") did not connect within " +
-												std::to_string(WLAN_CARD_CONNECT_TIMEOUT_MS / 1000) + "s, falling back to the "
-												"settings stored by the WiFi driver, SSID: " + driverStoredSSID + " (SD card file left as is)");
-		fallback.ssid = driverStoredSSID;
-		fallback.password = driverStoredPassword;
-		fallback.hostname = active.hostname;	// The driver stores only SSID and password
-		fallback.rssi_threshold = active.rssi_threshold;
-		newSource = WLAN_CONFIG_SOURCE_DRIVER;
+	else if ((from != WLAN_CONFIG_SOURCE_DRIVER) && !driverStoredSSID.empty() &&
+			 (!requireDifferent || (driverStoredSSID != active.ssid) || (driverStoredPassword != active.password))) {
+		cfg.ssid = driverStoredSSID;
+		cfg.password = driverStoredPassword;
+		cfg.hostname = active.hostname;	// The driver stores only SSID and password
+		cfg.rssi_threshold = active.rssi_threshold;
+		fallbackSource = WLAN_CONFIG_SOURCE_DRIVER;
 	}
 	else {
 		return false;
 	}
 
-	/* HTTP credentials: the flash copy's, else keep the active ones (never fall back to "no authentication") */
-	if (fallback.http_username.empty() || fallback.http_password.empty()) {
-		fallback.http_username = active.http_username;
-		fallback.http_password = active.http_password;
+	if (cfg.http_username.empty() || cfg.http_password.empty()) {
+		cfg.http_username = active.http_username;
+		cfg.http_password = active.http_password;
+		cfg.http_keys_present = active.http_keys_present;
 	}
 
-	WIFIReconfiguring = true;	// Event handler must not reconnect with the old settings (cleared at WIFI_EVENT_STA_START)
-	if (wifiGotIP()) {			// Connected meanwhile: keep the SD card settings
+	fallback = cfg;
+	return true;
+}
+
+
+/* Start the WiFi driver again with the active settings after esp_wifi_stop() (their STA config is still in the driver) */
+static void wifi_restart_active(const struct wlan_config &active, WlanConfigSource activeSource)
+{
+	wifi_apply_ip_config(active, true);	// The stop reset the IP settings (static IP)
+	wifi_apply_storage(activeSource);
+	esp_err_t retval = esp_wifi_start();	// WIFI_EVENT_STA_START connects
+	if (retval != ESP_OK) {
 		WIFIReconfiguring = false;
-		LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings from SD card got an IP meanwhile, no fallback");
-		return false;
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_start: Error: "  + std::to_string(retval));
+	}
+}
+
+
+enum WlanSwitchResult {
+	WLAN_SWITCH_DONE,		// The new settings are in use
+	WLAN_SWITCH_GOT_IP,		// The active settings got an IP meanwhile: kept
+	WLAN_SWITCH_FAILED		// The active settings are kept
+};
+
+
+/* Replace the running STA settings (active, activeSource) with cfg (newSource) while the driver is stopped:
+ * no connect attempt or event of the old settings in between. Only call while WIFI_GOT_IP_BIT is not set. */
+static WlanSwitchResult wifi_switch_settings(const struct wlan_config &active, WlanConfigSource activeSource,
+											 const struct wlan_config &cfg, WlanConfigSource newSource)
+{
+	WIFIReconfiguring = true;	// Event handler must not reconnect with the old settings (cleared at WIFI_EVENT_STA_START)
+	if (wifiGotIP()) {
+		WIFIReconfiguring = false;
+		LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings from " + wifi_source_name(activeSource) + " got an IP meanwhile, keeping them");
+		return WLAN_SWITCH_GOT_IP;
 	}
 
-	/* Replace the settings while the driver is stopped: no connect attempt / event of the old settings in between */
+	xEventGroupClearBits(wifiEventGroup, WIFI_STA_STOPPED_BIT);
 	esp_err_t retval = esp_wifi_stop();
-	if (retval != ESP_OK) {		// Driver still runs (no WIFI_EVENT_STA_START will come): keep the SD card settings
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Fallback: esp_wifi_stop: Error: "  + std::to_string(retval) +
-												", keep using the SD card settings");
+	if (retval != ESP_OK) {		// Driver still runs (no WIFI_EVENT_STA_START will come): keep the active settings
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_stop: Error: "  + std::to_string(retval) + ", keeping the active WiFi settings");
 		WIFIReconfiguring = false;
 		esp_wifi_connect();		// A disconnect may have been ignored meanwhile
-		return false;
+		return WLAN_SWITCH_FAILED;
 	}
 
-	wifi_apply_storage(newSource);	// Not on trial any more: store in NVS as usual
-
-	retval = wifi_apply_sta_config(fallback);
-	if (retval != ESP_OK) {			// Driver kept the SD card settings: go on with them
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Fallback: WiFi driver did not take the fallback settings, keep using the SD card settings");
-		wifi_apply_storage(WLAN_CONFIG_SOURCE_CARD);
-		retval = esp_wifi_start();
-		if (retval != ESP_OK) {
-			WIFIReconfiguring = false;
-			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Fallback: esp_wifi_start: Error: "  + std::to_string(retval));
-		}
-		return false;
+	/* esp_wifi_stop() only posts WIFI_EVENT_STA_STOP: its default handler resets the DHCP client status and the IP settings
+	 * later, which would undo a static IP set now. Wait until it ran (WIFI_STA_STOPPED_BIT, see event_handler). Events are
+	 * processed in order, so every event of the old settings posted before the stop (e.g. IP_EVENT_STA_GOT_IP) ran too. */
+	EventBits_t bits = xEventGroupWaitBits(wifiEventGroup, WIFI_STA_STOPPED_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(WIFI_STOP_EVENT_TIMEOUT_MS));
+	if ((bits & WIFI_STA_STOPPED_BIT) == 0) {
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi stop event not processed in time, keeping the active WiFi settings");
+		wifi_restart_active(active, activeSource);
+		return WLAN_SWITCH_FAILED;
+	}
+	if (wifiGotIP()) {			// Got an IP just before the stop
+		LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings from " + wifi_source_name(activeSource) + " got an IP meanwhile, keeping them");
+		wifi_restart_active(active, activeSource);
+		return WLAN_SWITCH_GOT_IP;
 	}
 
-	retval = wifi_apply_ip_config(fallback, true);
+	wifi_apply_storage(newSource);	// Settings from the SD card are on trial (RAM), all others get stored in NVS as usual
+
+	retval = wifi_apply_sta_config(cfg);
+	if (retval != ESP_OK) {			// Driver kept the active settings: go on with them
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi driver did not take the WiFi settings from " + wifi_source_name(newSource) +
+												", keeping the active ones");
+		wifi_restart_active(active, activeSource);
+		return WLAN_SWITCH_FAILED;
+	}
+
+	retval = wifi_apply_ip_config(cfg, true);
 	if (retval != ESP_OK) {
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Fallback: Unable to apply the IP settings, going on anyway");
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to apply the IP settings from " + wifi_source_name(newSource) + ", going on anyway");
 	}
 
 	{
 		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
-		wlan_config = fallback;
+		wlan_config = cfg;
 	}
 	wlanConfigSource = newSource;
 
-	wifi_apply_hostname(fallback.hostname);
+	wifi_apply_hostname(cfg.hostname);
 
-	set_basic_auth_credentials(fallback.http_username, fallback.http_password);
-	if (fallback.http_username.empty() || fallback.http_password.empty()) {
-		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Fallback: No HTTP credentials configured, web interface and API run without authentication");
+	set_basic_auth_credentials(cfg.http_username, cfg.http_password);
+	if (cfg.http_username.empty() || cfg.http_password.empty()) {
+		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No HTTP credentials configured, web interface and API run without authentication");
 	}
 
 	retval = esp_wifi_start();	// WIFI_EVENT_STA_START connects
 	if (retval != ESP_OK) {
 		WIFIReconfiguring = false;
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Fallback: esp_wifi_start: Error: "  + std::to_string(retval));
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_start: Error: "  + std::to_string(retval));
 	}
-	return true;
+	return WLAN_SWITCH_DONE;
 }
 
 
-/* Runs only while the WiFi settings from the SD card are in use (not yet imported) */
-static void task_wlan_card_import(void *pvParameter)
+/* After the import: hostname / RSSI threshold changes written to the SD card copy while it was on trial came into flash
+ * with it. Apply them now (no reboot follows the import). */
+static void wifi_apply_imported_settings(void)
 {
-	EventBits_t bits = xEventGroupWaitBits(wifiEventGroup, WIFI_GOT_IP_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(WLAN_CARD_CONNECT_TIMEOUT_MS));
+	struct wlan_config imported;
+	if (LoadWlanFromFile(WLAN_CONFIG_FILE, imported, false) != 0)
+		return;
 
-	bool fellBack = false;
-	if ((bits & WIFI_GOT_IP_BIT) == 0) {
-		fellBack = wifi_fallback_from_card();	// After a fallback the SD card copy stays for the next boot
-
-		if (!fellBack && !wifiGotIP()) {
-			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD ") did not connect yet "
-													"and no other WiFi settings available, keep trying");
-			do {
-				bits = xEventGroupWaitBits(wifiEventGroup, WIFI_GOT_IP_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
-			} while ((bits & WIFI_GOT_IP_BIT) == 0);
-		}
+	struct wlan_config active;
+	{
+		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+		active = wlan_config;
+		wlan_config.hostname = imported.hostname;
+		wlan_config.rssi_threshold = imported.rssi_threshold;
 	}
 
-	if (!fellBack) {
-		ImportWlanCardFile();	// Got an IP with the SD card settings
+	if (imported.rssi_threshold != active.rssi_threshold) {
+		LogFile.WriteToFile(ESP_LOG_INFO, TAG, "RSSI threshold of the imported WiFi settings in use: " + std::to_string(imported.rssi_threshold));
+	}
+	if (imported.hostname != active.hostname) {
+		wifi_apply_hostname(imported.hostname);
+	}
+	/* The IP address of active is the one in use (DHCP): not compared */
+	if ((imported.ssid != active.ssid) || (imported.password != active.password) || (imported.gateway != active.gateway) ||
+		(imported.netmask != active.netmask) || (imported.dns != active.dns) ||
+		(imported.http_username != active.http_username) || (imported.http_password != active.http_password)) {
+		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings changed on the SD card while in use: the imported ones are used after the next reboot");
+	}
+}
+
+
+/* Runs while the WiFi settings from the SD card are not imported yet: imports them into flash once they get an IP.
+ * Without an IP in time it switches to the fallback settings, and back to the SD card settings if the fallback gets
+ * no IP either (e.g. the router boots slower than the timeout after a power cut), until one of them gets an IP. */
+static void task_wlan_card_import(void *pvParameter)
+{
+	struct wlan_config card;
+	{
+		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+		card = wlan_config;
+	}
+
+	TickType_t timeout = pdMS_TO_TICKS(WLAN_CARD_CONNECT_TIMEOUT_MS);
+	for (;;) {
+		EventBits_t bits = xEventGroupWaitBits(wifiEventGroup, WIFI_GOT_IP_BIT, pdFALSE, pdTRUE, timeout);
+		if ((bits & WIFI_GOT_IP_BIT) != 0)
+			break;
+
+		WlanConfigSource source = wlanConfigSource;
+		struct wlan_config active;
+		{
+			std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+			active = wlan_config;
+		}
+
+		if (source == WLAN_CONFIG_SOURCE_CARD) {
+			struct wlan_config fallback;
+			WlanConfigSource fallbackSource;
+			if (!wifi_get_fallback(WLAN_CONFIG_SOURCE_CARD, active, true, fallback, fallbackSource)) {
+				LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD ") did not connect yet "
+														"and no other WiFi settings available, keep trying");
+				timeout = portMAX_DELAY;
+				continue;
+			}
+			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD ") did not connect yet, "
+													"falling back to the WiFi settings from " + wifi_source_name(fallbackSource) +
+													" (SD card file left as is)");
+			wifi_switch_settings(active, source, fallback, fallbackSource);
+		}
+		else {
+			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from " + wifi_source_name(source) + " did not connect within " +
+													std::to_string(WLAN_FALLBACK_CONNECT_TIMEOUT_MS / 60000) + " minutes, "
+													"trying the WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD ") again");
+			wifi_switch_settings(active, source, card, WLAN_CONFIG_SOURCE_CARD);
+		}
+		timeout = pdMS_TO_TICKS(WLAN_FALLBACK_CONNECT_TIMEOUT_MS);
+	}
+
+	if (wlanConfigSource == WLAN_CONFIG_SOURCE_CARD) {	// Got an IP with the SD card settings
+		if (ImportWlanCardFile())
+			wifi_apply_imported_settings();
+	}
+	else {
+		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Connected with the WiFi settings from " + wifi_source_name(wlanConfigSource) +
+												", the ones on the SD card get tried again at the next boot");
 	}
 
 	vTaskDelete(NULL);
@@ -865,6 +991,7 @@ bool WlanDriverStaConfigStored(void)
 					(esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) &&
 					(stored.sta.ssid[0] != '\0');
 
+	esp_wifi_set_storage(WIFI_STORAGE_FLASH);	// Default again: wifi_init_sta() must load (and store) the settings in NVS
 	esp_wifi_deinit();
 	driverStaConfigStoredCache = isStored ? 1 : 0;
 	return isStored;
@@ -920,24 +1047,20 @@ esp_err_t wifi_init_sta(void)
 			return ESP_ERR_NOT_FOUND;
 		}
 		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No usable wlan.ini, using the WiFi settings stored by the WiFi driver, SSID: " + driverStoredSSID);
-		{
+		bool noAuth;
+		{	// wlan_config keeps what LoadWlanConfig() parsed from a wlan.ini with an unusable SSID (HTTP credentials, hostname, IP)
 			std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
 			wlan_config.ssid = driverStoredSSID;
 			wlan_config.password = driverStoredPassword;
+			noAuth = wlan_config.http_username.empty() || wlan_config.http_password.empty();
 		}
 		wlanConfigSource = WLAN_CONFIG_SOURCE_DRIVER;
-		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No wlan.ini: no HTTP credentials, web interface and API run without authentication");
-	}
-
-	struct wlan_config active;
-	{
-		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
-		active = wlan_config;
-	}
-
-	retval = wifi_apply_ip_config(active, false);
-	if (retval != ESP_OK) {
-		return retval;
+		if (noAuth) {
+			if (FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE_CARD))
+				LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "wlan.ini not usable and without HTTP credentials: web interface and API run without authentication");
+			else
+				LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No wlan.ini: no HTTP credentials, web interface and API run without authentication");
+		}
 	}
 
     retval = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
@@ -963,14 +1086,55 @@ esp_err_t wifi_init_sta(void)
 	}
 	#endif
 
-	retval = wifi_apply_storage(wlanConfigSource);
-	if (retval != ESP_OK && wlanConfigSource == WLAN_CONFIG_SOURCE_CARD) {
-		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card get stored by the WiFi driver before they are proven");
-	}
+	/* Give the settings to the WiFi driver. If it refuses them (e.g. ESP_ERR_WIFI_PASSWORD) or the IP settings fail, fall back
+	 * (SD card -> flash copy -> settings stored by the WiFi driver) instead of stopping the boot */
+	struct wlan_config active;
+	bool reconfigure = false;
+	for (;;) {
+		WlanConfigSource source = wlanConfigSource;
+		{
+			std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+			active = wlan_config;
+		}
 
-    retval = wifi_apply_sta_config(active);
-	if (retval != ESP_OK) {
-		return retval;
+		retval = wifi_apply_storage(source);
+		if (retval != ESP_OK && source == WLAN_CONFIG_SOURCE_CARD) {
+			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card get stored by the WiFi driver before they are proven");
+		}
+
+		retval = wifi_apply_sta_config(active);
+		if (retval == ESP_OK)
+			retval = wifi_apply_ip_config(active, reconfigure);
+		if (retval == ESP_OK)
+			break;
+
+		struct wlan_config fallback;
+		WlanConfigSource fallbackSource;
+		if (wifi_get_fallback(source, active, false, fallback, fallbackSource)) {
+			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from " + wifi_source_name(source) + " not usable (error " +
+													std::to_string(retval) + "), falling back to the ones from " + wifi_source_name(fallbackSource));
+		}
+		else if (!active.ipaddress.empty() && !active.gateway.empty() && !active.netmask.empty()) {	// Last try: same settings with DHCP
+			fallback = active;
+			fallback.ipaddress = "";
+			fallback.gateway = "";
+			fallback.netmask = "";
+			fallback.dns = "";
+			fallbackSource = source;
+			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from " + wifi_source_name(source) + " not usable (error " +
+													std::to_string(retval) + "), trying them with DHCP instead of the static IP");
+		}
+		else {
+			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings from " + wifi_source_name(source) + " not usable (error " +
+													std::to_string(retval) + ") and no other WiFi settings available");
+			return retval;
+		}
+		{
+			std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+			wlan_config = fallback;
+		}
+		wlanConfigSource = fallbackSource;
+		reconfigure = true;	// The failed settings may have stopped DHCP
 	}
 
 	retval = esp_wifi_start();
