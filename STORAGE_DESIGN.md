@@ -180,3 +180,13 @@ sdcard_check.cpp, main.cpp init order, server_file / server_main handlers and th
 Licence: upstream uses its own "Dual Use License" (Licence.md): private non-commercial use, and
 modified versions must be clearly marked as modified. Do not add licence headers to new files;
 the owner will decide licensing for the fork and its tools.
+
+## Manifests (written by the prep script, read by the firmware at boot)
+
+`/sdcard/log/manifest.txt` and `/sdcard/img/manifest.txt`, one line per kind:
+`kind=<name> dir=<path relative to mount> slots=<N> bytes=<slot size> [ext=txt|jpg]`
+Example (partition 2): `kind=message dir=log/message slots=32 bytes=4194304 ext=txt`.
+Example (partition 3): `kind=roi dir=roi slots=65536 bytes=16384 ext=jpg`.
+Text slot file name: `slot_NN.txt` (NN two digits, zero based). Image slot file name:
+`<dir>/DDD/NNNNNN.jpg` where DDD = slot / 1000 (three digits) and NNNNNN = slot (six digits).
+The headers in code/components/jomjol_storage/*.h are the contract between work packages.
