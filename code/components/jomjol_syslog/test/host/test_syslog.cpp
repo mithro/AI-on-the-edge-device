@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "log_ring.h"
+#include "rate_limit.h"
 #include "syslog_config.h"
 #include "syslog_format.h"
 
@@ -105,10 +106,19 @@ static void test_3164()
     setenv("TZ", "UTC", 1);
     tzset();
 
-    // No time: Tasmota-style header without timestamp.
+    // No time: Tasmota-style "<PRI>TAG: msg" without timestamp and hostname (receivers would
+    // otherwise take the hostname as the tag).
     l.have_time = false;
     syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC3164, l);
-    CHECK_STR(out, "<134>esp32cam-elec MAIN: Hello world");
+    CHECK_STR(out, "<134>MAIN: Hello world");
+    l.replayed = true;
+    syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC3164, l);
+    CHECK_STR(out, "<134>MAIN: (replayed) Hello world");
+    l.tag = "";
+    l.tag_len = 0;
+    l.replayed = false;
+    syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC3164, l);
+    CHECK_STR(out, "<134>aiote: Hello world");
 
     // Replayed, error level, tag sanitising, empty hostname.
     l = make_line("WIFI CONNECT", "lost\r\nlink\tx");
@@ -150,6 +160,28 @@ static void test_5424()
     l.unix_ms = -1;
     syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC5424, l);
     CHECK_STR(out, "<134>1 1969-12-31T23:59:59.999Z esp32cam-elec T - - - x");
+
+    // Empty or missing hostname is the NILVALUE "-".
+    l = make_line("T", "x");
+    l.hostname = "";
+    syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC5424, l);
+    CHECK_STR(out, "<134>1 2025-12-20T21:30:00.123Z - T - - - x");
+    l.hostname = nullptr;
+    syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC5424, l);
+    CHECK_STR(out, "<134>1 2025-12-20T21:30:00.123Z - T - - - x");
+
+    // Empty message: no trailing space after the structured data.
+    l = make_line("T", "");
+    size_t n = syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC5424, l);
+    CHECK_STR(out, "<134>1 2025-12-20T21:30:00.123Z esp32cam-elec T - - -");
+    CHECK(n == strlen(out));
+    l.msg = nullptr;
+    syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC5424, l);
+    CHECK_STR(out, "<134>1 2025-12-20T21:30:00.123Z esp32cam-elec T - - -");
+    l.msg = "";
+    l.replayed = true;
+    syslogfmt::format_packet(out, sizeof(out), SYSLOG_FORMAT_RFC5424, l);
+    CHECK_STR(out, "<134>1 2025-12-20T21:30:00.123Z esp32cam-elec T - - - (replayed)");
 }
 
 static void test_truncation()
@@ -199,6 +231,20 @@ static void test_truncation()
     CHECK(syslogfmt::utf8_safe_len("a\xC3\xA9", 3, 2) == 1);
     CHECK(syslogfmt::utf8_safe_len("a\xC3\xA9z", 4, 3) == 3);
     CHECK(syslogfmt::utf8_safe_len("\xC3\xA9", 2, 0) == 0);
+    // 4-byte sequence cut after each of its bytes goes back to the lead byte (at most 3 back).
+    const char *cam = "ab\xF0\x9F\x93\xB7z";  // 'a' 'b' U+1F4F7 'z'
+    CHECK(syslogfmt::utf8_safe_len(cam, 7, 2) == 2);
+    CHECK(syslogfmt::utf8_safe_len(cam, 7, 3) == 2);
+    CHECK(syslogfmt::utf8_safe_len(cam, 7, 4) == 2);
+    CHECK(syslogfmt::utf8_safe_len(cam, 7, 5) == 2);
+    CHECK(syslogfmt::utf8_safe_len(cam, 7, 6) == 6);
+    // Invalid input (a long run of continuation bytes): walk back at most 3, then cut at max.
+    std::string cont(200, '\x80');
+    CHECK(syslogfmt::utf8_safe_len(cont.c_str(), cont.size(), 100) == 100);
+    std::string cont2 = "abc" + std::string(10, '\x80');
+    CHECK(syslogfmt::utf8_safe_len(cont2.c_str(), cont2.size(), 5) == 2);  // 'c' is 3 back
+    CHECK(syslogfmt::utf8_safe_len(cont2.c_str(), cont2.size(), 6) == 6);  // 4 back: give up
+    CHECK(syslogfmt::utf8_safe_len(cont.c_str(), cont.size(), 2) == 2);   // near the start
 }
 
 static void test_text_line()
@@ -359,6 +405,191 @@ static void test_ring()
     }
 }
 
+static void test_seq()
+{
+    CHECK(seq_before(1, 2));
+    CHECK(!seq_before(2, 1));
+    CHECK(!seq_before(5, 5));
+    CHECK(seq_before(0xFFFFFFF0u, 0x10u));   // across the 2^32 wrap
+    CHECK(!seq_before(0x10u, 0xFFFFFFF0u));
+    CHECK(seq_before(0, 0x7FFFFFFFu));
+    CHECK(!seq_before(0, 0x80000000u));      // exactly half way: neither is before
+    CHECK(!seq_before(0x80000000u, 0));
+}
+
+static std::string msg_of(const LogRecord &rec)
+{
+    return std::string(rec.msg, rec.msg_len);
+}
+
+static void test_cursor()
+{
+    const size_t cap = 2048;
+    std::vector<uint8_t> buf(cap);
+    char text[LogRing::kMaxTag + LogRing::kMaxMsg];
+    LogRecord rec;
+
+    // Start near the 2^32 wrap so the sequence numbers wrap during the test.
+    for (uint32_t first : {1u, 0xFFFFFFF0u}) {
+        LogRing r;
+        CHECK(r.init(buf.data(), cap, first));
+        CHECK(r.next_seq() == first);
+        LogRing::Cursor c = r.end();
+        CHECK(r.at_end(c));
+        CHECK(!r.next(&c, &rec, text, sizeof(text)));
+
+        // A cursor taken at the end follows new records without any seek.
+        uint32_t s = r.append(3, true, 0, 0, "T", 1, "a", 1);
+        CHECK(s == first);
+        CHECK(r.next(&c, &rec, text, sizeof(text)) && rec.seq == first && msg_of(rec) == "a");
+        CHECK(r.at_end(c));
+        for (int i = 0; i < 20; i++) {
+            std::string m = "m" + std::to_string(i);
+            r.append(3, true, 0, 0, "T", 1, m.c_str(), m.size());
+            CHECK(r.next(&c, &rec, text, sizeof(text)) && msg_of(rec) == m);
+        }
+        CHECK(r.at_end(c));
+
+        // Let the ring evict past the cursor: next() resumes at the oldest record.
+        uint32_t held = c.seq;
+        for (int i = 0; i < 400; i++) {
+            std::string m = "e" + std::to_string(i);
+            r.append(3, true, 0, 0, "T", 1, m.c_str(), m.size());
+        }
+        CHECK(seq_before(held, r.oldest_seq()));
+        uint32_t oldest = r.oldest_seq();
+        CHECK(r.next(&c, &rec, text, sizeof(text)) && rec.seq == oldest);
+        uint32_t expect = oldest + 1;
+        while (r.next(&c, &rec, text, sizeof(text))) {
+            CHECK(rec.seq == expect);
+            expect++;
+        }
+        CHECK(expect == r.next_seq());
+
+        // seek(): clamps old seqs to the oldest, future ones to the end, finds held ones.
+        CHECK(r.seek(oldest - 5).seq == oldest);
+        CHECK(r.at_end(r.seek(r.next_seq())));
+        CHECK(r.at_end(r.seek(r.next_seq() + 7)));
+        LogRing::Cursor m = r.seek(oldest + 3);
+        CHECK(m.seq == oldest + 3);
+        CHECK(r.next(&m, &rec, text, sizeof(text)) && rec.seq == oldest + 3);
+        CHECK(r.read(oldest + 3, &rec, text, sizeof(text)) && rec.seq == oldest + 3);
+    }
+}
+
+static void test_replay()
+{
+    const size_t cap = 8192;
+    std::vector<uint8_t> buf(cap);
+    char text[LogRing::kMaxTag + LogRing::kMaxMsg];
+    LogRecord rec;
+    uint32_t elig = 0, skipped = 0;
+
+    for (uint32_t first : {1u, 0xFFFFFFE0u}) {
+        LogRing r;
+        CHECK(r.init(buf.data(), cap, first));
+        // Empty ring.
+        LogRing::Cursor c = r.replay_start(first, 32, 3, &elig, &skipped);
+        CHECK(r.at_end(c) && elig == 0 && skipped == 0);
+
+        // 10 info lines: all replayed.
+        for (int i = 0; i < 10; i++) {
+            r.append(3, true, 0, 0, "T", 1, "i", 1);
+        }
+        c = r.replay_start(first, 32, 3, &elig, &skipped);
+        CHECK(c.seq == first && elig == 10 && skipped == 0);
+
+        // 100 lines alternating debug/info: with Level 3 only info counts, and the last 32 info
+        // lines are replayed; debug lines (kept for the log file level) are not counted.
+        r.init(buf.data(), cap, first);
+        for (int i = 0; i < 100; i++) {
+            std::string m = std::to_string(i);
+            r.append(i % 2 == 0 ? 4 : 3, true, 0, 0, "T", 1, m.c_str(), m.size());
+        }
+        c = r.replay_start(first, 32, 3, &elig, &skipped);
+        CHECK(elig == 50 && skipped == 18);
+        int sent = 0;
+        int first_sent = -1;
+        while (r.next(&c, &rec, text, sizeof(text))) {
+            if (rec.level <= 3) {
+                if (first_sent < 0) {
+                    first_sent = atoi(msg_of(rec).c_str());
+                }
+                sent++;
+            }
+        }
+        CHECK(sent == 32);
+        CHECK(first_sent == 37);  // info lines are the odd ones: 37, 39, .., 99
+        // With Level 4 everything counts.
+        c = r.replay_start(first, 32, 4, &elig, &skipped);
+        CHECK(elig == 100 && skipped == 68 && c.seq == first + 68);
+
+        // A from inside the ring counts from there.
+        c = r.replay_start(first + 90, 32, 4, &elig, &skipped);
+        CHECK(c.seq == first + 90 && elig == 10 && skipped == 0);
+
+        // Stale from values: older than the oldest record, or "after" next_seq (left over from
+        // long ago, e.g. while syslog was disabled for 2^31 lines): counted from the oldest
+        // record held, so not_replayed never counts lines that were never in the ring.
+        for (int i = 0; i < 2000; i++) {
+            r.append(3, true, 0, 0, "T", 1, "x", 1);
+        }
+        uint32_t oldest = r.oldest_seq();
+        uint32_t held = r.count();
+        c = r.replay_start(first, 32, 3, &elig, &skipped);
+        CHECK(elig == held && skipped == held - 32 && c.seq == r.next_seq() - 32);
+        c = r.replay_start(r.next_seq() + 5, 32, 3, &elig, &skipped);
+        CHECK(elig == held && skipped == held - 32);
+        c = r.replay_start(oldest - 0x80000000u, 32, 3, &elig, &skipped);
+        CHECK(elig == held && skipped == held - 32);
+        // Nothing unsent.
+        c = r.replay_start(r.next_seq(), 32, 3, &elig, &skipped);
+        CHECK(r.at_end(c) && elig == 0 && skipped == 0);
+    }
+}
+
+static void test_rate_limit()
+{
+    syslogfmt::TokenBucket b(50, 100);
+    int64_t t = 1000000;
+    // A burst of 100 passes, the 101st does not.
+    int ok = 0;
+    for (int i = 0; i < 150; i++) {
+        ok += b.take(t) ? 1 : 0;
+    }
+    CHECK(ok == 100);
+    // 20 ms later: one more token (50/s).
+    t += 20000;
+    CHECK(b.take(t));
+    CHECK(!b.take(t));
+    // Many small steps do not lose time to rounding: 1 s in 1 ms steps gives 50 tokens.
+    ok = 0;
+    for (int i = 0; i < 1000; i++) {
+        t += 1000;
+        ok += b.take(t) ? 1 : 0;
+        while (b.take(t)) {
+            ok++;
+        }
+    }
+    CHECK(ok == 50);
+    // A long pause refills only up to the burst.
+    t += 3600LL * 1000000;
+    ok = 0;
+    for (int i = 0; i < 300; i++) {
+        ok += b.take(t) ? 1 : 0;
+    }
+    CHECK(ok == 100);
+    // Sustained 1000 lines/s for 10 s: about 50/s get through.
+    ok = 0;
+    for (int i = 0; i < 10000; i++) {
+        t += 1000;
+        ok += b.take(t) ? 1 : 0;
+    }
+    CHECK(ok >= 499 && ok <= 501);
+    // Time going backwards does not add tokens or crash.
+    CHECK(!b.take(t - 5000000));
+}
+
 int main()
 {
     setenv("TZ", "UTC", 1);
@@ -370,6 +601,10 @@ int main()
     test_text_line();
     test_config();
     test_ring();
+    test_seq();
+    test_cursor();
+    test_replay();
+    test_rate_limit();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

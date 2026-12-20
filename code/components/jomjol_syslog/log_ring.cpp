@@ -9,7 +9,7 @@
  *   i64 uptime_ms | tag bytes | msg bytes
  * Records may wrap around the end of the buffer. */
 
-bool LogRing::init(uint8_t *buf, size_t cap)
+bool LogRing::init(uint8_t *buf, size_t cap, uint32_t first_seq)
 {
     if (buf == nullptr || cap < kMaxRecord || cap > 0x7FFFFFFF) {
         return false;
@@ -18,6 +18,7 @@ bool LogRing::init(uint8_t *buf, size_t cap)
     cap_ = cap;
     head_ = tail_ = used_ = 0;
     count_ = 0;
+    next_seq_ = first_seq;
     return true;
 }
 
@@ -105,6 +106,33 @@ uint32_t LogRing::append(uint8_t level, bool time_valid, int64_t unix_ms, int64_
     return seq;
 }
 
+uint8_t LogRing::level_at(size_t pos) const
+{
+    uint8_t level;
+    get((pos + 2) % cap_, &level, 1);
+    return level;
+}
+
+LogRing::Cursor LogRing::seek(uint32_t seq) const
+{
+    if (buf_ == nullptr || count_ == 0) {
+        return end();
+    }
+    uint32_t oldest = oldest_seq();
+    if (seq_before(seq, oldest)) {
+        return begin();
+    }
+    uint32_t idx = seq - oldest;
+    if (idx >= count_) {
+        return end();
+    }
+    size_t pos = tail_;
+    for (uint32_t i = 0; i < idx; i++) {
+        pos = (pos + record_len_at(pos)) % cap_;
+    }
+    return Cursor{pos, seq};
+}
+
 bool LogRing::read(uint32_t seq, LogRecord *rec, char *text, size_t text_cap) const
 {
     if (buf_ == nullptr || count_ == 0) {
@@ -114,23 +142,67 @@ bool LogRing::read(uint32_t seq, LogRecord *rec, char *text, size_t text_cap) co
     if (idx >= count_) {
         return false;
     }
-    size_t pos = tail_;
-    for (uint32_t i = 0; i < idx; i++) {
-        pos = (pos + record_len_at(pos)) % cap_;
-    }
-
-    return decode(pos, rec, text, text_cap);
+    Cursor c = seek(seq);
+    return decode(c.pos, rec, text, text_cap);
 }
 
 bool LogRing::next(Cursor *c, LogRecord *rec, char *text, size_t text_cap) const
 {
-    if (buf_ == nullptr || c->idx >= count_) {
+    if (buf_ == nullptr || count_ == 0) {
+        *c = end();
+        return false;
+    }
+    if (c->seq == next_seq_) {
+        return false;
+    }
+    if (seq_before(c->seq, oldest_seq())) {
+        *c = begin();  /* the record was evicted: continue at the oldest one */
+    }
+    else if (c->seq - oldest_seq() >= count_) {
+        *c = end();  /* not a cursor of this ring (or stale by 2^31 records) */
         return false;
     }
     size_t pos = c->pos;
     c->pos = (pos + record_len_at(pos)) % cap_;
-    c->idx++;
+    c->seq++;
     return decode(pos, rec, text, text_cap);
+}
+
+LogRing::Cursor LogRing::replay_start(uint32_t from, uint32_t max_lines, uint8_t max_level,
+                                      uint32_t *eligible, uint32_t *skipped) const
+{
+    *eligible = 0;
+    *skipped = 0;
+    if (buf_ == nullptr || count_ == 0) {
+        return end();
+    }
+    if (seq_before(from, oldest_seq()) || seq_before(next_seq_, from)) {
+        from = oldest_seq();
+    }
+    Cursor start = seek(from);
+
+    uint32_t n = 0;
+    size_t pos = start.pos;
+    for (uint32_t s = start.seq; s != next_seq_; s++) {
+        if (level_at(pos) <= max_level) {
+            n++;
+        }
+        pos = (pos + record_len_at(pos)) % cap_;
+    }
+    *eligible = n;
+    if (n <= max_lines) {
+        return start;
+    }
+    uint32_t skip = n - max_lines;
+    *skipped = skip;
+    while (skip > 0) {
+        if (level_at(start.pos) <= max_level) {
+            skip--;
+        }
+        start.pos = (start.pos + record_len_at(start.pos)) % cap_;
+        start.seq++;
+    }
+    return start;
 }
 
 bool LogRing::decode(size_t pos, LogRecord *rec, char *text, size_t text_cap) const

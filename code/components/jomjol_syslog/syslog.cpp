@@ -22,6 +22,7 @@
 
 #include "basic_auth.h"
 #include "log_ring.h"
+#include "rate_limit.h"
 #include "syslog_format.h"
 
 /* Note: nothing in this file may call LogFile (ClassLogFile calls us). Use ESP_LOGx only. */
@@ -36,8 +37,10 @@ constexpr int64_t kTimeWaitUs = 60LL * 1000000;              /* send without tim
 constexpr TickType_t kLockTimeoutLog = pdMS_TO_TICKS(10);
 constexpr TickType_t kLockTimeoutReader = pdMS_TO_TICKS(200);
 constexpr uint32_t kTaskStack = 4096;
-constexpr int kBurst = 32;  /* packets per burst before yielding */
+constexpr int kBurst = 32;  /* records handled per burst before yielding */
 constexpr size_t kTextCap = LogRing::kMaxTag + LogRing::kMaxMsg;
+constexpr int kInitWaitSteps = 100;                    /* x 10 ms: wait up to 1 s for init */
+constexpr TickType_t kInitWaitStep = pdMS_TO_TICKS(10);
 
 enum InitState { kUninit = 0, kIniting = 1, kReady = 2, kFailed = 3 };
 
@@ -47,8 +50,11 @@ SemaphoreHandle_t s_mutex = nullptr;
 LogRing s_ring;
 TaskHandle_t s_task = nullptr;
 
-/* Read without the lock on the hot path. */
-std::atomic<uint8_t> s_level{SYSLOG_DEFAULT_LEVEL};
+/* Read without the lock on the hot path: lines up to this level go into the ring. It is
+ * max(s_cfg.level, s_file_level), so the RAM log (/api/v1/log/recent) holds what the log file
+ * would, even with syslog disabled. The sender filters by s_cfg.level. */
+std::atomic<uint8_t> s_ring_level{SYSLOG_DEFAULT_LEVEL};
+std::atomic<uint8_t> s_file_level{3};  /* ESP_LOG_INFO, ClassLogFile's default */
 
 /* Protected by s_mutex. */
 syslog_config_t s_cfg;
@@ -62,14 +68,10 @@ std::atomic<uint32_t> s_sent{0};
 std::atomic<uint32_t> s_replayed{0};
 std::atomic<uint32_t> s_not_replayed{0};
 std::atomic<uint32_t> s_dropped{0};
+std::atomic<uint32_t> s_rate_limited{0};
 std::atomic<uint32_t> s_busy{0};
 std::atomic<uint32_t> s_send_errors{0};
 std::atomic<uint32_t> s_resolve_errors{0};
-
-inline bool seq_before(uint32_t a, uint32_t b)
-{
-    return (int32_t)(a - b) < 0;
-}
 
 void *alloc_prefer_psram(size_t n)
 {
@@ -115,6 +117,18 @@ bool record_time(const LogRecord &rec, int64_t *unix_ms)
 
 void sender_task(void *arg);
 
+uint8_t clamp_level(int level)
+{
+    return (uint8_t)(level < 1 ? 1 : level > 5 ? 5 : level);
+}
+
+void update_ring_level(uint8_t cfg_level)
+{
+    uint8_t f = s_file_level.load();
+    s_ring_level.store(cfg_level > f ? cfg_level : f);
+}
+
+/* Initialise if nobody has; never waits. Returns false while another task is initialising. */
 bool ensure_init()
 {
     int st = s_init.load(std::memory_order_acquire);
@@ -147,6 +161,23 @@ bool ensure_init()
     }
     s_init.store(kReady, std::memory_order_release);
     return true;
+}
+
+/* Like ensure_init(), but waits (up to about a second) while another task is initialising, so
+ * a configuration is not silently lost. */
+bool wait_ready()
+{
+    for (int i = 0; i < kInitWaitSteps; i++) {
+        if (ensure_init()) {
+            return true;
+        }
+        if (s_init.load(std::memory_order_acquire) == kFailed) {
+            return false;
+        }
+        vTaskDelay(kInitWaitStep);
+    }
+    ESP_LOGE(TAG, "Timed out waiting for the syslog init");
+    return false;
 }
 
 bool network_up(char *hostname, size_t cap)
@@ -205,6 +236,11 @@ void go_offline(uint32_t next_send)
     xSemaphoreGive(s_mutex);
 }
 
+bool sending_wanted(const syslog_config_t &cfg)
+{
+    return cfg.enabled && cfg.host[0] != '\0';
+}
+
 void sender_task(void *arg)
 {
     (void)arg;
@@ -221,13 +257,15 @@ void sender_task(void *arg)
     int64_t next_resolve_us = 0;
     int64_t net_up_since_us = -1;
     bool live = false;
-    uint32_t next_send = 0;
+    LogRing::Cursor cur = {0, 0};  /* next record to send, valid while live */
     uint32_t replay_end = 0;
+    syslogfmt::TokenBucket bucket(SYSLOG_RATE_PER_S, SYSLOG_RATE_BURST);
 
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
 
         bool changed = false;
+        bool was_wanted = sending_wanted(cfg);
         xSemaphoreTake(s_mutex, portMAX_DELAY);
         if (s_cfg_changed) {
             cfg = s_cfg;
@@ -238,8 +276,14 @@ void sender_task(void *arg)
 
         if (changed) {
             if (live) {
-                go_offline(next_send);
+                go_offline(cur.seq);
                 live = false;
+            }
+            if (was_wanted && !sending_wanted(cfg)) {
+                /* Switched off: lines logged from now on are not owed to the server. */
+                xSemaphoreTake(s_mutex, portMAX_DELAY);
+                s_unsent_from = s_ring.next_seq();
+                xSemaphoreGive(s_mutex);
             }
             resolved = false;
             next_resolve_us = 0;
@@ -261,9 +305,9 @@ void sender_task(void *arg)
             net_up_since_us = now;
         }
 
-        if (!cfg.enabled || cfg.host[0] == '\0' || !net) {
+        if (!sending_wanted(cfg) || !net) {
             if (live) {
-                go_offline(next_send);
+                go_offline(cur.seq);
                 live = false;
             }
             continue;
@@ -282,7 +326,7 @@ void sender_task(void *arg)
                 if (!resolved) {
                     ESP_LOGW(TAG, "Cannot resolve %s", cfg.host);
                     if (live) {
-                        go_offline(next_send);
+                        go_offline(cur.seq);
                         live = false;
                     }
                     continue;
@@ -307,28 +351,20 @@ void sender_task(void *arg)
             if (!time_ok && now - net_up_since_us < kTimeWaitUs) {
                 continue;  /* wait a little for SNTP so lines carry a timestamp */
             }
+            uint32_t eligible = 0;
+            uint32_t skipped = 0;
             xSemaphoreTake(s_mutex, portMAX_DELAY);
             s_live = true;
-            uint32_t boundary = s_ring.next_seq();
-            uint32_t oldest = s_ring.oldest_seq();
-            uint32_t from = s_unsent_from;
+            /* One walk over the ring, only here; while live the cursor follows the ring. */
+            cur = s_ring.replay_start(s_unsent_from, SYSLOG_REPLAY_LINES, cfg.level, &eligible,
+                                      &skipped);
+            replay_end = s_ring.next_seq();
             xSemaphoreGive(s_mutex);
 
-            uint32_t start = from;
-            if (boundary - start > SYSLOG_REPLAY_LINES && seq_before(start, boundary)) {
-                start = boundary - SYSLOG_REPLAY_LINES;
-            }
-            if (seq_before(start, oldest)) {
-                start = oldest;
-            }
-            if (seq_before(from, start)) {
-                s_not_replayed += start - from;
-            }
-            next_send = start;
-            replay_end = boundary;
+            s_not_replayed += skipped;
             live = true;
             ESP_LOGI(TAG, "Sending to %s:%u, replaying %u line(s)", cfg.host, cfg.port,
-                     (unsigned)(boundary - start));
+                     (unsigned)(eligible - skipped));
         }
 
         int burst = 0;
@@ -337,20 +373,24 @@ void sender_task(void *arg)
             bool have = false;
             xSemaphoreTake(s_mutex, portMAX_DELAY);
             uint32_t oldest = s_ring.oldest_seq();
-            if (seq_before(next_send, oldest)) {
-                s_dropped += oldest - next_send;
-                next_send = oldest;
+            if (seq_before(cur.seq, oldest)) {
+                s_dropped += oldest - cur.seq;  /* overwritten before we got to them */
             }
-            if (next_send != s_ring.next_seq()) {
-                have = s_ring.read(next_send, &rec, text, sizeof(text));
-            }
-            bool more = next_send != s_ring.next_seq();
+            have = s_ring.next(&cur, &rec, text, sizeof(text));  /* moves past evicted ones */
             xSemaphoreGive(s_mutex);
-            if (!more) {
+            if (!have) {
                 break;
             }
-            next_send++;
-            if (!have) {
+            if (++burst >= kBurst) {
+                burst = 0;
+                vTaskDelay(1);  /* let other tasks (and the logging ones) run */
+            }
+            if (rec.level > cfg.level) {
+                continue;  /* kept in the ring for the log file level only */
+            }
+            if (!bucket.take(esp_timer_get_time())) {
+                s_rate_limited++;
+                s_dropped++;
                 continue;
             }
 
@@ -376,10 +416,6 @@ void sender_task(void *arg)
                 if (line.replayed) {
                     s_replayed++;
                 }
-            }
-            if (++burst >= kBurst) {
-                burst = 0;
-                vTaskDelay(1);
             }
         }
     }
@@ -470,11 +506,53 @@ esp_err_t recent_handler(httpd_req_t *req)
     return err;
 }
 
+esp_err_t stats_handler(httpd_req_t *req)
+{
+    syslog_stats_t st;
+    syslog_get_stats(&st);
+    syslog_config_t cfg;
+    syslog_get_config(&cfg);
+
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"enabled\":%s,\"live\":%s,\"level\":%u,\"ring_level\":%u,"
+             "\"lines\":%u,\"sent\":%u,\"replayed\":%u,\"not_replayed\":%u,"
+             "\"dropped\":%u,\"rate_limited\":%u,\"busy\":%u,\"send_errors\":%u,"
+             "\"resolve_errors\":%u,\"ring_count\":%u,\"ring_used\":%u,"
+             "\"ring_bytes\":%u,\"rate_per_s\":%u,\"rate_burst\":%u}",
+             cfg.enabled ? "true" : "false", st.live ? "true" : "false", (unsigned)cfg.level,
+             (unsigned)st.ring_level, (unsigned)st.lines, (unsigned)st.sent,
+             (unsigned)st.replayed, (unsigned)st.not_replayed, (unsigned)st.dropped,
+             (unsigned)st.rate_limited, (unsigned)st.busy, (unsigned)st.send_errors,
+             (unsigned)st.resolve_errors, (unsigned)st.ring_count, (unsigned)st.ring_used,
+             (unsigned)SYSLOG_RING_BYTES, (unsigned)SYSLOG_RATE_PER_S,
+             (unsigned)SYSLOG_RATE_BURST);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
+}
+
 }  // namespace
+
+extern "C" bool syslog_init(void)
+{
+    return wait_ready();
+}
+
+extern "C" void syslog_set_file_level(int level)
+{
+    s_file_level.store(clamp_level(level));
+    if (!wait_ready()) {
+        return;
+    }
+    xSemaphoreTake(s_mutex, portMAX_DELAY);
+    update_ring_level(s_cfg.level);  /* under the lock, so it cannot race syslog_configure() */
+    xSemaphoreGive(s_mutex);
+}
 
 extern "C" void syslog_configure(const syslog_config_t *cfg)
 {
-    if (cfg == nullptr || !ensure_init()) {
+    if (cfg == nullptr || !wait_ready()) {
         return;
     }
     syslog_config_t c = *cfg;
@@ -503,8 +581,8 @@ extern "C" void syslog_configure(const syslog_config_t *cfg)
         s_cfg = c;
         s_cfg_changed = true;
     }
+    update_ring_level(c.level);
     xSemaphoreGive(s_mutex);
-    s_level.store(c.level);
     if (!same && s_task != nullptr) {
         xTaskNotifyGive(s_task);
     }
@@ -515,7 +593,7 @@ extern "C" void syslog_get_config(syslog_config_t *out)
     if (out == nullptr) {
         return;
     }
-    if (!ensure_init()) {
+    if (!wait_ready()) {
         syslog_config_defaults(out);
         return;
     }
@@ -529,10 +607,11 @@ extern "C" void syslog_log(int level, const char *tag, const char *message)
     if (level < 1 || message == nullptr) {
         return;
     }
-    if (level > s_level.load(std::memory_order_relaxed)) {
+    if (level > s_ring_level.load(std::memory_order_relaxed)) {
         return;
     }
     if (!ensure_init()) {
+        s_busy++;  /* another task is initialising (syslog_init() not called early enough) */
         return;
     }
     bool valid;
@@ -615,9 +694,13 @@ extern "C" void syslog_get_stats(syslog_stats_t *out)
     out->busy = s_busy.load();
     out->send_errors = s_send_errors.load();
     out->resolve_errors = s_resolve_errors.load();
+    out->rate_limited = s_rate_limited.load();
+    out->ring_level = s_ring_level.load();
     if (ensure_init()) {
         xSemaphoreTake(s_mutex, portMAX_DELAY);
         out->live = s_live;
+        out->ring_count = s_ring.count();
+        out->ring_used = (uint32_t)s_ring.used();
         xSemaphoreGive(s_mutex);
     }
 }
@@ -631,5 +714,14 @@ extern "C" void register_syslog_uri(httpd_handle_t server)
     uri.user_ctx = nullptr;
     if (httpd_register_uri_handler(server, &uri) != ESP_OK) {
         ESP_LOGE(TAG, "Cannot register /api/v1/log/recent (raise max_uri_handlers?)");
+    }
+
+    httpd_uri_t stats = {};
+    stats.uri = "/api/v1/log/stats";
+    stats.method = HTTP_GET;
+    stats.handler = APPLY_BASIC_AUTH_FILTER(stats_handler);
+    stats.user_ctx = nullptr;
+    if (httpd_register_uri_handler(server, &stats) != ESP_OK) {
+        ESP_LOGE(TAG, "Cannot register /api/v1/log/stats (raise max_uri_handlers?)");
     }
 }

@@ -107,6 +107,7 @@ void ClassLogFile::setLogLevel(esp_log_level_t _logLevel)
 
     // set new log level
     loglevel = _logLevel;
+    syslog_set_file_level(_logLevel); // fork (jomjol_syslog): RAM log ring keeps this level too
 
     /*
     LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Test");

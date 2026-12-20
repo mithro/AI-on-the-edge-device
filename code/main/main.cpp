@@ -182,6 +182,10 @@ static void Init_Syslog_From_Config(void)
         if (splitted.empty()) {
             continue;
         }
+        if (splitted.size() > 2) { // ZerlegeZeile splits on spaces too: "Host = my host"
+            ESP_LOGW(TAG, "[Syslog] %s ignored: value must not contain spaces", splitted[0].c_str());
+            continue;
+        }
         std::string value = splitted.size() > 1 ? splitted[1] : "";
         char err[96];
         if (syslog_config_set(&cfg, splitted[0].c_str(), value.c_str(), err, sizeof(err)) == SYSLOG_CFG_INVALID) {
@@ -215,6 +219,9 @@ extern "C" void app_main(void)
     // Highlight start of app_main 
     // ********************************************
     ESP_LOGI(TAG, "\n\n\n\n================ Start app_main =================");
+
+    // RAM log ring + syslog sender, before anything logs through LogFile (fork: jomjol_syslog)
+    syslog_init();
  
     // Init NVS, settings partition and SD card
     // A missing card or partition no longer aborts here: it is flagged like the other init
