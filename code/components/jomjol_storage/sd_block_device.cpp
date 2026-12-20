@@ -1,0 +1,59 @@
+#include "sd_block_device.h"
+
+#include "esp_log.h"
+
+static const char *TAG = "SD_BLKDEV";
+
+bool SdPartitionBlockDevice::read(uint32_t lba, void *buf, uint32_t count)
+{
+    esp_err_t err = sd_partitions_raw_read(part_, lba, buf, count);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "read part %d lba %lu x%lu failed (0x%x)", (int)part_ + 1, (unsigned long)lba,
+                 (unsigned long)count, err);
+    }
+    return err == ESP_OK;
+}
+
+bool SdPartitionBlockDevice::write(uint32_t lba, const void *buf, uint32_t count)
+{
+    esp_err_t err = sd_partitions_raw_write(part_, lba, buf, count);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "write part %d lba %lu x%lu failed (0x%x)", (int)part_ + 1, (unsigned long)lba,
+                 (unsigned long)count, err);
+    }
+    return err == ESP_OK;
+}
+
+SdPartitionBlockDevice *sd_block_device(storage_part_t part)
+{
+    static SdPartitionBlockDevice devs[STORAGE_PART_COUNT] = {
+        SdPartitionBlockDevice(STORAGE_PART_RO),
+        SdPartitionBlockDevice(STORAGE_PART_LOG),
+        SdPartitionBlockDevice(STORAGE_PART_IMG),
+    };
+    if ((unsigned)part >= (unsigned)STORAGE_PART_COUNT) {
+        return nullptr;
+    }
+    return &devs[part];
+}
+
+bool SdExtentResolver::resolve(const std::string &path, Extent &out)
+{
+    storage_part_t part;
+    uint32_t first = 0, count = 0;
+    esp_err_t err = sd_partitions_file_extent(path.c_str(), &part, &first, &count);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "no extent for %s (0x%x)", path.c_str(), err);
+        return false;
+    }
+    out.dev = sd_block_device(part);
+    out.first_lba = first;
+    out.sector_count = count;
+    return out.dev != nullptr;
+}
+
+SdExtentResolver *sd_extent_resolver(void)
+{
+    static SdExtentResolver resolver;
+    return &resolver;
+}

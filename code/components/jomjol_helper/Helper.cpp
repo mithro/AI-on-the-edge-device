@@ -32,6 +32,7 @@ extern "C"
 
 #include "esp_vfs_fat.h"
 #include "../sdmmc_common.h"
+#include "sd_partitions.h"
 
 static const char *TAG = "HELPER";
 
@@ -92,46 +93,32 @@ size_t getInternalESPHeapSize()
 	return heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
 }
 
+// Sizes of card partition 2 (the writable /sdcard text partition), in MB.
+// "0" when the partition is not mounted (upstream dereferenced an unset FATFS pointer then).
 string getSDCardPartitionSize()
 {
-	FATFS *fs;
-	uint32_t fre_clust, tot_sect;
-
-	/* Get volume information and free clusters of drive 0 */
-	f_getfree("0:", (DWORD *)&fre_clust, &fs);
-	tot_sect = ((fs->n_fatent - 2) * fs->csize) / 1024 / (1024 / SDCardCsd.sector_size); // corrected by SD Card sector size (usually 512 bytes) and convert to MB
-
-	// ESP_LOGD(TAG, "%d MB total drive space (Sector size [bytes]: %d)", (int)tot_sect, (int)fs->ssize);
-
-	return std::to_string(tot_sect);
+	uint64_t total = 0;
+	if (sd_partitions_fs_info(STORAGE_PART_LOG, &total, NULL, NULL) != ESP_OK)
+		return "0";
+	return std::to_string(total / 1024 / 1024);
 }
 
 string getSDCardFreePartitionSpace()
 {
-	FATFS *fs;
-	uint32_t fre_clust, fre_sect;
-
-	/* Get volume information and free clusters of drive 0 */
-	f_getfree("0:", (DWORD *)&fre_clust, &fs);
-	fre_sect = (fre_clust * fs->csize) / 1024 / (1024 / SDCardCsd.sector_size); // corrected by SD Card sector size (usually 512 bytes) and convert to MB
-
-	// ESP_LOGD(TAG, "%d MB free drive space (Sector size [bytes]: %d)", (int)fre_sect, (int)fs->ssize);
-
-	return std::to_string(fre_sect);
+	uint64_t free_bytes = 0;
+	if (sd_partitions_fs_info(STORAGE_PART_LOG, NULL, &free_bytes, NULL) != ESP_OK)
+		return "0";
+	return std::to_string(free_bytes / 1024 / 1024);
 }
 
+// Cluster (allocation unit) size of partition 2 in bytes. Upstream returned the FatFS sector
+// size here (fs->ssize, which no longer exists with CONFIG_FATFS_SECTOR_512).
 string getSDCardPartitionAllocationSize()
 {
-	FATFS *fs;
-	uint32_t fre_clust, allocation_size;
-
-	/* Get volume information and free clusters of drive 0 */
-	f_getfree("0:", (DWORD *)&fre_clust, &fs);
-	allocation_size = fs->ssize;
-
-	// ESP_LOGD(TAG, "SD Card Partition Allocation Size: %d bytes", allocation_size);
-
-	return std::to_string(allocation_size);
+	uint32_t cluster = 0;
+	if (sd_partitions_fs_info(STORAGE_PART_LOG, NULL, NULL, &cluster) != ESP_OK)
+		return "0";
+	return std::to_string(cluster);
 }
 
 void SaveSDCardInfo(sdmmc_card_t *card)

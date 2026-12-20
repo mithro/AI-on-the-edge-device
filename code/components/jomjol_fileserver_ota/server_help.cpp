@@ -18,6 +18,8 @@ extern "C" {
 #include "esp_log.h"
 #include "Helper.h"
 #include "esp_http_server.h"
+#include "sd_partitions.h"
+#include "storage_paths.h"
 #include "../../include/defines.h"
 
 static const char *TAG = "SERVER HELP";
@@ -74,7 +76,7 @@ esp_err_t send_file(httpd_req_t *req, std::string filename)
         endsWith(filename, ".gif") ||
         // endsWith(filename, ".zip") ||
         endsWith(filename, ".gz"))	{
-        if (filename == "/sdcard/html/setup.html") {
+        if (filename == STORAGE_HTML_DIR "/setup.html") {
             httpd_resp_set_hdr(req, "Clear-Site-Data", "\"*\"");
             set_content_type_from_file(req, filename.c_str());
         }
@@ -199,4 +201,54 @@ esp_err_t set_content_type_from_file(httpd_req_t *req, const char *filename)
     /* This is a limited set only */
     /* For any other type always set as plain text */
     return httpd_resp_set_type(req, "text/plain");
+}
+
+
+static const char STORAGE_PAGE_HEAD[] =
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+    "<title>AI on the Edge: storage unavailable</title></head>"
+    "<body style=\"font-family: arial, sans-serif\"><h1>AI on the Edge Device</h1>"
+    "<p><b>The web pages are not available because SD card storage is missing.</b></p><ul>";
+
+static const char STORAGE_PAGE_TAIL[] =
+    "</ul><p>The camera and the API still work:</p><ul>"
+    "<li><a href=\"/sysinfo\">/sysinfo</a> (system information)</li>"
+    "<li><a href=\"/capture\">/capture</a> (camera image, no card needed)</li>"
+    "<li><a href=\"/json\">/json</a> (last reading)</li>"
+    "<li><a href=\"/api/v1/storage\">/api/v1/storage</a> (card and partition state)</li>"
+    "</ul><p>Prepare or replace the card on a PC with tools/sdcard, then "
+    "<a href=\"/reboot\">reboot</a>.</p></body></html>";
+
+esp_err_t send_storage_unavailable_page(httpd_req_t *req)
+{
+    static const char *const names[STORAGE_PART_COUNT] = {
+        "Partition 1 (read only: web pages, models)",
+        "Partition 2 (logs and text)",
+        "Partition 3 (images)",
+    };
+
+    std::string items;
+    if (!sd_partitions_card_present()) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "<li>No SD card found (error 0x%x)</li>", (unsigned)sd_partitions_init_error());
+        items += buf;
+    }
+    else {
+        for (int i = 0; i < STORAGE_PART_COUNT; i++) {
+            storage_part_t part = (storage_part_t)i;
+            const storage_part_info_t *info = sd_partitions_info(part);
+            const char *state = sd_partitions_is_mounted(part) ? "mounted" :
+                                (info && info->present ? "present but not mounted" : "missing");
+            items += std::string("<li>") + names[i] + " at " + sd_partitions_mount_point(part) + ": " + state + "</li>";
+        }
+    }
+
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_sendstr_chunk(req, STORAGE_PAGE_HEAD);
+    httpd_resp_sendstr_chunk(req, items.c_str());
+    httpd_resp_sendstr_chunk(req, STORAGE_PAGE_TAIL);
+    return httpd_resp_sendstr_chunk(req, NULL);
 }

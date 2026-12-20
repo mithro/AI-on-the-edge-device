@@ -14,4 +14,8 @@ esp_err_t send_file(httpd_req_t *req, std::string filename);
 
 esp_err_t set_content_type_from_file(httpd_req_t *req, const char *filename);
 
+// Built-in page (in flash) served instead of the web pages when card partitions are
+// missing. Names the missing partitions and links to the API endpoints. HTTP 503.
+esp_err_t send_storage_unavailable_page(httpd_req_t *req);
+
 #endif //SERVERHELP_H

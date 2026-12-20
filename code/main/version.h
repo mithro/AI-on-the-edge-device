@@ -14,6 +14,7 @@ extern "C"
 #include <string>
 #include <string.h>
 #include "Helper.h"
+#include "storage_paths.h"
 #include <fstream>
 #include <algorithm>
 
@@ -55,7 +56,7 @@ std::string getFwVersion(void) {
 std::string getHTMLversion(void){
     char buf[100]="?\0";
     FILE* pFile;
-    string fn = FormatFileName("/sdcard/html/version.txt");
+    string fn = FormatFileName(STORAGE_HTML_DIR "/version.txt");
     pFile = fopen(fn.c_str(), "r");
 
     if (pFile == NULL)
@@ -73,7 +74,7 @@ std::string getHTMLversion(void){
 std::string getHTMLcommit(void){
     char buf[100]="?\0";
     FILE* pFile;
-    string fn = FormatFileName("/sdcard/html/version.txt");
+    string fn = FormatFileName(STORAGE_HTML_DIR "/version.txt");
     pFile = fopen(fn.c_str(), "r");
 
     if (pFile == NULL)

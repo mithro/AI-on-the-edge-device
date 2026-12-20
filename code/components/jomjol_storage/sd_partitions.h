@@ -36,3 +36,19 @@ esp_err_t sd_partitions_raw_write(storage_part_t part, uint32_t lba, const void 
 // (lba relative to the partition start). Fails if the file is fragmented.
 esp_err_t sd_partitions_file_extent(const char *vfs_path, storage_part_t *part,
                                     uint32_t *first_lba, uint32_t *sector_count);
+
+// ---- Additions by WP-B (helpers used by the web server, sdcard_check and Helper) ----
+
+// Error from the last sd_partitions_init() card init (ESP_OK if the card answered).
+esp_err_t sd_partitions_init_error(void);
+// Ask the card for its status (CMD13). ESP_OK if it answers.
+esp_err_t sd_partitions_card_status(void);
+// VFS mount point of a card partition (STORAGE_RO_MOUNT etc.).
+const char *sd_partitions_mount_point(storage_part_t part);
+// Which card partition a VFS path belongs to (longest matching mount point, the same rule
+// ESP-IDF's VFS uses). Returns false for paths that are not on the card, e.g. the
+// settings LittleFS at STORAGE_SETTINGS_MOUNT.
+bool sd_partitions_path_part(const char *vfs_path, storage_part_t *part);
+// FatFS size information of a mounted partition (f_getfree; may scan the FAT once).
+esp_err_t sd_partitions_fs_info(storage_part_t part, uint64_t *total_bytes, uint64_t *free_bytes,
+                                uint32_t *cluster_bytes);

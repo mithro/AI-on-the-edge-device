@@ -43,12 +43,19 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 #include "Helper.h"
 #include "statusled.h"
 #include "basic_auth.h"
+#include "storage_paths.h"
 #include "../../include/defines.h"
 
 /*an ota data write buffer ready to write to the flash*/
 static char ota_write_data[SERVER_OTA_SCRATCH_BUFSIZE + 1] = { 0 };
 
 static const char *TAG = "OTA";
+
+// Web pages live on the write-protected card partition 1 (STORAGE_HTML_DIR); they are
+// never changed from the device.
+static const char *const OTA_HTML_READONLY_MSG =
+    "Update failed - web pages are on the read-only card partition; "
+    "update them on a PC with tools/sdcard. Firmware-only updates (.bin) still work.";
 
 esp_err_t handler_reboot(httpd_req_t *req);
 static bool ota_update_task(std::string fn);
@@ -78,37 +85,10 @@ void task_do_Update_ZIP(void *pvParameter)
 
     if (filetype == "ZIP")
     {
-        std::string in, outHtml, outHtmlTmp, outHtmlOld, outbin, zw, retfirmware;
-
-        outHtml = "/sdcard/html";
-        outHtmlTmp = "/sdcard/html_tmp";
-        outHtmlOld = "/sdcard/html_old";
-        outbin = "/sdcard/firmware";
-
-        /* Remove the old and tmp html folder in case they still exist */
-        removeFolder(outHtmlTmp.c_str(), TAG);
-        removeFolder(outHtmlOld.c_str(), TAG);
-
-        /* Extract the ZIP file. The content of the html folder gets extracted to the temporar folder html-temp. */
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Extracting ZIP file " + _file_name_update + "...");
-        retfirmware = unzip_new(_file_name_update, outHtmlTmp+"/", outHtml+"/", outbin+"/", "/sdcard/", initial_setup);
-    	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Files unzipped.");
-
-        /* ZIP file got extracted, replace the old html folder with the new one */
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Renaming folder " + outHtml + " to " + outHtmlOld + "...");
-        RenameFolder(outHtml, outHtmlOld);
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Renaming folder " + outHtmlTmp + " to " + outHtml + "...");
-        RenameFolder(outHtmlTmp, outHtml);
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Deleting folder " + outHtmlOld + "...");
-        removeFolder(outHtmlOld.c_str(), TAG);
-
-        if (retfirmware.length() > 0)
-        {
-            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Found firmware.bin");
-            ota_update_task(retfirmware);
-        }
-
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Trigger reboot due to firmware update");
+        // Upstream unzipped html into /sdcard/html_tmp and renamed it over /sdcard/html.
+        // The web pages are now on the read-only card partition 1, so ZIP updates are refused.
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(OTA_HTML_READONLY_MSG) + " Ignoring " + _file_name_update);
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Trigger reboot (update.txt already removed, no loop)");
         doRebootOTA();
     } else if (filetype == "BIN")
     {
@@ -463,11 +443,26 @@ esp_err_t handler_ota_update(httpd_req_t *req)
         }
 
 
-        if ((filetype == "ZIP") || (filetype == "BIN"))
+        if (filetype == "ZIP")
+        {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, OTA_HTML_READONLY_MSG);
+            httpd_resp_sendstr_chunk(req, OTA_HTML_READONLY_MSG);
+            httpd_resp_sendstr_chunk(req, NULL);
+            return ESP_OK;
+        }
+
+        if (filetype == "BIN")
         {
            	FILE *pfile;
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Update for reboot");
             pfile = fopen("/sdcard/update.txt", "w");
+            if (pfile == NULL) {
+                std::string zw = "Update failed - cannot write /sdcard/update.txt (card partition 2 not available)";
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, zw);
+                httpd_resp_sendstr_chunk(req, zw.c_str());
+                httpd_resp_sendstr_chunk(req, NULL);
+                return ESP_OK;
+            }
             fwrite(fn.c_str(), fn.length(), 1, pfile);
             fclose(pfile);
 
@@ -516,18 +511,11 @@ esp_err_t handler_ota_update(httpd_req_t *req)
     if (_task.compare("unziphtml") == 0)
     {
         ESP_LOGD(TAG, "Task unziphtml");
-        std::string in, out, zw;
-
-        in = "/sdcard/firmware/html.zip";
-        out = "/sdcard/html";
-
-        delete_all_in_directory(out);
-
-        unzip(in, out+"/");
-        zw = "Web Interface Update Successfull!\nNo reboot necessary";
-        httpd_resp_send(req, zw.c_str(), strlen(zw.c_str()));
-        httpd_resp_sendstr_chunk(req, NULL);  
-        return ESP_OK;        
+        // Upstream emptied /sdcard/html and unzipped /sdcard/firmware/html.zip into it.
+        // The web pages are on the read-only card partition 1 now: refuse.
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, OTA_HTML_READONLY_MSG);
+        httpd_resp_send(req, OTA_HTML_READONLY_MSG, strlen(OTA_HTML_READONLY_MSG));
+        return ESP_OK;
     }
 
     if (_file_del)
@@ -603,9 +591,11 @@ void task_reboot(void *DeleteMainFlow)
 {
     // write a reboot, to identify a reboot by purpouse
     FILE* pfile = fopen("/sdcard/reboot.txt", "w");
-    std::string _s_zw= "reboot";
-    fwrite(_s_zw.c_str(), strlen(_s_zw.c_str()), 1, pfile);
-    fclose(pfile);
+    if (pfile != NULL) { // no card partition 2: skip the marker instead of crashing
+        std::string _s_zw= "reboot";
+        fwrite(_s_zw.c_str(), strlen(_s_zw.c_str()), 1, pfile);
+        fclose(pfile);
+    }
 
     vTaskDelay(3000 / portTICK_PERIOD_MS);
 

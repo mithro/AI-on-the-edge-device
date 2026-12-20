@@ -45,6 +45,7 @@ extern "C" {
 #include "Helper.h"
 #include "miniz.h"
 #include "basic_auth.h"
+#include "sd_partitions.h"
 
 static const char *TAG = "OTA FILE";
 
@@ -525,6 +526,13 @@ static esp_err_t download_get_handler(httpd_req_t *req)
         /* Respond with 414 Error */
         httpd_resp_send_err(req, HTTPD_414_URI_TOO_LONG, "Filename too long");
         return ESP_FAIL;
+    }
+
+    /* Card partition of this path not mounted (no card, missing partition): serve the
+     * built-in page instead of a bare 404, so a human sees what is wrong. */
+    storage_part_t part;
+    if (sd_partitions_path_part(filepath, &part) && !sd_partitions_is_mounted(part)) {
+        return send_storage_unavailable_page(req);
     }
 
     /* If name has trailing '/', respond with directory contents */
