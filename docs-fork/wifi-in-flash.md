@@ -13,7 +13,6 @@ ClassLogFile, or the html/file server handlers except where listed.
 ## Paths
 - WLAN_CONFIG_FILE           -> "/sdcard/config/wlan.ini"  (flash copy, master)
 - WLAN_CONFIG_FILE_CARD      -> "/sdcard/wlan.ini"         (card copy, import source)
-- WLAN_CONFIG_FILE_IMPORTED  -> "/sdcard/wlan.ini.imported"
 Until the sibling branch is merged, /sdcard/config is just the card's config folder,
 so the code must also work (and be testable) in that case.
 
