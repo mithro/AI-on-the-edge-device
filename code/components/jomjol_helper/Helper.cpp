@@ -463,14 +463,38 @@ bool DeleteFile(string filename)
 	return true;
 }
 
+/* True for files holding the WiFi / HTTP passwords: wlan.ini, wlan.ini.tmp, wlan.ini.imported, ... in any folder.
+ * Matches the base name case-insensitively and ignores leading spaces (FAT ignores them when opening a file).
+ * Also matches FAT 8.3 short names of these files (e.g. WLANIN~1.IMP), which FAT accepts when opening a file. */
+bool isWlanSecretFile(const char* path)
+{
+	if (path == NULL)
+		return false;
+
+	const char* base = path;
+	for (const char* p = path; *p != '\0'; p++) {
+		if ((*p == '/') || (*p == '\\'))
+			base = p + 1;
+	}
+	while (*base == ' ')
+		base++;
+
+	std::string name = toUpper(std::string(base));
+	if (name.compare(0, 8, "WLAN.INI") == 0)
+		return true;
+	if ((name.compare(0, 3, "WLA") == 0) && (name.find('~') != std::string::npos))	// FAT short name
+		return true;
+	return false;
+}
+
 bool CopyFile(string input, string output)
 {
 	input = FormatFileName(input);
 	output = FormatFileName(output);
 
-	if (toUpper(input).compare(WLAN_CONFIG_FILE) == 0)
+	if (isWlanSecretFile(input.c_str()) || isWlanSecretFile(output.c_str()))
 	{
-		ESP_LOGD(TAG, "wlan.ini kann nicht kopiert werden!");
+		ESP_LOGW(TAG, "CopyFile: wlan.ini must not be copied");
 		return false;
 	}
 
@@ -485,6 +509,12 @@ bool CopyFile(string input, string output)
 	}
 
 	FILE *fpTargetFile = fopen(output.c_str(), "wb");
+	if (!fpTargetFile)
+	{
+		ESP_LOGD(TAG, "File %s kann nicht erstellt werden!", output.c_str());
+		fclose(fpSourceFile);
+		return false;
+	}
 
 	// Code Section
 

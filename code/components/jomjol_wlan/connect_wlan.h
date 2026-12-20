@@ -6,11 +6,17 @@
 #include <string>
 
 int wifi_init_sta(void);
+
+/* True if the ESP-IDF WiFi driver has STA settings stored in NVS. Safe to call before wifi_init_sta() (app_main,
+ * CheckStartAPMode; needs nvs_flash_init done): it then initializes + deinitializes the WiFi driver once and caches
+ * the result. After wifi_init_sta() it returns what wifi_init_sta() read. Don't call it after wifi_init_softAP(). */
 bool WlanDriverStaConfigStored(void);
-std::string* getIPAddress();
-std::string* getSSID();
+
+/* Copies of the active settings (thread safe) */
+std::string getIPAddress();
+std::string getSSID();
 int get_WIFI_RSSI();
-std::string* getHostname();
+std::string getHostname();
 
 bool getWIFIisConnected();
 void WIFIDestroy();
