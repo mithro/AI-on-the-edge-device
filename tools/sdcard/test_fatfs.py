@@ -130,6 +130,50 @@ class VolumeTests(unittest.TestCase):
         b.layout()
         self.assertEqual(geo.cluster_offset(f.first_cluster) % (4 * MIB), 0)
 
+    def test_pad_owns_alignment_gaps(self):
+        geo = FatGeometry(32, 80 * MIB // SECTOR, 1024, 4 * MIB)
+        b = FatBuilder(geo, "T", 1, 0)
+        b.pad_alignment(tail_align=4 * MIB)
+        b.add_file("a/small.txt", data=b"x")
+        f1 = b.add_file("a/big.bin", size=8192, align=4 * MIB)
+        f2 = b.add_file("a/next.bin", size=4096, align=4 * MIB, zero=False)
+        b.layout()
+        per_au = 4 * MIB // 1024
+        # Gaps: before big.bin, between big.bin and next.bin, and after next.bin (tail).
+        want = [c for c in range(2, f2.first_cluster + per_au)
+                if not (f1.first_cluster <= c < f1.first_cluster + 8 or
+                        f2.first_cluster <= c < f2.first_cluster + 4)]
+        used_by_tree = {d.first_cluster + i for d in [b.root] + b.dirs
+                        for i in range(d.nclusters)}
+        used_by_tree |= {f.first_cluster for f in b.files if f.data is not None}
+        self.assertEqual(b.pad.clusters, [c for c in want if c not in used_by_tree])
+        self.assertEqual(geo.cluster_offset(b.next_cluster) % (4 * MIB), 0)
+        img = render_to_bytes(b)
+        _, zeros = b.render()
+        off2 = geo.cluster_offset(f2.first_cluster)
+        self.assertFalse(any(o <= off2 < o + n for o, n in zeros))      # zero=False honoured
+        v = FatVolume(io.BytesIO(bytes(img)))
+        e = v.lookup("/ALIGNPAD.SYS")
+        self.assertEqual(e.attr & 0x07, 0x07)
+        self.assertEqual(v.file_clusters(e), b.pad.clusters)
+        self.assertEqual(v.free_count(), b.free_clusters)
+        self.assertEqual(v.fsinfo()[0], b.free_clusters)
+        free = [c for c in range(2, v.clusters + 2) if v.fat[c] == 0]
+        self.assertEqual(free[0], b.next_cluster)
+
+    def test_bad_names_rejected(self):
+        geo = FatGeometry(16, 32 * MIB // SECTOR, 2048, 1 * MIB)
+        b = FatBuilder(geo, "T", 1, 0)
+        for bad in ('a"b.txt', "a*b.txt", "a:b", "a<b", "a>b", "a?b", "a\\b", "a|b",
+                    "tab\tname", "nl\nname", "del\x7f", "trailing.", "trailing ", ".", ".."):
+            with self.assertRaises(FatError, msg=repr(bad)):
+                b.add_file("dir/" + bad, data=b"x")
+            with self.assertRaises(FatError, msg=repr(bad)):
+                b.mkdir("ok/" + bad + "/sub")
+        b.add_file("dir/fine name (1) & more.html", data=b"x")
+        b.add_file("dir/caf\u00e9.txt", data=b"x")
+        b.layout()
+
     def test_fat_type_limits(self):
         with self.assertRaises(FatError):
             FatGeometry(32, 256 * MIB // SECTOR, 4096, 4 * MIB)  # too few clusters for FAT32

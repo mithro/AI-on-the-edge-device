@@ -40,6 +40,10 @@ NT_LOWER_BASE = 0x08
 NT_LOWER_EXT = 0x10
 
 SFN_CHARS = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-~!#$%&'()@^`{}")
+# Characters FAT (and Windows) never allow in a long name, besides control characters.
+LFN_BAD_CHARS = set('"*/:<>?\\|')
+
+PAD_NAME = "ALIGNPAD.SYS"
 
 
 class FatError(Exception):
@@ -123,6 +127,20 @@ def plain_sfn(name):
         parts.append(up)
     sfn = (parts[0].ljust(8) + parts[1].ljust(3)).encode("ascii")
     return sfn, flags
+
+
+def check_name(name):
+    """Raise FatError unless `name` is a valid FAT long name (one path component)."""
+    if name in ("", ".", ".."):
+        raise FatError("bad file name %r" % name)
+    bad = sorted(set(c for c in name if c in LFN_BAD_CHARS or ord(c) < 0x20 or ord(c) == 0x7F))
+    if bad:
+        raise FatError("file name %r has characters FAT does not allow: %s"
+                       % (name, " ".join(repr(c) for c in bad)))
+    if name[-1] in ". ":
+        raise FatError("file name %r ends in a dot or a space" % name)
+    if len(name.encode("utf-16-le")) // 2 > 255:
+        raise FatError("name too long: %r" % name)
 
 
 def make_sfn_for_lfn(name, taken):
@@ -249,6 +267,9 @@ class Node:
         self.data = None            # bytes for files with contents
         self.size = 0               # file size in bytes
         self.align = 0              # byte alignment of the first cluster (files)
+        self.zero = True            # preallocated file must read as zero (else left as is)
+        self.attr = None            # directory entry attribute (None: archive / directory)
+        self.clusters = None        # explicit, possibly non-contiguous cluster list (pad file)
         self.first_cluster = 0
         self.nclusters = 0
         self.entries_count = 0      # dirs: number of 32-byte entries (incl. ., .., end not counted)
@@ -342,6 +363,27 @@ class FatBuilder:
         self.dirs = []        # all dirs except root, creation order
         self.next_cluster = 2
         self.laid_out = False
+        self.pad = None       # hidden file that owns the clusters skipped for alignment
+        self.pad_tail = 0
+
+    def pad_alignment(self, tail_align=0, name=PAD_NAME):
+        """Give every cluster skipped to align a file (and, with tail_align, the clusters from
+        the end of the last file up to the next tail_align boundary) to one hidden, system,
+        read-only file in the root directory, so a FAT driver never allocates them."""
+        if self.laid_out:
+            raise FatError("layout already done")
+        check_name(name)
+        if name.upper() in self.root.by_name:
+            raise FatError("duplicate name %s" % name)
+        node = Node(name, False, self.root)
+        node.attr = ATTR_READ_ONLY | ATTR_HIDDEN | ATTR_SYSTEM | ATTR_ARCHIVE
+        node.clusters = []
+        node.zero = False
+        self.root.children.append(node)
+        self.root.by_name[name.upper()] = node
+        self.pad = node
+        self.pad_tail = tail_align
+        return node
 
     # -- tree ------------------------------------------------------------------------------
     def _lookup_dir(self, path, create):
@@ -351,6 +393,7 @@ class FatBuilder:
             if child is None:
                 if not create:
                     raise FatError("no directory %s" % path)
+                check_name(part)
                 child = Node(part, True, node)
                 node.children.append(child)
                 node.by_name[part.upper()] = child
@@ -363,11 +406,13 @@ class FatBuilder:
     def mkdir(self, path):
         return self._lookup_dir(path, True)
 
-    def add_file(self, path, data=None, size=None, align=0):
-        """Add a file with contents (data) or a zero-filled preallocated file (size)."""
+    def add_file(self, path, data=None, size=None, align=0, zero=True):
+        """Add a file with contents (data) or a preallocated file (size). A preallocated file
+        is listed in render()'s zero ranges unless zero is False (then its old contents stay)."""
         if self.laid_out:
             raise FatError("layout already done")
         d, _, name = path.strip("/").rpartition("/")
+        check_name(name)
         parent = self._lookup_dir(d, True)
         if name.upper() in parent.by_name:
             raise FatError("duplicate name %s" % path)
@@ -380,6 +425,7 @@ class FatBuilder:
         if node.size > 0xFFFFFFFF:
             raise FatError("file too large for FAT: %s" % path)
         node.align = align
+        node.zero = bool(zero)
         parent.children.append(node)
         parent.by_name[name.upper()] = node
         self.files.append(node)
@@ -422,6 +468,8 @@ class FatBuilder:
         if align and align > cb:
             # Align relative to the volume start (partitions start on 4 MiB boundaries).
             while self.geo.cluster_offset(self.next_cluster) % align:
+                if self.pad is not None and self.next_cluster - 2 < self.geo.clusters:
+                    self.pad.clusters.append(self.next_cluster)
                 self.next_cluster += 1
         first = self.next_cluster
         self.next_cluster += nclusters
@@ -451,6 +499,16 @@ class FatBuilder:
         for f in self.files:
             f.nclusters = ceil_div(f.size, cb)
             f.first_cluster = self._alloc(f.nclusters, f.align) if f.nclusters else 0
+        if self.pad is not None:
+            if self.pad_tail > cb:
+                end = g.clusters + 2
+                while self.next_cluster < end and \
+                        g.cluster_offset(self.next_cluster) % self.pad_tail:
+                    self.pad.clusters.append(self.next_cluster)
+                    self.next_cluster += 1
+            self.pad.nclusters = len(self.pad.clusters)
+            self.pad.size = self.pad.nclusters * cb
+            self.pad.first_cluster = self.pad.clusters[0] if self.pad.clusters else 0
         self.laid_out = True
 
     @property
@@ -459,8 +517,10 @@ class FatBuilder:
 
     @property
     def free_clusters(self):
-        # Clusters skipped for alignment are free as well.
+        # Clusters skipped for alignment are free as well, unless the pad file owns them.
         used = sum(n.nclusters for n in self.files) + sum(d.nclusters for d in self.dirs)
+        if self.pad is not None:
+            used += self.pad.nclusters
         if self.geo.fat_type == 32:
             used += self.root.nclusters
         return self.geo.clusters - used
@@ -515,6 +575,11 @@ class FatBuilder:
             a, k = node.first_cluster, node.nclusters
             fat[a:a + k - 1] = array.array(fat.typecode, range(a + 1, a + k))
             fat[a + k - 1] = eoc
+        if self.pad is not None and self.pad.clusters:
+            cl = self.pad.clusters
+            for x, y in zip(cl, cl[1:]):
+                fat[x] = y
+            fat[cl[-1]] = eoc
         if fat.itemsize != {16: 2, 32: 4}[g.fat_type]:
             raise FatError("unexpected array item size")
         raw = fat.tobytes() if struct.pack("=H", 1) == b"\x01\x00" else _swap(fat)
@@ -533,7 +598,8 @@ class FatBuilder:
             entries.append(dir_entry(b"..         ", ATTR_DIRECTORY, 0, pc, 0, self.stamp))
         for c, sfn, flags, lfn in self._names(dnode):
             entries.extend(lfn)
-            attr = ATTR_DIRECTORY if c.is_dir else ATTR_ARCHIVE
+            attr = c.attr if c.attr is not None else \
+                (ATTR_DIRECTORY if c.is_dir else ATTR_ARCHIVE)
             entries.append(dir_entry(sfn, attr, flags, c.first_cluster,
                                      0 if c.is_dir else c.size, self.stamp))
         return b"".join(entries)
@@ -544,6 +610,9 @@ class FatBuilder:
         writes: [(offset, bytes)] for all metadata and file contents.
         zero_ranges: [(offset, length)] that must read as zero: preallocated files and the
         unused part of the reserved area. On a fresh sparse image they need no write.
+        Preallocated files added with zero=False and the pad file are in neither list.
+        Writes inside the reserved area (offset < fat_start * SECTOR) are the boot sector,
+        FSInfo and their backups.
         """
         if not self.laid_out:
             self.layout()
@@ -579,7 +648,7 @@ class FatBuilder:
             span = f.nclusters * g.cluster_bytes
             if f.data is not None:
                 writes.append((off, f.data + bytes(span - len(f.data))))
-            else:
+            elif f.zero:
                 zeros.append((off, span))
         return writes, _merge_ranges(zeros)
 
