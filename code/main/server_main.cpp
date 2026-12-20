@@ -28,6 +28,7 @@
 #include "settings_fs.h"
 #include "storage_paths.h"
 #include "storage_service.h"
+#include "server_log_api.h"
 
 httpd_handle_t server = NULL;   
 std::string starttime = "";
@@ -508,6 +509,7 @@ esp_err_t storage_api_handler(httpd_req_t *req)
 void register_server_main_uri(httpd_handle_t server, const char *base_path)
 {
     register_syslog_uri(server); // GET /api/v1/log/recent (RAM log ring, works with no card)
+    register_log_api_uri(server); // GET /api/v1/log, /api/v1/log/days (card text slots, 503 with no card)
 
     httpd_uri_t storage_api_handle = {
         .uri       = "/api/v1/storage",
@@ -571,10 +573,11 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    // 44 handlers are registered today with ENABLE_MQTT: camera 5, main flow 20, file server 7,
-    // OTA 2, MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent, /api/v1/log/stats) and server_main 6
-    // (incl. /api/v1/storage and the "/*" catch-all). Planned next: /api/v1/log, /api/v1/image,
-    // /api/v1/images (47). 52 leaves 5 spare. Memory usage in bytes: about 6 * max_uri_handlers.
+    // 46 handlers are registered today with ENABLE_MQTT: camera 5, main flow 20, file server 7,
+    // OTA 2, MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent, /api/v1/log/stats), log API 2
+    // (/api/v1/log, /api/v1/log/days) and server_main 6 (incl. /api/v1/storage and the "/*"
+    // catch-all). Planned next: /api/v1/image, /api/v1/images (48). 52 leaves 4 spare.
+    // Memory usage in bytes: about 6 * max_uri_handlers.
     config.max_uri_handlers = 52;
     config.max_resp_headers = 8;                        
     config.backlog_conn = 5;                        

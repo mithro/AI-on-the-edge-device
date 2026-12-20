@@ -242,11 +242,8 @@ extern "C" void app_main(void)
     // ********************************************
     storage_service_init();
 
-    // SD card: Create log directories (if not already existing; partition 2)
-    // ********************************************
-    if (sd_partitions_is_mounted(STORAGE_PART_LOG)) {
-        LogFile.CreateLogDirectories(); // mandatory for logging + image saving
-    }
+    // fork (storage split): no log directories are created any more. The message log and the
+    // data CSV are preallocated slot files on partition 2 (made by tools/sdcard/prepare_sdcard.py).
 
     // ********************************************
     // Highlight start of logfile logging

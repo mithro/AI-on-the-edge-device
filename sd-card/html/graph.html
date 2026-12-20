@@ -43,11 +43,14 @@
         //alert("Auslesen: " + datefile + " " + numbername);
 
         _domainname = getDomainname();
-        fetch(_domainname + '/fileserver/log/data/' + datefile)
+        // The day list keeps upstream's names (data_YYYY-MM-DD.csv); the day is read through
+        // /api/v1/log (data CSV kept in day slots on the SD card).
+        var day = datefile.replace(/^data_/, "").replace(/\.csv$/, "");
+        fetch(_domainname + '/api/v1/log?kind=data&day=' + encodeURIComponent(day))
         .then(response => {
             // handle the response
-            if (response.status == 404) {
-                firework.launch("No data available for " + dateString, 'warning', 10000);
+            if (!response.ok) {
+                firework.launch("No data available for " + day, 'warning', 10000);
             }
             response.text()
             .then( result => {
@@ -194,7 +197,7 @@
     <input type="checkbox" id="showRrelativeValues" onclick = 'run();' unchecked ><label for="showRrelativeValues">Show relative values</label><br><br>
     <button class="button" onclick="run();">Refresh</button>
     <button class="button" onClick="window.location.href = 'data.html?v=$COMMIT_HASH'">Show Data Viewer</button>
-    <button class="button" onClick="window.location.href = getDomainname() + '/fileserver/log/data/'">Show Data Files</button>
+    <button class="button" onClick="window.location.href = 'data_export.html?v=$COMMIT_HASH'">Data Export</button>
 
 <script>
     function WriteModelFiles()

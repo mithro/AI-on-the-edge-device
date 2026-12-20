@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include <vector>
 #include <sys/param.h>
 #include <sys/unistd.h>
 #include <sys/stat.h>
@@ -48,6 +49,8 @@ extern "C" {
 #include "sd_partitions.h"
 #include "settings_fs.h"
 #include "storage_paths.h"
+#include "storage_service.h"
+#include "server_log_api.h"
 
 static const char *TAG = "OTA FILE";
 
@@ -87,42 +90,19 @@ esp_err_t get_numbers_file_handler(httpd_req_t *req)
 
 esp_err_t get_data_file_handler(httpd_req_t *req)
 {
-    struct dirent *entry;
-
-    std::string _filename, _fileext;
-    size_t pos = 0;
-    
-    const char verz_name[] = "/sdcard/log/data";
-    ESP_LOGD(TAG, "Suche data files in /sdcard/log/data");
-
+    // fork (storage split): the data CSV is a ring of preallocated day slots on card partition 2.
+    // The list keeps upstream's file names (data_YYYY-MM-DD.csv, tab separated) so the pages
+    // can still pick a day; the day is read with GET /api/v1/log?kind=data&day=YYYY-MM-DD.
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_type(req, "text/plain");
 
-    DIR *dir = opendir(verz_name);
-    while ((entry = readdir(dir)) != NULL) 
-    {
-        _filename = std::string(entry->d_name);
-        ESP_LOGD(TAG, "File: %s", _filename.c_str());
-
-        // ignore all files with starting dot (hidden files)
-        if (_filename.rfind(".", 0) == 0) {
-            continue;
-        }
-
-        _fileext = _filename;
-        pos = _fileext.find_last_of(".");
-        if (pos != std::string::npos)
-            _fileext = _fileext.erase(0, pos + 1);
-
-        ESP_LOGD(TAG, " Extension: %s", _fileext.c_str());
-
-        if (_fileext == "csv")
-        {
-            _filename = _filename + "\t";
-            httpd_resp_sendstr_chunk(req, _filename.c_str());
+    std::vector<long> days;
+    if (storage_text_available("data") && storage_text_days("data", days)) {
+        for (long day : days) {
+            std::string name = "data_" + storage_day_format(day) + ".csv\t";
+            httpd_resp_sendstr_chunk(req, name.c_str());
         }
     }
-    closedir(dir);
 
     httpd_resp_sendstr_chunk(req, NULL);
     return ESP_OK;
@@ -406,169 +386,19 @@ static esp_err_t datafileact_get_last_part_handler(httpd_req_t *req) {
     return send_datafile(req, false);
 }
 
+// fork (storage split): today's data CSV / message log from the preallocated slots (card
+// partition 2), streamed through a fixed buffer. Same responses as GET /api/v1/log; the last-part
+// variants send about the last LOGFILE_LAST_PART_BYTES, starting at a line boundary.
 static esp_err_t send_datafile(httpd_req_t *req, bool send_full_file)
 {
-    LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "data_get_last_part_handler");
-    FILE *fd = NULL;
-    //struct stat file_stat;
-    ESP_LOGD(TAG, "uri: %s", req->uri);
-
-    std::string currentfilename = LogFile.GetCurrentFileNameData();
-
-    ESP_LOGD(TAG, "uri: %s, filename: %s, filepath: %s", req->uri, currentfilename.c_str(), currentfilename.c_str());
-
-    fd = fopen(currentfilename.c_str(), "r");
-    if (!fd) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to read file: " + currentfilename + "!");
-        /* Respond with 404 Error */
-        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, get404());
-        return ESP_FAIL;
-    }
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-//    ESP_LOGI(TAG, "Sending file: %s (%ld bytes)...", &filename, file_stat.st_size);
-    set_content_type_from_file(req, currentfilename.c_str());
-
-    if (!send_full_file) { // Send only last part of file
-        ESP_LOGD(TAG, "Sending last %d bytes of the actual datafile!", LOGFILE_LAST_PART_BYTES);
-
-        /* Adapted from https://www.geeksforgeeks.org/implement-your-own-tail-read-last-n-lines-of-a-huge-file/ */
-        if (fseek(fd, 0, SEEK_END)) {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to get to end of file!");
-            return ESP_FAIL;
-        }
-        else {
-            long pos = ftell(fd); // Number of bytes in the file
-            ESP_LOGI(TAG, "File contains %ld bytes", pos);
-
-            if (fseek(fd, pos - std::min((long)LOGFILE_LAST_PART_BYTES, pos), SEEK_SET)) { // Go LOGFILE_LAST_PART_BYTES bytes back from EOF
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to go back " + to_string(std::min((long)LOGFILE_LAST_PART_BYTES, pos)) + " bytes within the file!");
-                return ESP_FAIL;
-            }
-        }
-
-        /* Find end of line */
-        while (1) {
-            if (fgetc(fd) == '\n') {
-                break;
-            }
-        }
-    }
-
-    /* Retrieve the pointer to scratch buffer for temporary storage */
-    char *chunk = ((struct file_server_data *)req->user_ctx)->scratch;
-    size_t chunksize;
-    do {
-        /* Read file in chunks into the scratch buffer */
-        chunksize = fread(chunk, 1, SERVER_FILER_SCRATCH_BUFSIZE, fd);
-
-        /* Send the buffer contents as HTTP response chunk */
-        if (httpd_resp_send_chunk(req, chunk, chunksize) != ESP_OK) {
-            fclose(fd);
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File sending failed!");
-            /* Abort sending file */
-            httpd_resp_sendstr_chunk(req, NULL);
-            /* Respond with 500 Internal Server Error */
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to send file");
-            return ESP_FAIL;
-        }
-
-        /* Keep looping till the whole file is sent */
-    } while (chunksize != 0);
-
-    /* Close file after sending complete */
-    fclose(fd);
-    ESP_LOGI(TAG, "File sending complete");
-
-    /* Respond with an empty chunk to signal HTTP response completion */
-    httpd_resp_send_chunk(req, NULL, 0);
-    return ESP_OK;
+    return log_api_send_day(req, "data", LONG_MIN, UINT64_MAX,
+                            send_full_file ? 0 : (uint64_t)LOGFILE_LAST_PART_BYTES);
 }
 
 static esp_err_t send_logfile(httpd_req_t *req, bool send_full_file)
 {
-    LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "log_get_last_part_handler");
-    FILE *fd = NULL;
-    //struct stat file_stat;
-    ESP_LOGI(TAG, "uri: %s", req->uri);
-
-    const char* filename = ""; 
-
-    std::string currentfilename = LogFile.GetCurrentFileName();
-
-    ESP_LOGD(TAG, "uri: %s, filename: %s, filepath: %s", req->uri, filename, currentfilename.c_str());
-
-    // Since the log file is still could open for writing, we need to close it first
-    LogFile.CloseLogFileAppendHandle();
-
-    fd = fopen(currentfilename.c_str(), "r");
-    if (!fd) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to read file: " + currentfilename + "!");
-        /* Respond with 404 Error */
-        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, get404());
-        return ESP_FAIL;
-    }
-
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-
-//    ESP_LOGI(TAG, "Sending file: %s (%ld bytes)...", &filename, file_stat.st_size);
-    set_content_type_from_file(req, filename);
-
-    if (!send_full_file) { // Send only last part of file
-        ESP_LOGD(TAG, "Sending last %d bytes of the actual logfile!", LOGFILE_LAST_PART_BYTES);
-
-        /* Adapted from https://www.geeksforgeeks.org/implement-your-own-tail-read-last-n-lines-of-a-huge-file/ */
-        if (fseek(fd, 0, SEEK_END)) {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to get to end of file!");
-            return ESP_FAIL;
-        }
-        else {
-            long pos = ftell(fd); // Number of bytes in the file
-            ESP_LOGI(TAG, "File contains %ld bytes", pos);
-
-            if (fseek(fd, pos - std::min((long)LOGFILE_LAST_PART_BYTES, pos), SEEK_SET)) { // Go LOGFILE_LAST_PART_BYTES bytes back from EOF
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to go back " + to_string(std::min((long)LOGFILE_LAST_PART_BYTES, pos)) + " bytes within the file!");
-                return ESP_FAIL;
-            }
-        }
-
-        /* Find end of line */
-        while (1) {
-            if (fgetc(fd) == '\n') {
-                break;
-            }
-        }
-    }
-
-    /* Retrieve the pointer to scratch buffer for temporary storage */
-    char *chunk = ((struct file_server_data *)req->user_ctx)->scratch;
-    size_t chunksize;
-    do {
-        /* Read file in chunks into the scratch buffer */
-        chunksize = fread(chunk, 1, SERVER_FILER_SCRATCH_BUFSIZE, fd);
-
-        /* Send the buffer contents as HTTP response chunk */
-        if (httpd_resp_send_chunk(req, chunk, chunksize) != ESP_OK) {
-            fclose(fd);
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File sending failed!");
-            /* Abort sending file */
-            httpd_resp_sendstr_chunk(req, NULL);
-            /* Respond with 500 Internal Server Error */
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to send file");
-            return ESP_FAIL;
-        }
-
-        /* Keep looping till the whole file is sent */
-    } while (chunksize != 0);
-
-    /* Close file after sending complete */
-    fclose(fd);
-    ESP_LOGD(TAG, "File sending complete");
-
-    /* Respond with an empty chunk to signal HTTP response completion */
-    httpd_resp_send_chunk(req, NULL, 0);
-    return ESP_OK;
+    return log_api_send_day(req, "message", LONG_MIN, UINT64_MAX,
+                            send_full_file ? 0 : (uint64_t)LOGFILE_LAST_PART_BYTES);
 }
 
 /* Handler to download a file kept on the server */

@@ -252,9 +252,19 @@ append counted as dropped) instead of interleaving.
 - The catch-all file handler (`/*`) returns a small built-in HTML page saying which partition is
   missing, with links to /sysinfo and /capture, when `/sdcard/ro` is unavailable.
 - New read endpoints: `GET /api/v1/storage` (JSON: each partition's state, size, slot counts,
-  current slots, dropped line counts), `GET /api/v1/log?kind=message|data|images&day=YYYY-MM-DD`
-  (text/plain, trimmed at the first NUL), `GET /api/v1/image?slot=N&kind=roi|raw` (image/jpeg,
-  trimmed to the index length).
+  current slots, dropped line counts),
+  `GET /api/v1/log?kind=message|data|images[&day=YYYY-MM-DD][&offset=N][&tail=N]` (text/plain,
+  streamed through a 4 KiB buffer; default day today, default offset 512 = after the slot header;
+  `tail` = about the last N bytes from a line start; headers `X-Log-Day`, `X-Log-Next-Offset`;
+  404 day not on the card, 503 card/partition/kind unavailable),
+  `GET /api/v1/log/days?kind=...` (JSON `{"kind","slots","today","days":[newest first]}` from the
+  slot headers), `GET /api/v1/image?slot=N&kind=roi|raw` (image/jpeg, trimmed to the index
+  length). Upstream's `/log`, `/logfileact`, `/data`, `/datafileact` stay as today's tail / whole
+  day of the same streams, and `/editflow?task=data` lists the data days as
+  `data_YYYY-MM-DD.csv` names for the graph page.
+- The message log and the data CSV (ClassLogFile) go only to `storage_text_append()`; no FatFS
+  file, directory or deletion on the card. `LogfilesRetention` and `DataFilesRetention` are still
+  parsed but not used (the slot count is the retention); a differing value is logged once.
 - Upstream web pages that list or read `/log/...` files (log.html, data.html, graph.html,
   file server) switch to these endpoints.
 
