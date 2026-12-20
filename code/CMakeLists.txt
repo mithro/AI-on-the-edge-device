@@ -19,4 +19,10 @@ if(EXISTS "${SDKCONFIG}.defaults")
 endif()
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+# Plain idf.py builds (outside PlatformIO): same defines as [env:esp32cam] in platformio.ini.
+if(DEFINED ENV{AIOTE_IDF_BUILD})
+    idf_build_set_property(COMPILE_OPTIONS "-DUSE_ESP_IDF;-DUSE_ESP32;-DUSE_ESP32_FRAMEWORK_ESP_IDF;-DBOARD_ESP32CAM_AITHINKER;-DENABLE_MQTT;-DMQTT_ENABLE_SSL;-DMQTT_SUPPORTED_FEATURE_SKIP_CRT_CMN_NAME_CHECK;-DENABLE_INFLUXDB;-DENABLE_WEBHOOK;-DENABLE_SOFTAP;-Wno-nonnull-compare;-Wno-sign-compare;-Wno-unused-but-set-variable;-Wno-unused-variable" APPEND)
+    # esp-tflite-micro gets esp-nn from the component manager; here it is a local submodule.
+    idf_build_set_property(__COMPONENT_REQUIRES_COMMON esp-nn APPEND)
+endif()
 project(AI-on-the-edge)
