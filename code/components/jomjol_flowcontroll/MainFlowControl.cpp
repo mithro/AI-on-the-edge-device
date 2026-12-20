@@ -53,7 +53,7 @@ static const char *TAG = "MAINCTRL";
 // Safe point handshake for stopping task_autodoFlow (e.g. for a direct firmware update).
 // The task only marks itself "at safe point" while it sleeps between rounds, where it holds
 // no SD card, camera or other lock. A stopper claims the safe point under the spinlock; once
-// claimed, the task never leaves it again, so deleting it cannot leave a lock taken.
+// claimed, the task never leaves it again (it stays parked there, holding nothing, until the reboot).
 static portMUX_TYPE flowSafePointMux = portMUX_INITIALIZER_UNLOCKED;
 static bool flowTaskAtSafePoint = false;
 static bool flowTaskStopClaimed = false;
@@ -142,14 +142,20 @@ static void flowLeaveSafePoint(void)
         {
             return;
         }
-        vTaskDelay(1000 / portTICK_PERIOD_MS); // Stop claimed: stay here (holding nothing) until deleted
+        vTaskDelay(1000 / portTICK_PERIOD_MS); // Stop claimed: stay parked here (holding nothing) until the reboot
     }
 }
 
-// Stop task_autodoFlow without killing it in the middle of a round (SD card / camera access).
-// Asks the round loop to end, then waits up to timeoutMs for the task to sleep at a safe point
-// and deletes it there. *wasRunning tells whether there was a flow task at all.
-// Returns false on timeout (the flow task is then still running, but will not start new rounds).
+// Stop task_autodoFlow without interrupting a round (SD card / camera access), for a reboot that follows.
+// Asks the round loop to end, then waits up to timeoutMs for the task to sleep at a safe point and
+// claims it there. *wasRunning tells whether there was a flow task at all.
+// The task is not deleted: it stays parked at the safe point with a valid handle, so a concurrent
+// /flow_start or MQTT flow start that already read autostartIsEnabled == true can still call
+// xTaskAbortDelay() on it safely (it only wakes the parking loop). The caller must reboot.
+// Returns true if the task is parked at a safe point (or there was none).
+// Returns false if no safe point was reached in time (e.g. a round hangs on a failing SD card): the
+// task is then suspended wherever it is and may hold the SD card, log file, camera or console
+// locks, so the caller must not use those and must restart with esp_restart() directly.
 bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning)
 {
     *wasRunning = (xHandletask_autodoFlow != NULL);
@@ -162,27 +168,25 @@ bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning)
     {
         // Ends the round loop after the current round, so the task reaches a safe point even with
         // no delay between rounds (set again each time, as a running doInit sets it from the config).
-        // Also makes /flow_start and MQTT flow start answer "not active" instead of calling
-        // xTaskAbortDelay() on the deleted task.
+        // Also makes /flow_start and MQTT flow start answer "not active".
         autostartIsEnabled = false;
 
         taskENTER_CRITICAL(&flowSafePointMux);
         bool atSafePoint = flowTaskAtSafePoint;
-        if (atSafePoint)
+        if (atSafePoint || (waitedMs >= timeoutMs))
         {
-            flowTaskStopClaimed = true;
+            flowTaskStopClaimed = true; // On timeout too: should the task get to a safe point, it parks there
         }
         taskEXIT_CRITICAL(&flowSafePointMux);
 
         if (atSafePoint)
         {
-            vTaskDelete(xHandletask_autodoFlow);
-            xHandletask_autodoFlow = NULL;
             return true;
         }
 
         if (waitedMs >= timeoutMs)
         {
+            vTaskSuspend(xHandletask_autodoFlow);
             return false;
         }
         vTaskDelay(200 / portTICK_PERIOD_MS);
@@ -446,6 +450,13 @@ esp_err_t handler_init(httpd_req_t *req)
     }
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+#ifdef ENABLE_MQTT
+    if (MQTTNoFlowActive()) { // Init would reconfigure MQTT under the no-flow publisher (MQTTWithoutFlow.cpp)
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "Flow not available (critical error at boot), init not possible", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+#endif // ENABLE_MQTT
     const char *resp_str = "Init started<br>";
     httpd_resp_send(req, resp_str, HTTPD_RESP_USE_STRLEN);
 

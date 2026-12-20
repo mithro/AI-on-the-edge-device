@@ -6,20 +6,25 @@
  * client from doInit(). When app_main skips the flow because of a critical error (e.g. no SD card), nothing
  * would start MQTT and Home Assistant would only see the device as gone.
  *
- * MQTTStartWithoutFlow() is called from app_main only when the flow task is NOT started. It reads config.ini with
- * the unchanged ClassFlowMQTT::ReadParameter() (same keys and parsing rules), configures and starts the client with
+ * MQTTStartWithoutFlow() is called from app_main only when the flow task is NOT started. It only creates
+ * task_MQTTNoFlow (app_main's stack is small); the task reads config.ini with the unchanged
+ * ClassFlowMQTT::ReadParameter() (same keys and parsing rules), configures and starts the client with
  * ClassFlowMQTT::Start(), and then publishes the device state on the existing topics:
  *  - <maintopic>/connection (LWT "connected"), uptime, freeMem, wifiRSSI, CPUtemp (publishSystemData)
- *  - Home Assistant discovery (system entities only) and static topics (sendDiscovery_and_static_Topics)
+ *  - Home Assistant discovery (system entities plus the per-number entities, so the "Problem" sensors exist)
+ *    and static topics (sendDiscovery_and_static_Topics)
  *  - <maintopic>/status: why the flow does not run, e.g. "SD card missing"
  *  - <maintopic>[/<number>]/error: "Flow not running: ..." so the Home Assistant "Problem" sensors turn on
  * These are published on connect and then every MQTT_NO_FLOW_REPUBLISH_INTERVAL_MS.
+ *
+ * TODO(fork): config.ini (CONFIG_FILE, /sdcard/config/config.ini) and the certificate files are read from the
+ * SD card until the sibling card-layout branch is merged, which mounts a LittleFS "settings" flash partition at
+ * /sdcard/config. Until then, with no SD card this finds no config file and MQTT is not started.
  */
 
 #include <string>
 #include <vector>
 #include <algorithm>
-#include <type_traits>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -40,20 +45,6 @@ static const char *TAG = "MQTT NOFLOW";
 #define MQTT_NO_FLOW_TASK_STACK_SIZE        (8 * 1024)      // The 16 KB flow task is not created in this mode
 
 
-/* TODO(fork): SYSTEM_STATUS_SDCARD_MISSING is added to SystemStatusFlag_t (Helper.h) by the no-card boot branch.
- * Until that branch is merged it does not exist here, so detect it at compile time: value is the flag if the
- * enumerator exists, else 0 (not described). Once merged, this can be replaced by SYSTEM_STATUS_SDCARD_MISSING. */
-template <typename E, typename = void>
-struct SDCardMissingFlag {
-    static constexpr int value = 0;
-};
-
-template <typename E>
-struct SDCardMissingFlag<E, std::void_t<decltype(E::SYSTEM_STATUS_SDCARD_MISSING)>> {
-    static constexpr int value = (int)E::SYSTEM_STATUS_SDCARD_MISSING;
-};
-
-
 /* ClassFlowMQTT with access to what the flow keeps protected, plus a reader for the parts of config.ini needed
  * without the flow. The [MQTT] section itself is parsed by the unchanged ClassFlowMQTT::ReadParameter(). */
 class ClassFlowMQTTNoFlow : public ClassFlowMQTT
@@ -65,10 +56,12 @@ public:
 
     /* Returns true if an enabled [MQTT] section was found.
      * _interval: [AutoTimer] Interval (minutes), parsed like ClassFlowControll::ReadParameter()
-     * _numberNames: number names from the ROIs of enabled [Digits]/[Analog] sections, as ClassFlowCNNGeneral names them */
+     * _numberNames: number names from the ROIs of enabled [Digits]/[Analog] sections, as ClassFlowCNNGeneral names
+     *               them, digits first like ClassFlowPostProcessing::InitNUMBERS() */
     bool ReadConfig(FILE* pFile, float &_interval, std::vector<std::string> &_numberNames)
     {
         bool mqttFound = false;
+        std::vector<std::string> digitNames, analogNames;
         std::string line;
         bool haveLine = getNextLine(pFile, &line);
 
@@ -87,7 +80,10 @@ public:
             }
 
             bool controlSection = (section == "[AUTOTIMER]") || (section == "[DEBUG]") || (section == "[SYSTEM]") || (section == "[DATALOGGING]");
-            bool roiSection = (section == "[ANALOG]") || (section.compare(0, 7, "[DIGITS") == 0);
+            /* The flow reads ROIs only from these two: ClassFlowControll::CreateClassFlow() creates a CNN step for
+             * [Analog] and "[Digits..." and ClassFlowCNNGeneral::ReadParameter() then accepts only [Analog], [Digit]
+             * and [Digits], so a legacy [Digit] section gets no flow step and its numbers never exist in the flow. */
+            std::vector<std::string> *roiNames = (section == "[ANALOG]") ? &analogNames : ((section == "[DIGITS]") ? &digitNames : NULL);
 
             while ((haveLine = getNextLine(pFile, &line)) && !isNewParagraph(line)) {
                 if (controlSection) {
@@ -96,15 +92,23 @@ public:
                         _interval = std::stof(splitted[1]);
                     }
                 }
-                else if (roiSection) {
+                else if (roiNames != NULL) {
                     std::vector<std::string> splitted = ZerlegeZeile(line);
                     if (splitted.size() >= 5) { // ROI line: <number>.<roi> x y dx dy [ccw]
                         size_t pos = splitted[0].find_first_of(".");
                         std::string name = (pos != std::string::npos) ? splitted[0].substr(0, pos) : "default";
-                        if (std::find(_numberNames.begin(), _numberNames.end(), name) == _numberNames.end()) {
-                            _numberNames.push_back(name);
+                        if (std::find(roiNames->begin(), roiNames->end(), name) == roiNames->end()) {
+                            roiNames->push_back(name);
                         }
                     }
+                }
+            }
+        }
+
+        for (const auto *names : { &digitNames, &analogNames }) {
+            for (const auto &name : *names) {
+                if (std::find(_numberNames.begin(), _numberNames.end(), name) == _numberNames.end()) {
+                    _numberNames.push_back(name);
                 }
             }
         }
@@ -118,8 +122,8 @@ static std::vector<ClassFlow*> noFlowEmptyList;         // Flow list for the dum
 static std::vector<ClassFlow*> noFlowList;              // Flow list for ClassFlowMQTT: only the dummy post-processing
 static ClassFlowPostProcessing *noFlowPostProcessing = NULL;
 static ClassFlowMQTTNoFlow *noFlowMQTT = NULL;
-static std::vector<std::string> noFlowNumberNames;
-static TaskHandle_t xHandleTaskMQTTNoFlow = NULL;
+static TaskHandle_t xHandleTaskMQTTNoFlow = NULL;      // Set while task_MQTTNoFlow exists (see MQTTNoFlowActive)
+static bool noFlowStartRequested = false;
 
 
 /* Human readable list of the set system status flags, e.g. "SD card missing" */
@@ -129,22 +133,26 @@ static std::string describeSystemStatus(void)
         int flag;
         const char *text;
     } const knownFlags[] = {
-        { SDCardMissingFlag<SystemStatusFlag_t>::value, "SD card missing" },
-        { SYSTEM_STATUS_PSRAM_BAD,                      "PSRAM bad" },
-        { SYSTEM_STATUS_HEAP_TOO_SMALL,                 "Heap too small" },
-        { SYSTEM_STATUS_CAM_BAD,                        "Camera bad" },
-        { SYSTEM_STATUS_SDCARD_CHECK_BAD,               "SD card check failed" },
-        { SYSTEM_STATUS_FOLDER_CHECK_BAD,               "SD card folder/file check failed" },
-        { SYSTEM_STATUS_CAM_FB_BAD,                     "Camera framebuffer bad" },
-        { SYSTEM_STATUS_NTP_BAD,                        "Time sync failed" },
+        { SYSTEM_STATUS_SDCARD_MISSING,     "SD card missing" },
+        { SYSTEM_STATUS_PSRAM_BAD,          "PSRAM bad" },
+        { SYSTEM_STATUS_HEAP_TOO_SMALL,     "Heap too small" },
+        { SYSTEM_STATUS_CAM_BAD,            "Camera bad" },
+        { SYSTEM_STATUS_SDCARD_CHECK_BAD,   "SD card check failed" },
+        { SYSTEM_STATUS_FOLDER_CHECK_BAD,   "SD card folder/file check failed" },
+        { SYSTEM_STATUS_CAM_FB_BAD,         "Camera framebuffer bad" },
+        { SYSTEM_STATUS_NTP_BAD,            "Time sync failed" },
     };
 
     int status = getSystemStatus();
     int described = 0;
     std::string text = "";
 
+    if (status & SYSTEM_STATUS_SDCARD_MISSING) {
+        described |= SYSTEM_STATUS_SDCARD_CHECK_BAD;    // Follows from the missing card: "SD card missing" says it
+    }
+
     for (const auto &known : knownFlags) {
-        if ((known.flag != 0) && ((status & known.flag) == known.flag) && ((described & known.flag) == 0)) {
+        if (((status & known.flag) == known.flag) && ((described & known.flag) == 0)) {
             text += (text.empty() ? "" : ", ") + std::string(known.text);
             described |= known.flag;
         }
@@ -164,16 +172,26 @@ static std::string describeSystemStatus(void)
 }
 
 
-static void publishNoFlowState(void)
+/* Publishes one state cycle. Returns true if the client was connected (the cycle was attempted) */
+static bool publishNoFlowState(void)
 {
     if (!getMQTTisConnected()) {
         MQTT_Init();    // Starts the client if an earlier start failed; returns at once if it is running (connecting)
-        return;
+        return false;
     }
 
-    MQTTresetPublishFailure();      // There are no flow rounds in this mode: allow a retry after a failed cycle
+    /* There are no flow rounds in this mode, so getCountFlowRounds() never changes: after a failed publish,
+     * MQTTPublish() would stay quiet (and return true) forever. Allow a retry in every cycle */
+    MQTTresetPublishFailure();
 
+    /* sendDiscovery_and_static_Topics() clears its "scheduled" flag when any topic was sent. A failure that made
+     * the rest of the cycle quiet then looks like success, so keep the flag set for the next cycle in that case */
+    bool discoveryScheduled = mqttServer_isDiscoveryScheduled();
     sendDiscovery_and_static_Topics();  // Only sends if scheduled (first connect, or /mqtt_publish_discovery)
+    if (discoveryScheduled && MQTTpublishFailedSinceReset()) {
+        mqttServer_scheduleDiscovery();
+    }
+
     publishSystemData(1);               // Includes the LWT "connected" message
 
     std::string maintopic = mqttServer_getMainTopic();
@@ -182,72 +200,70 @@ static void publishNoFlowState(void)
     MQTTPublish(maintopic + "/" + "status", status, 1, false);  // Same retain setting as ClassFlowControll uses for status
 
     /* Same error topics as ClassFlowMQTT::doFlow(), so the Home Assistant "Problem" sensors show the problem */
-    for (const auto &name : noFlowNumberNames) {
-        std::string topic = (name == "default") ? (maintopic + "/error") : (maintopic + "/" + name + "/error");
+    for (const auto *number : noFlowPostProcessing->NUMBERS) {
+        std::string topic = (number->name == "default") ? (maintopic + "/error") : (maintopic + "/" + number->name + "/error");
         MQTTPublish(topic, "Flow not running: " + status, 1, noFlowMQTT->getRetainFlag());
     }
+
+    return true;
 }
 
 
-static void task_MQTTNoFlow(void *pvParameter)
+/* Reads config.ini and starts the client. Returns false if MQTT is not used (nothing to publish) */
+static bool startMQTTNoFlow(void)
 {
-    while (true) {
-        /* Woken by the connect callback, else republish periodically */
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(MQTT_NO_FLOW_REPUBLISH_INTERVAL_MS));
-        publishNoFlowState();
-    }
-}
-
-
-void MQTTStartWithoutFlow(void)
-{
-    if (noFlowMQTT != NULL) {   // Only once
-        return;
-    }
-
-    if (getSystemStatus() == 0) {   // Defensive: without any error flag the flow runs and owns MQTT
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No system error, MQTT is left to the flow");
-        return;
-    }
-
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Flow not started (" + describeSystemStatus() + "), starting MQTT without flow");
 
     FILE* pFile = fopen(FormatFileName(CONFIG_FILE).c_str(), "r");
     if (pFile == NULL) {
+        /* TODO(fork): no card means no config.ini until the LittleFS settings partition is merged (see top) */
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Config file not readable (" + std::string(CONFIG_FILE) + "), MQTT not started");
-        return;
+        return false;
     }
 
-    /* ClassFlowMQTT expects a post-processing step (number list, Domoticz IDX). Give it one without numbers */
+    /* ClassFlowMQTT expects a post-processing step (number list, Domoticz IDX). Give it one that only holds
+     * placeholder numbers, created below from the ROI names */
     noFlowPostProcessing = new ClassFlowPostProcessing(&noFlowEmptyList, NULL, NULL);
     noFlowList.push_back(noFlowPostProcessing);
     noFlowMQTT = new ClassFlowMQTTNoFlow(&noFlowList);
 
     float interval = 10; // Minutes, same default as ClassFlowControll
-    bool mqttFound = noFlowMQTT->ReadConfig(pFile, interval, noFlowNumberNames);
+    std::vector<std::string> numberNames;
+    bool mqttFound = noFlowMQTT->ReadConfig(pFile, interval, numberNames);
     fclose(pFile);
 
     if (!mqttFound) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "MQTT not enabled in config, not started");
-        return;
+        return false;
     }
 
-    BaseType_t xReturned = xTaskCreate(&task_MQTTNoFlow, "task_MQTTNoFlow", MQTT_NO_FLOW_TASK_STACK_SIZE, NULL,
-                                       tskIDLE_PRIORITY + 1, &xHandleTaskMQTTNoFlow);
-    if (xReturned != pdPASS) {
-        xHandleTaskMQTTNoFlow = NULL;
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Creation of task_MQTTNoFlow failed, state will not be published");
+    /* Placeholder numbers with the flow's names, so Home Assistant discovery announces the same per-number
+     * entities (incl. "Problem") with the same names (the group prefix depends on NUMBERS.size() > 1).
+     * Discovery reads only name and AllowNegativeRates; value-initialisation zeroes the rest */
+    for (const auto &name : numberNames) {
+        NumberPost *number = new NumberPost();
+        number->name = name;
+        number->AllowNegativeRates = false;
+        noFlowPostProcessing->NUMBERS.push_back(number);
     }
 
     MQTTregisterConnectFunction("noflow_state", []() {
-        if (xHandleTaskMQTTNoFlow != NULL) {
-            xTaskNotifyGive(xHandleTaskMQTTNoFlow);
+        TaskHandle_t task = xHandleTaskMQTTNoFlow;
+        if (task != NULL) {
+            xTaskNotifyGive(task);
         }
     });
 
     /* Same start as the flow: MQTT_Configure() + MQTT_Init(). If WiFi is not up yet, the WiFi "got IP" event
-     * starts the client (MQTT_Init() in connect_wlan.cpp, only once getMQTTisEnabled()) */
-    if (noFlowMQTT->Start(interval)) {
+     * starts the client (MQTT_Init() in connect_wlan.cpp, only once getMQTTisEnabled()).
+     * Keep-alive: Start() derives it from the [AutoTimer] interval like the flow does (2.5 rounds), although no
+     * rounds run in this mode; this task republishes every 5 minutes and the client sends pings anyway. */
+    bool started = noFlowMQTT->Start(interval);
+
+    /* No rounds run, so announce the interval as 0 (Start() set it from [AutoTimer]) */
+    mqttServer_setParameter(noFlowPostProcessing->GetNumbers(), (int)(interval * 60 * 2.5), 0);
+
+    if (started) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "MQTT client started without flow");
     }
     else if (getMQTTisEnabled() && !getWIFIisConnected()) {
@@ -259,11 +275,62 @@ void MQTTStartWithoutFlow(void)
     else { // MQTT_Configure() failed and logged why: nothing to publish
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "MQTT configuration failed, not started");
         MQTTunregisterConnectFunction("noflow_state");
-        if (xHandleTaskMQTTNoFlow != NULL) {
-            vTaskDelete(xHandleTaskMQTTNoFlow);
-            xHandleTaskMQTTNoFlow = NULL;
+        return false;
+    }
+
+    return true;
+}
+
+
+static void task_MQTTNoFlow(void *pvParameter)
+{
+    /* Config file access and client start run here, not on app_main's small stack */
+    if (!startMQTTNoFlow()) {
+        xHandleTaskMQTTNoFlow = NULL;
+        vTaskDelete(NULL);
+        return;
+    }
+
+    bool stackLogged = false;
+
+    while (true) {
+        /* Woken by the connect callback, else republish periodically */
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(MQTT_NO_FLOW_REPUBLISH_INTERVAL_MS));
+
+        if (publishNoFlowState() && !stackLogged) {
+            stackLogged = true;
+            LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "task_MQTTNoFlow: lowest free stack " +
+                    std::to_string(uxTaskGetStackHighWaterMark(NULL)) + " of " + std::to_string(MQTT_NO_FLOW_TASK_STACK_SIZE) + " bytes");
         }
     }
+}
+
+
+void MQTTStartWithoutFlow(void)
+{
+    if (noFlowStartRequested) {   // Only once
+        return;
+    }
+
+    if (getSystemStatus() == 0) {   // Defensive: without any error flag the flow runs and owns MQTT
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No system error, MQTT is left to the flow");
+        return;
+    }
+
+    noFlowStartRequested = true;
+
+    BaseType_t xReturned = xTaskCreate(&task_MQTTNoFlow, "task_MQTTNoFlow", MQTT_NO_FLOW_TASK_STACK_SIZE, NULL,
+                                       tskIDLE_PRIORITY + 1, &xHandleTaskMQTTNoFlow);
+    if (xReturned != pdPASS) {
+        xHandleTaskMQTTNoFlow = NULL;
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Creation of task_MQTTNoFlow failed, MQTT not started");
+    }
+}
+
+
+bool MQTTNoFlowActive(void)
+{
+    return (xHandleTaskMQTTNoFlow != NULL);
 }
 
 #endif //ENABLE_MQTT

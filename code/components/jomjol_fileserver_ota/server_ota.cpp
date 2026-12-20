@@ -21,6 +21,7 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 #include "esp_partition.h"
 #include <nvs.h>
 #include "esp_app_format.h"
+#include "esp_rom_sys.h"
 #include "nvs_flash.h"
 #include "driver/gpio.h"
 // #include "protocol_examples_common.h"
@@ -383,10 +384,12 @@ void CheckOTAUpdate(void)
 }
 
 
-// TODO: switch to isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) once that flag exists
 static bool ota_sdcard_firmware_dir_available(void)
 {
-    struct stat st;
+    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
+        return false;
+    }
+    struct stat st; // Card mounted, but the folder may still be unusable (e.g. a failing card)
     return (stat("/sdcard/firmware", &st) == 0) && S_ISDIR(st.st_mode);
 }
 
@@ -396,7 +399,7 @@ static esp_err_t ota_send_sdcard_missing(httpd_req_t *req)
     LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "/ota: SD card (/sdcard/firmware) not available, use /ota_direct");
     std::string msg = "Error: SD card not available (/sdcard/firmware is not accessible), so /ota cannot stage an update.\n"
                       "Upload the firmware .bin directly to flash instead: POST it to /ota_direct, e.g.\n"
-                      "curl --data-binary @firmware.bin http://<host>/ota_direct\n";
+                      "curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://<host>/ota_direct\n";
     httpd_resp_set_status(req, "503 Service Unavailable");
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -736,20 +739,40 @@ esp_err_t handler_reboot(httpd_req_t *req)
 }
 
 
-/* Direct firmware update to flash, no SD card needed. The POST body is the raw firmware .bin
- * (firmware.bin from the release zip). Usage for scripts (add -u user:pass if basic auth is set):
- *   curl --data-binary @firmware.bin http://<host>/ota_direct
+/* Direct firmware update to flash, no SD card needed (a separate endpoint for scripts; /ota without a card
+ * answers 503 and points here). The POST body is the raw firmware .bin (firmware.bin from the release zip).
+ * Usage (add -u user:pass if basic auth is set):
+ *   curl -H "Content-Type: application/octet-stream" --data-binary @firmware.bin http://<host>/ota_direct
+ * - Content-Type must be application/octet-stream. A web page on another site can only send that with a CORS
+ *   preflight, which this server does not answer, so it cannot flash the device (basic auth is off by default).
+ * - The image must be an app for this chip and of this project (same project_name as the running firmware);
+ *   ?force=1 skips the project name check (e.g. to go back to the upstream firmware).
+ *
+ * TODO(fork): no app rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE is off), so an image that boots but never
+ * gets WiFi or the web server up is not undone automatically. Enabling rollback needs the new app to be marked
+ * valid only after WiFi and httpd are up (CheckOTAUpdate() marks it at boot, before WiFi), see
+ * docs-fork/wifi-in-flash.md.
  */
-#define OTA_DIRECT_BUFSIZE              4096            // Heap buffer, one flash sector
+#define OTA_DIRECT_BUFSIZE              SERVER_OTA_SCRATCH_BUFSIZE  // Chunk size; reuses ota_write_data (see handler)
 #define OTA_DIRECT_MAX_RECV_TIMEOUTS    6               // Consecutive recv timeouts (recv_wait_timeout each) before giving up
-#define OTA_DIRECT_FLOW_STOP_TIMEOUT_MS (180 * 1000)    // Max wait for a running flow round to finish
+#define OTA_DIRECT_FLOW_STOP_TIMEOUT_MS (60 * 1000)     // Max wait for a running flow round to finish (blocks the web server)
+#define OTA_DIRECT_MAX_DRAIN_LEN        (16 * 1024)     // A rejected body up to this size is read before replying
 
-#ifndef ESP_APP_DESC_MAGIC_WORD
-#define ESP_APP_DESC_MAGIC_WORD 0xABCD5432
-#endif
-#ifndef ESP_IMAGE_HEADER_MAGIC
-#define ESP_IMAGE_HEADER_MAGIC 0xE9
-#endif
+/* Set once the flow task was suspended at an unknown point (StopMainFlowTaskAtSafePoint timed out). It may hold
+ * the SD card, LogFile or console (stdout) locks, so from then on only esp_rom_printf is used for logging and the
+ * device restarts with esp_restart() directly. Never cleared: every such path restarts. */
+static bool ota_direct_flow_suspended = false;
+
+static void ota_direct_log(esp_log_level_t level, const std::string &msg)
+{
+    if (ota_direct_flow_suspended) {
+        esp_rom_printf("%s: %s\n", TAG, msg.c_str());   // No locks (console, SD card, LogFile)
+    }
+    else {
+        LogFile.WriteToFile(level, TAG, msg);
+    }
+}
+
 
 static void ota_direct_send(httpd_req_t *req, const char *status, const std::string &msg)
 {
@@ -760,21 +783,17 @@ static void ota_direct_send(httpd_req_t *req, const char *status, const std::str
 }
 
 
-/* Log and report a failed direct update. If the flow task was stopped for the update, reboot
- * (doRebootOTA does not touch the SD card) to bring the device back to normal operation; the
- * boot partition was not changed, so the old firmware starts again. */
-static esp_err_t ota_direct_fail(httpd_req_t *req, const char *status, const std::string &msg, bool reboot)
+/* Restart after the flow was stopped for the update (successful or not). If the flow task is parked at a safe
+ * point, doRebootOTA() switches the light off and deinitialises the camera first (it also writes to the log,
+ * so to the SD card if one is there). If it was suspended mid-round, restart directly: the round may be using
+ * the camera, the SD card or the log. Does not return. */
+static void ota_direct_restart(void)
 {
-    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ota_direct: " + msg);
-    std::string body = "Firmware update failed: " + msg + "\n";
-    if (reboot) {
-        body += "The flow was stopped for the update, so the device reboots now with the old firmware.\n";
+    if (ota_direct_flow_suspended) {
+        vTaskDelay(5000 / portTICK_PERIOD_MS); // Let the response go out
+        esp_restart();
     }
-    ota_direct_send(req, status, body);
-    if (reboot) {
-        doRebootOTA(); // Does not return
-    }
-    return ESP_FAIL; // Close the connection (the rest of the body may be unread)
+    doRebootOTA();
 }
 
 
@@ -789,88 +808,180 @@ static int ota_direct_recv(httpd_req_t *req, char *buf, size_t len)
             return ret;
         }
         if ((ret == HTTPD_SOCK_ERR_TIMEOUT) && (++timeouts <= OTA_DIRECT_MAX_RECV_TIMEOUTS)) {
-            ESP_LOGW(TAG, "ota_direct: receive timeout, retrying (%d)", timeouts);
+            ota_direct_log(ESP_LOG_WARN, "ota_direct: receive timeout, retrying (" + std::to_string(timeouts) + ")");
             continue;
         }
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ota_direct: receive failed (" + std::to_string(ret) + ")");
+        ota_direct_log(ESP_LOG_ERROR, "ota_direct: receive failed (" + std::to_string(ret) + ")");
         return -1;
     }
 }
 
 
+/* Log and report a failed direct update. unread: request body bytes not read yet.
+ * reboot (the flow was stopped for the update): reply, then restart, so the device comes back to normal
+ * operation; the boot partition was not changed, so the old firmware starts again. Does not return.
+ * Otherwise: a small unread body is read first, so the client gets the reply on a clean connection (ESP_OK).
+ * A larger one is left unread: the reply says "Connection: close" and ESP_FAIL makes the server close the socket. */
+static esp_err_t ota_direct_fail(httpd_req_t *req, const char *status, const std::string &msg, size_t unread, bool reboot)
+{
+    ota_direct_log(ESP_LOG_ERROR, "ota_direct: " + msg);
+    std::string body = "Firmware update failed: " + msg + "\n";
+
+    bool drain = !reboot && (unread <= OTA_DIRECT_MAX_DRAIN_LEN);
+    while (drain && (unread > 0)) {
+        int n = ota_direct_recv(req, ota_write_data, (unread < OTA_DIRECT_BUFSIZE) ? unread : OTA_DIRECT_BUFSIZE);
+        if (n < 0) {
+            return ESP_FAIL; // Connection is gone, no reply possible
+        }
+        unread -= n;
+    }
+
+    if (unread > 0) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+    }
+    if (reboot) {
+        body += "The flow was stopped for the update, so the device reboots now with the old firmware.\n";
+    }
+    ota_direct_send(req, status, body);
+
+    if (reboot) {
+        ota_direct_restart(); // Does not return
+    }
+    return (unread > 0) ? ESP_FAIL : ESP_OK;
+}
+
+
+/* True if the request's Content-Type is application/octet-stream (parameters after ';' allowed) */
+static bool ota_direct_content_type_ok(httpd_req_t *req)
+{
+    char value[64];
+    if (httpd_req_get_hdr_value_str(req, "Content-Type", value, sizeof(value)) != ESP_OK) {
+        return false; // Missing or too long
+    }
+    std::string type = toLower(std::string(value));
+    size_t end = type.find_first_of("; \t");
+    if (end != std::string::npos) {
+        type.resize(end);
+    }
+    return (type == "application/octet-stream");
+}
+
+
+/* True if the query has force=1 */
+static bool ota_direct_force(httpd_req_t *req)
+{
+    char query[64];
+    char value[8];
+    return (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) &&
+           (httpd_query_key_value(query, "force", value, sizeof(value)) == ESP_OK) &&
+           (strcmp(value, "1") == 0);
+}
+
+
+/* Runs on the web server task. ota_write_data is shared with ota_update_task() (the /ota path on this same task
+ * and the boot-time update.txt path, which never returns before the web server starts), so it is never used
+ * concurrently: httpd runs one handler at a time and no handler here is asynchronous. */
 static esp_err_t handler_ota_direct(httpd_req_t *req)
 {
-    const size_t image_min_len = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t);
+    const size_t app_desc_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+    const size_t image_min_len = app_desc_offset + sizeof(esp_app_desc_t);
+    static_assert(OTA_DIRECT_BUFSIZE >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t),
+                  "first chunk must hold the image header and app descriptor");
 
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: firmware upload, " + std::to_string(req->content_len) + " bytes");
 
-    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
-    if (update_partition == NULL) {
-        return ota_direct_fail(req, "500 Internal Server Error", "no OTA app partition to write to", false);
+    if (!ota_direct_content_type_ok(req)) {
+        return ota_direct_fail(req, "415 Unsupported Media Type", "Content-Type must be application/octet-stream, e.g. "
+                "curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://<host>/ota_direct",
+                req->content_len, false);
     }
 
     if (req->content_len == 0) {
-        return ota_direct_fail(req, "411 Length Required",
-                "empty body or no Content-Length; POST the raw firmware .bin, e.g. curl --data-binary @firmware.bin http://<host>/ota_direct", false);
+        return ota_direct_fail(req, "411 Length Required", "empty body or no Content-Length; POST the raw firmware .bin, e.g. "
+                "curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://<host>/ota_direct",
+                0, false);
+    }
+
+    const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
+    if (update_partition == NULL) {
+        return ota_direct_fail(req, "500 Internal Server Error", "no OTA app partition to write to", req->content_len, false);
     }
 
     if (req->content_len > update_partition->size) {
         return ota_direct_fail(req, "413 Payload Too Large", "image (" + std::to_string(req->content_len) +
-                " bytes) is larger than the OTA partition (" + std::to_string(update_partition->size) + " bytes)", false);
+                " bytes) is larger than the OTA partition (" + std::to_string(update_partition->size) + " bytes)",
+                req->content_len, false);
     }
 
     if (req->content_len < image_min_len) {
-        return ota_direct_fail(req, "400 Bad Request", "body too small to be a firmware image", false);
+        return ota_direct_fail(req, "400 Bad Request", "body too small to be a firmware image", req->content_len, false);
     }
 
-    char *buf = (char *)malloc(OTA_DIRECT_BUFSIZE);
-    if (buf == NULL) {
-        return ota_direct_fail(req, "503 Service Unavailable", "not enough memory for the receive buffer", false);
-    }
+    char *buf = ota_write_data;
 
-    // Receive the first chunk and check the image header before stopping anything
+    // Receive the first chunk and check the image before stopping anything
     size_t remaining = req->content_len;
     size_t filled = 0;
     size_t first_len = (remaining < OTA_DIRECT_BUFSIZE) ? remaining : OTA_DIRECT_BUFSIZE;
     while (filled < first_len) {
         int n = ota_direct_recv(req, buf + filled, first_len - filled);
         if (n < 0) {
-            free(buf);
             return ESP_FAIL; // Connection is gone, no reply possible
         }
         filled += n;
     }
     remaining -= filled;
 
-    const esp_image_header_t *image_header = (const esp_image_header_t *)buf;
-    const esp_app_desc_t *app_desc = (const esp_app_desc_t *)(buf + sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t));
-    if ((image_header->magic != ESP_IMAGE_HEADER_MAGIC) || (app_desc->magic_word != ESP_APP_DESC_MAGIC_WORD)) {
-        free(buf);
-        return ota_direct_fail(req, "400 Bad Request", "not an ESP32 app image (use firmware.bin, not the zip)", false);
-    }
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: new firmware version: " +
-            std::string(app_desc->version, strnlen(app_desc->version, sizeof(app_desc->version))));
+    // Copies: the buffer has no alignment guarantee for the 32 bit fields of esp_app_desc_t
+    esp_image_header_t image_header;
+    esp_app_desc_t app_desc;
+    memcpy(&image_header, buf, sizeof(image_header));
+    memcpy(&app_desc, buf + app_desc_offset, sizeof(app_desc));
 
-    // Stop the flow at a safe point, so no round / camera / SD card access runs during the flash write
+    if ((image_header.magic != ESP_IMAGE_HEADER_MAGIC) || (app_desc.magic_word != ESP_APP_DESC_MAGIC_WORD)) {
+        return ota_direct_fail(req, "400 Bad Request", "not an ESP32 app image (use firmware.bin, not the zip)", remaining, false);
+    }
+
+    if ((int)image_header.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+        return ota_direct_fail(req, "400 Bad Request", "image is for another chip (chip id " + std::to_string((int)image_header.chip_id) +
+                ", this is " + std::to_string(CONFIG_IDF_FIRMWARE_CHIP_ID) + ")", remaining, false);
+    }
+
+    std::string new_project(app_desc.project_name, strnlen(app_desc.project_name, sizeof(app_desc.project_name)));
+    const esp_app_desc_t *running_desc = esp_app_get_description();
+    if (strncmp(app_desc.project_name, running_desc->project_name, sizeof(app_desc.project_name)) != 0) {
+        if (!ota_direct_force(req)) {
+            return ota_direct_fail(req, "400 Bad Request", "image is of another project ('" + new_project + "', this is '" +
+                    std::string(running_desc->project_name, strnlen(running_desc->project_name, sizeof(running_desc->project_name))) +
+                    "'); add ?force=1 to flash it anyway", remaining, false);
+        }
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "ota_direct: flashing project '" + new_project + "' (force=1)");
+    }
+
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: new firmware version: " +
+            std::string(app_desc.version, strnlen(app_desc.version, sizeof(app_desc.version))));
+
+    // Stop the flow at a safe point, so no round / camera / SD card access runs during the flash write.
+    // If a round does not finish in time (e.g. hangs on a failing card), the flow task is suspended instead.
     bool flow_was_running = false;
     if (!StopMainFlowTaskAtSafePoint(OTA_DIRECT_FLOW_STOP_TIMEOUT_MS, &flow_was_running)) {
-        free(buf);
-        return ota_direct_fail(req, "503 Service Unavailable",
-                "flow round did not finish in time; upload again after the reboot", true);
+        ota_direct_flow_suspended = true;
+        ota_direct_log(ESP_LOG_WARN, "ota_direct: flow round did not finish in time, flow task suspended for the update");
     }
-    if (flow_was_running) {
+    else if (flow_was_running) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: flow stopped for the update");
     }
 
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: writing to partition " + std::string(update_partition->label) +
+    StatusLED(AP_OR_OTA, 1, true);  // Signaling an OTA update
+
+    ota_direct_log(ESP_LOG_INFO, "ota_direct: writing to partition " + std::string(update_partition->label) +
             " at offset " + std::to_string(update_partition->address));
 
     esp_ota_handle_t update_handle = 0;
     esp_err_t err = esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &update_handle);
     if (err != ESP_OK) {
-        free(buf);
         return ota_direct_fail(req, "500 Internal Server Error", "esp_ota_begin failed (" + std::string(esp_err_to_name(err)) + ")",
-                flow_was_running);
+                remaining, flow_was_running);
     }
 
     bool recv_failed = false;
@@ -886,37 +997,40 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
             recv_failed = true;
             break;
         }
+        remaining -= n;
         err = esp_ota_write(update_handle, buf, n);
         if (err == ESP_OK) {
-            remaining -= n;
             written += n;
         }
     }
-    free(buf);
 
     if (recv_failed || (err != ESP_OK)) {
         esp_ota_abort(update_handle);
         std::string reason = recv_failed ? "connection lost after " + std::to_string(written) + " bytes"
                                          : "esp_ota_write failed (" + std::string(esp_err_to_name(err)) + ")";
-        return ota_direct_fail(req, "500 Internal Server Error", reason, flow_was_running);
+        if (recv_failed && !flow_was_running) {
+            ota_direct_log(ESP_LOG_ERROR, "ota_direct: " + reason);
+            return ESP_FAIL; // Connection is gone, no reply possible
+        }
+        return ota_direct_fail(req, "500 Internal Server Error", reason, remaining, flow_was_running);
     }
 
     err = esp_ota_end(update_handle); // Validates the image (checksum / hash, chip id)
     if (err != ESP_OK) {
         std::string reason = (err == ESP_ERR_OTA_VALIDATE_FAILED) ? "image validation failed, image is corrupted"
                                                                     : "esp_ota_end failed (" + std::string(esp_err_to_name(err)) + ")";
-        return ota_direct_fail(req, "400 Bad Request", reason, flow_was_running);
+        return ota_direct_fail(req, "400 Bad Request", reason, 0, flow_was_running);
     }
 
     err = esp_ota_set_boot_partition(update_partition);
     if (err != ESP_OK) {
         return ota_direct_fail(req, "500 Internal Server Error",
-                "esp_ota_set_boot_partition failed (" + std::string(esp_err_to_name(err)) + ")", flow_was_running);
+                "esp_ota_set_boot_partition failed (" + std::string(esp_err_to_name(err)) + ")", 0, flow_was_running);
     }
 
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: " + std::to_string(written) + " bytes written and verified, rebooting");
+    ota_direct_log(ESP_LOG_INFO, "ota_direct: " + std::to_string(written) + " bytes written and verified, rebooting");
     ota_direct_send(req, "200 OK", "Firmware update successful (" + std::to_string(written) + " bytes). Rebooting in 5s.\n");
-    doRebootOTA(); // Waits 5s (response goes out), then restarts; does not touch the SD card
+    ota_direct_restart(); // Waits 5s (response goes out), then restarts
     return ESP_OK;
 }
 
