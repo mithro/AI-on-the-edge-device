@@ -603,9 +603,11 @@ void task_reboot(void *DeleteMainFlow)
 {
     // write a reboot, to identify a reboot by purpouse
     FILE* pfile = fopen("/sdcard/reboot.txt", "w");
-    std::string _s_zw= "reboot";
-    fwrite(_s_zw.c_str(), strlen(_s_zw.c_str()), 1, pfile);
-    fclose(pfile);
+    if (pfile != NULL) { // No file without SD card: reboot anyway
+        std::string _s_zw= "reboot";
+        fwrite(_s_zw.c_str(), strlen(_s_zw.c_str()), 1, pfile);
+        fclose(pfile);
+    }
 
     vTaskDelay(3000 / portTICK_PERIOD_MS);
 

@@ -79,6 +79,7 @@ enum SystemStatusFlag_t {          // One bit per error
     SYSTEM_STATUS_CAM_BAD           = 1 << 2, //  4, Critical Error
     SYSTEM_STATUS_SDCARD_CHECK_BAD  = 1 << 3, //  8, Critical Error
     SYSTEM_STATUS_FOLDER_CHECK_BAD  = 1 << 4, //  16, Critical Error
+    SYSTEM_STATUS_SDCARD_MISSING    = 1 << 5, //  32, Critical Error (SD card missing or not mountable, only WiFi + API available)
 
     // Second Byte
     SYSTEM_STATUS_CAM_FB_BAD        = 1 << (0+8), //  8, Flow still might work
