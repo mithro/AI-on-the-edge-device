@@ -116,6 +116,13 @@ CONFIG_ESP32_WIFI_CACHE_TX_BUFFER_NUM=16
 CONFIG_FATFS_LFN_HEAP=y
 CONFIG_FATFS_MAX_LFN=255
 CONFIG_FATFS_API_ENCODING_ANSI_OEM=y
+# Storage split (STORAGE_DESIGN.md): one FatFS volume per card partition (3) plus one spare.
+CONFIG_FATFS_VOLUME_COUNT=4
+# Only SD cards use FatFS here (512-byte sectors; settings are LittleFS). 512 instead of the
+# default 4096 makes every FIL/FATFS window 512 bytes instead of 4 KiB.
+CONFIG_FATFS_SECTOR_512=y
+# VFS entries: uart, console, null, socket, eventfd, settings LittleFS, 3 card partitions.
+CONFIG_VFS_MAX_COUNT=12
 
 CONFIG_FMB_TIMER_PORT_ENABLED=y
 

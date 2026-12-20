@@ -23,6 +23,9 @@
 #include <stdio.h>
 
 #include "Helper.h"
+#include "sd_partitions.h"
+#include "settings_fs.h"
+#include "storage_paths.h"
 
 httpd_handle_t server = NULL;   
 std::string starttime = "";
@@ -225,8 +228,13 @@ esp_err_t hello_main_handler(httpd_req_t *req)
     int _pos;
     esp_err_t res;
 
+    // Web pages are on card partition 1 (read only). Without it, serve the built-in page.
+    if (!sd_partitions_is_mounted(STORAGE_PART_RO)) {
+        return send_storage_unavailable_page(req);
+    }
+
     char *base_path = (char*) req->user_ctx;
-    std::string filetosend(base_path);
+    std::string filetosend(STORAGE_HTML_DIR);
 
     const char *filename = get_path_from_uri(filepath, base_path,
                                              req->uri - 1, sizeof(filepath));    
@@ -235,19 +243,19 @@ esp_err_t hello_main_handler(httpd_req_t *req)
     if ((strcmp(req->uri, "/") == 0))
     {
         {
-            filetosend = filetosend + "/html/index.html";
+            filetosend = filetosend + "/index.html";
         }
     }
     else
     {
-        filetosend = filetosend + "/html" + std::string(req->uri);
+        filetosend = filetosend + std::string(req->uri);
         _pos = filetosend.find("?");
         if (_pos > -1){
             filetosend = filetosend.substr(0, _pos);
         }
     }
 
-    if (filetosend == "/sdcard/html/index.html") {
+    if (filetosend == STORAGE_HTML_DIR "/index.html") {
         if (isSetSystemStatusFlag(SYSTEM_STATUS_PSRAM_BAD) || // Initialization failed with crritical errors!
             isSetSystemStatusFlag(SYSTEM_STATUS_CAM_BAD) ||
             isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD) ||
@@ -275,7 +283,7 @@ esp_err_t hello_main_handler(httpd_req_t *req)
         }
         else if (isSetupModusActive()) {
             ESP_LOGD(TAG, "System is in setup mode --> index.html --> setup.html");
-            filetosend = "/sdcard/html/setup.html";
+            filetosend = STORAGE_HTML_DIR "/setup.html";
         }
     }
 
@@ -404,8 +412,77 @@ esp_err_t sysinfo_handler(httpd_req_t *req)
 }
 
 
+static void json_bool(std::string &out, const char *key, bool value)
+{
+    out += std::string("\"") + key + "\":" + (value ? "true" : "false");
+}
+
+static void json_u64(std::string &out, const char *key, uint64_t value)
+{
+    out += std::string("\"") + key + "\":" + std::to_string(value);
+}
+
+// GET /api/v1/storage: card and partition state. Never touches the card (state only).
+esp_err_t storage_api_handler(httpd_req_t *req)
+{
+    static const char *const names[STORAGE_PART_COUNT] = {"ro", "log", "img"};
+    char hex[16];
+    std::string out = "{";
+
+    json_bool(out, "card_present", sd_partitions_card_present());
+    snprintf(hex, sizeof(hex), "0x%x", (unsigned)sd_partitions_init_error());
+    out += std::string(",\"card_error\":\"") + hex + "\"";
+    if (sd_partitions_card_present()) {
+        out += ",\"card_name\":\"" + getSDCardName() + "\"";
+        out += ",\"card_capacity_mb\":" + getSDCardCapacity();
+    }
+    out += ",\"settings\":{";
+    json_bool(out, "mounted", settings_fs_mounted());
+    out += ",\"mount\":\"" STORAGE_SETTINGS_MOUNT "\"}";
+
+    out += ",\"partitions\":[";
+    for (int i = 0; i < STORAGE_PART_COUNT; i++) {
+        storage_part_t part = (storage_part_t)i;
+        const storage_part_info_t *info = sd_partitions_info(part);
+        if (i > 0) {
+            out += ",";
+        }
+        out += "{\"index\":" + std::to_string(i + 1) + ",\"name\":\"" + names[i] + "\",\"mount\":\"" +
+               sd_partitions_mount_point(part) + "\",";
+        json_bool(out, "read_only", part == STORAGE_PART_RO);
+        out += ",";
+        json_bool(out, "present", info && info->present);
+        out += ",";
+        json_bool(out, "mounted", sd_partitions_is_mounted(part));
+        out += ",";
+        json_u64(out, "first_lba", info ? info->first_lba : 0);
+        out += ",";
+        json_u64(out, "sector_count", info ? info->sector_count : 0);
+        out += ",";
+        json_u64(out, "size", info ? (uint64_t)info->sector_count * STORAGE_SECTOR_SIZE : 0);
+        out += "}";
+    }
+    out += "]";
+
+    out += ",\"writers\":{}";   // filled in by the preallocated-writer integration (WP-F)
+    out += "}";
+
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out.c_str(), out.length());
+}
+
+
 void register_server_main_uri(httpd_handle_t server, const char *base_path)
 {
+    httpd_uri_t storage_api_handle = {
+        .uri       = "/api/v1/storage",
+        .method    = HTTP_GET,
+        .handler = APPLY_BASIC_AUTH_FILTER(storage_api_handler),
+        .user_ctx  = NULL
+    };
+    httpd_register_uri_handler(server, &storage_api_handle);
+
     httpd_uri_t info_get_handle = {
         .uri       = "/info",  // Match all URIs of type /path/to/file
         .method    = HTTP_GET,
@@ -460,7 +537,7 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    config.max_uri_handlers = 41; // Make sure this fits all URI handlers. Memory usage in bytes: 6*max_uri_handlers
+    config.max_uri_handlers = 48; // 42 registered now (incl. /api/v1/storage), room for the storage/syslog APIs. Make sure this fits all URI handlers. Memory usage in bytes: 6*max_uri_handlers
     config.max_resp_headers = 8;                        
     config.backlog_conn = 5;                        
     config.lru_purge_enable = true; // this cuts old connections if new ones are needed.               

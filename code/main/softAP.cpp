@@ -368,10 +368,9 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     printf("Start des Post Handlers\n");
     MakeDir("/sdcard/config");
     MakeDir("/sdcard/firmware");
-    MakeDir("/sdcard/html");
+    // html and demo are on the read-only card partition 1 now (STORAGE_HTML_DIR); not created here.
     MakeDir("/sdcard/img_tmp");
     MakeDir("/sdcard/log");
-    MakeDir("/sdcard/demo");
     printf("Nach Start des Post Handlers\n");
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "upload_post_handlerAP");

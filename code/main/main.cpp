@@ -10,14 +10,11 @@
 
 #include "esp_chip_info.h"
 
-// SD-Card ////////////////////
-#include "esp_vfs_fat.h"
-#include "ffconf.h"
-#include "driver/sdmmc_host.h"
-
-#if (ESP_IDF_VERSION <= ESP_IDF_VERSION_VAL(5, 1, 2))
-#include "sdcard_init.h"
-#endif
+// Storage: settings LittleFS in flash + three card partitions (see STORAGE_DESIGN.md) ////
+#include "nvs_flash.h"
+#include "sd_partitions.h"
+#include "settings_fs.h"
+#include "storage_paths.h"
 ///////////////////////////////
 
 #include "ClassLogFile.h"
@@ -94,121 +91,58 @@ bool setCpuFrequency(void);
 
 static const char *TAG = "MAIN";
 
-#define MOUNT_POINT "/sdcard"
-
-bool Init_NVS_SDCard()
+static void Init_NVS(void)
 {
     esp_err_t ret = nvs_flash_init();
-	
+
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
     }
-
-    ESP_LOGD(TAG, "Using SDMMC peripheral");
-    sdmmc_host_t host = SDMMC_HOST_DEFAULT();
-    host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
-
-    // For SoCs where the SD power can be supplied both via an internal or external (e.g. on-board LDO) power supply.
-    // When using specific IO pins (which can be used for ultra high-speed SDMMC) to connect to the SD card
-    // and the internal LDO power supply, we need to initialize the power supply first.
-#if SD_PWR_CTRL_LDO_INTERNAL_IO
-    sd_pwr_ctrl_ldo_config_t ldo_config = {
-        .ldo_chan_id = CONFIG_EXAMPLE_SD_PWR_CTRL_LDO_IO_ID,
-    };
-    sd_pwr_ctrl_handle_t pwr_ctrl_handle = NULL;
-
-    ret = sd_pwr_ctrl_new_on_chip_ldo(&ldo_config, &pwr_ctrl_handle);
-    if (ret != ESP_OK)
-    {
-        ESP_LOGE(TAG, "Failed to create a new on-chip LDO power control driver");
-        return false;
-    }
-    host.pwr_ctrl_handle = pwr_ctrl_handle;
-#endif
-
-    // This initializes the slot without card detect (CD) and write protect (WP) signals.
-    // Modify slot_config.gpio_cd and slot_config.gpio_wp if your board has these signals.
-#ifdef CONFIG_SOC_SDMMC_USE_GPIO_MATRIX
-    sdmmc_slot_config_t slot_config = {
-        .cd = SDMMC_SLOT_NO_CD,
-        .wp = SDMMC_SLOT_NO_WP,
-    };
-#else
-    sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
-#endif
-
-    // Set bus width to use:
-#ifdef __SD_USE_ONE_LINE_MODE__
-    slot_config.width = 1;
-#ifdef CONFIG_SOC_SDMMC_USE_GPIO_MATRIX
-    slot_config.clk = GPIO_SDCARD_CLK;
-    slot_config.cmd = GPIO_SDCARD_CMD;
-    slot_config.d0 = GPIO_SDCARD_D0;
-#endif // end CONFIG_SOC_SDMMC_USE_GPIO_MATRIX
-#else  // else __SD_USE_ONE_LINE_MODE__
-    slot_config.width = 4;
-#ifdef CONFIG_SOC_SDMMC_USE_GPIO_MATRIX
-    slot_config.d1 = GPIO_SDCARD_D1;
-    slot_config.d2 = GPIO_SDCARD_D2;
-    slot_config.d3 = GPIO_SDCARD_D3;
-#endif // end CONFIG_SOC_SDMMC_USE_GPIO_MATRIX
-#endif // end __SD_USE_ONE_LINE_MODE__
-
-    // Enable internal pullups on enabled pins. The internal pullups
-    // are insufficient however, please make sure 10k external pullups are
-    // connected on the bus. This is for debug / example purpose only.
-    slot_config.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-
-    // Der PullUp des GPIO13 wird durch slot_config.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-    // nicht gesetzt, da er eigentlich nicht benötigt wird, 
-    // dies führt jedoch bei schlechten Kopien des AI_THINKER Boards
-    // zu Problemen mit der SD Initialisierung und eventuell sogar zur reboot-loops.
-    // Um diese Probleme zu kompensieren, wird der PullUp manuel gesetzt.
-    gpio_set_pull_mode(GPIO_SDCARD_D3, GPIO_PULLUP_ONLY); // HS2_D3	
-
-    // Options for mounting the filesystem.
-    // If format_if_mount_failed is set to true, SD card will be partitioned and
-    // formatted in case when mounting fails.
-    esp_vfs_fat_sdmmc_mount_config_t mount_config = {
-        .format_if_mount_failed = false,
-        .max_files = 12,                         // previously -> 2022-09-21: 5, 2023-01-02: 7 
-        .allocation_unit_size = 0,               // 0 = auto
-        .disk_status_check_enable = 0,
-    };
-
-    sdmmc_card_t* card;
-    const char mount_point[] = MOUNT_POINT;
-
-    // Use settings defined above to initialize SD card and mount FAT filesystem.
-    // Note: esp_vfs_fat_sdmmc_mount is an all-in-one convenience function.
-    // Please check its source code and implement error recovery when developing
-    // production applications.
-#if (ESP_IDF_VERSION <= ESP_IDF_VERSION_VAL(5, 1, 2))
-    ret = esp_vfs_fat_sdmmc_mount_mh(mount_point, &host, &slot_config, &mount_config, &card);
-#else
-    ret = esp_vfs_fat_sdmmc_mount(mount_point, &host, &slot_config, &mount_config, &card);
-#endif
-
     if (ret != ESP_OK) {
-        if (ret == ESP_FAIL) {
-            ESP_LOGE(TAG, "Failed to mount FAT filesystem on SD card. Check SD card filesystem (only FAT supported) or try another card");
-            StatusLED(SDCARD_INIT, 1, true);
-        } 
-        else if (ret == 263) { // Error code: 0x107 --> usually: SD not found
+        ESP_LOGE(TAG, "NVS init failed (0x%x)", ret);
+    }
+}
+
+// Settings partition first, then the card (one init, MBR, one FatFS volume per partition;
+// never formatted), then seed the settings from the card's read-only partition if empty.
+// Returns false if the card or any partition is unavailable. Boot continues either way.
+static bool Init_Storage(void)
+{
+    if (!settings_fs_init()) {
+        ESP_LOGE(TAG, "Settings partition (" STORAGE_SETTINGS_MOUNT ") not available");
+    }
+
+    esp_err_t ret = sd_partitions_init();
+    if (ret != ESP_OK) {
+        if (ret == ESP_ERR_TIMEOUT) { // Error code: 0x107 --> usually: SD not found
             ESP_LOGE(TAG, "SD card init failed. Check if SD card is properly inserted into SD card slot or try another card");
             StatusLED(SDCARD_INIT, 2, true);
         }
         else {
-            ESP_LOGE(TAG, "SD card init failed. Check error code or try another card");
+            ESP_LOGE(TAG, "SD card init failed (0x%x). Check error code or try another card", ret);
             StatusLED(SDCARD_INIT, 3, true);
         }
         return false;
     }
 
     //sdmmc_card_print_info(stdout, card);  // With activated CONFIG_NEWLIB_NANO_FORMAT --> capacity not printed correctly anymore
-    SaveSDCardInfo(card);
-    return true;
+    SaveSDCardInfo(sd_partitions_card());
+
+    bool all_mounted = true;
+    for (int i = 0; i < STORAGE_PART_COUNT; i++) {
+        if (!sd_partitions_is_mounted((storage_part_t)i)) {
+            ESP_LOGE(TAG, "SD card partition %d (%s) not available. Prepare the card with tools/sdcard", i + 1,
+                     sd_partitions_mount_point((storage_part_t)i));
+            all_mounted = false;
+        }
+    }
+    if (!all_mounted) {
+        StatusLED(SDCARD_INIT, 1, true); // same code upstream used for "failed to mount FAT filesystem"
+    }
+
+    settings_fs_seed_from_card();
+    return all_mounted;
 }
 
 extern "C" void app_main(void)
@@ -234,17 +168,21 @@ extern "C" void app_main(void)
     // ********************************************
     ESP_LOGI(TAG, "\n\n\n\n================ Start app_main =================");
  
-    // Init SD card
+    // Init NVS, settings partition and SD card
+    // A missing card or partition no longer aborts here: it is flagged like the other init
+    // errors (critical: the flow task does not start, the reduced web interface is served).
     // ********************************************
-    if (!Init_NVS_SDCard())
-    {
-        ESP_LOGE(TAG, "Device init aborted!");
-        return; // No way to continue without working SD card!
+    Init_NVS();
+    bool bStorageOK = Init_Storage();
+    if (!bStorageOK) {
+        setSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
     }
 
-    // SD card: Create log directories (if not already existing)
+    // SD card: Create log directories (if not already existing; partition 2)
     // ********************************************
-    LogFile.CreateLogDirectories(); // mandatory for logging + image saving
+    if (sd_partitions_is_mounted(STORAGE_PART_LOG)) {
+        LogFile.CreateLogDirectories(); // mandatory for logging + image saving
+    }
 
     // ********************************************
     // Highlight start of logfile logging
@@ -254,29 +192,32 @@ extern "C" void app_main(void)
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "==================== Start ======================");
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "=================================================");
 
-    // SD card: basic R/W check
+    // SD card: basic check (read only, see sdcard_check.cpp)
     // ********************************************
-    int iSDCardStatus = SDCardCheckRW();
-    if (iSDCardStatus < 0) {
-        if (iSDCardStatus <= -1 && iSDCardStatus >= -2) { // write error
-            StatusLED(SDCARD_CHECK, 1, true);
+    if (bStorageOK) {
+        int iSDCardStatus = SDCardCheckRW();
+        if (iSDCardStatus < 0) {
+            if (iSDCardStatus <= -1 && iSDCardStatus >= -2) { // card / partition missing
+                StatusLED(SDCARD_CHECK, 1, true);
+            }
+            else if (iSDCardStatus <= -3 && iSDCardStatus >= -5) { // read error
+                StatusLED(SDCARD_CHECK, 2, true);
+            }
+            setSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD); // reduced web interface going to be loaded
         }
-        else if (iSDCardStatus <= -3 && iSDCardStatus >= -5) { // read error
-            StatusLED(SDCARD_CHECK, 2, true);
-        }
-        else if (iSDCardStatus == -6) { // delete error
-            StatusLED(SDCARD_CHECK, 3, true);
-        }
-        setSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD); // reduced web interface going to be loaded
     }
 
-    // SD card: Create further mandatory directories (if not already existing)
+    // Create further mandatory writable directories (if not already existing)
     // Correct creation of these folders will be checked with function "SDCardCheckFolderFilePresence"
+    // Read-only content (html, models, demo, config seed) is on card partition 1 and is never created here.
     // ********************************************
-    MakeDir("/sdcard/firmware");         // mandatory for OTA firmware update
-    MakeDir("/sdcard/img_tmp");          // mandatory for setting up alignment marks
-    MakeDir("/sdcard/demo");             // mandatory for demo mode
-    MakeDir("/sdcard/config/certs");     // mandatory for mqtt certificates
+    if (sd_partitions_is_mounted(STORAGE_PART_LOG)) {
+        MakeDir(STORAGE_LOG_MOUNT "/firmware");  // partition 2: mandatory for OTA firmware update (upload staging)
+        MakeDir(STORAGE_LOG_MOUNT "/img_tmp");   // partition 2: mandatory for setting up alignment marks
+    }
+    if (settings_fs_mounted()) {
+        MakeDir(STORAGE_SETTINGS_MOUNT "/certs"); // settings LittleFS (flash): mandatory for mqtt certificates
+    }
 
     // Check for updates
     // ********************************************
