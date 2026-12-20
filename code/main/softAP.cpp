@@ -30,6 +30,7 @@
 #include "statusled.h"
 #include "server_ota.h"
 #include "basic_auth.h"
+#include "connect_wlan.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
@@ -63,7 +64,10 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 void wifi_init_softAP(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_err_t retval = esp_event_loop_create_default();
+    if (retval != ESP_ERR_INVALID_STATE) { // Already created by WlanDriverStaConfigStored()
+        ESP_ERROR_CHECK(retval);
+    }
     esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -99,12 +103,12 @@ void wifi_init_softAP(void)
 void SendHTTPResponse(httpd_req_t *req)
 {
     std::string message = "<h1>AI-on-the-edge - BASIC SETUP</h1><p>This is an access point with a minimal server to setup the minimum required files and information on the device and the SD-card. ";
-    message += "This mode is always started if one of the following files is missing: /wlan.ini or the /config/config.ini.<p>";
+    message += "This mode is always started if one of the following is missing: the WiFi settings (/wlan.ini on the sd-card or /config/wlan.ini in flash) or the /config/config.ini.<p>";
     message += "The setup is done in 3 steps: 1. upload full inital configuration (sd-card content), 2. store WLAN access information, 3. reboot (and connect to WLANs)<p><p>";
     message += "Please follow the below instructions.<p>";
     httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
 
-    isWlanINI = FileExists(WLAN_CONFIG_FILE);
+    isWlanINI = FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE_CARD);
 
     if (!isConfigINI)
     {
@@ -221,7 +225,7 @@ esp_err_t config_ini_handler(httpd_req_t *req)
 
         if (httpd_query_key_value(_query, "pwd", _valuechar, 100) == ESP_OK)
         {
-            ESP_LOGD(TAG, "pwd is found: %s", _valuechar);
+            ESP_LOGD(TAG, "pwd is found");
             pwd = UrlDecode(std::string(_valuechar));
         }
 
@@ -268,7 +272,17 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         }
     }
 
-    FILE* configfilehandle = fopen(WLAN_CONFIG_FILE, "w");
+    // Write to the SD card: imported into flash after a successful connection (see connect_wlan.cpp).
+    // Without SD card write the flash copy directly.
+    FILE* configfilehandle = fopen(WLAN_CONFIG_FILE_CARD, "w");
+    if (configfilehandle == NULL) {
+        configfilehandle = fopen(WLAN_CONFIG_FILE, "w");
+    }
+    if (configfilehandle == NULL) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: Unable to write wlan.ini");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini");
+        return ESP_FAIL;
+    }
 
     text  = ";++++++++++++++++++++++++++++++++++\n";
     text += "; AI on the edge - WLAN configuration\n";
@@ -506,13 +520,21 @@ httpd_handle_t start_webserverAP(void)
 void CheckStartAPMode()
 {
     isConfigINI = FileExists(CONFIG_FILE);
-    isWlanINI = FileExists(WLAN_CONFIG_FILE);
+    isWlanINI = FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE_CARD);
 
     if (!isConfigINI)
         ESP_LOGW(TAG, "config.ini not found!");
 
-    if (!isWlanINI)
-        ESP_LOGW(TAG, "wlan.ini not found!");
+    if (!isWlanINI) {
+        // Only checked if config.ini exists (else the access point starts anyway): needs WiFi driver init + deinit
+        if (isConfigINI && WlanDriverStaConfigStored()) {
+            ESP_LOGW(TAG, "wlan.ini not found, WiFi settings stored by the WiFi driver available");
+            isWlanINI = true;
+        }
+        else {
+            ESP_LOGW(TAG, "wlan.ini not found!");
+        }
+    }
 
     if (!isConfigINI || !isWlanINI)
     {

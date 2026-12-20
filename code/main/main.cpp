@@ -468,25 +468,30 @@ extern "C" void app_main(void)
     #endif
 
     // Read WLAN parameter and start WIFI
+    // Order: wlan.ini on SD card (imported into flash after a successful connection), wlan.ini in flash,
+    // settings stored by the WiFi driver (fallback inside wifi_init_sta)
     // ********************************************
-    int iWLANStatus = LoadWlanFromFile(WLAN_CONFIG_FILE);
+    int iWLANStatus = LoadWlanConfig();
     if (iWLANStatus == 0) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WLAN config loaded, init WIFI...");
-        if (wifi_init_sta() != ESP_OK) {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WIFI init failed. Device init aborted!");
-            StatusLED(WLAN_INIT, 3, true);
-            return;
-        }
+    }
 
+    int iWLANInitStatus = wifi_init_sta();
+    if (iWLANInitStatus == ESP_OK) {
         init_basic_auth();
     }
-    else if (iWLANStatus == -1) {  // wlan.ini not available, potentially empty or content not readable
-        StatusLED(WLAN_INIT, 1, true);
-        return; // No way to continue without reading the wlan.ini
+    else if (iWLANInitStatus == ESP_ERR_NOT_FOUND) { // No WiFi settings at all
+        if (iWLANStatus == -2) { // SSID or password not configured
+            StatusLED(WLAN_INIT, 2, true);
+            return; // No way to continue with empty SSID or password!
+        }
+        StatusLED(WLAN_INIT, 1, true);  // wlan.ini not available, potentially empty or content not readable
+        return; // No way to continue without WiFi settings
     }
-    else if (iWLANStatus == -2) { // SSID or password not configured
-        StatusLED(WLAN_INIT, 2, true);
-        return; // No way to continue with empty SSID or password!
+    else {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WIFI init failed. Device init aborted!");
+        StatusLED(WLAN_INIT, 3, true);
+        return;
     }
 
     xDelay = 2000 / portTICK_PERIOD_MS;

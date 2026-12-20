@@ -111,10 +111,10 @@ bool SDCardCheckFolderFilePresence()
         bRetval = false;
     }
 
-    /* check if file exists: wlan.ini */
-    if (stat("/sdcard/wlan.ini", &sb) != 0) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Folder/file check: File /wlan.ini not found");
-        bRetval = false;
+    /* check if file exists: wlan.ini (flash copy or SD card copy to be imported)
+       Warning only: WiFi can also use the settings stored by the WiFi driver */
+    if ((stat(WLAN_CONFIG_FILE, &sb) != 0) && (stat(WLAN_CONFIG_FILE_CARD, &sb) != 0)) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Folder/file check: File wlan.ini not found (" WLAN_CONFIG_FILE " or " WLAN_CONFIG_FILE_CARD ")");
     }
 
     /* check if file exists: config.ini */
