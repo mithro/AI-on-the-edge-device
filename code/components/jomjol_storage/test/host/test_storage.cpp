@@ -1,9 +1,13 @@
 // Host unit tests for the preallocated text log, image store and manifest parser.
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <map>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "fakes.h"
@@ -47,9 +51,12 @@ static time_t local_time(int y, int mo, int d, int h, int mi, int s = 0)
     return mktime(&tm);
 }
 
+// Slot header: one line padded with spaces to exactly one sector.
 static std::string header(const char *date, const char *kind = "message")
 {
-    return std::string("# aiote slot day=") + date + " kind=" + kind + "\n";
+    std::string h = std::string("# aiote slot day=") + date + " kind=" + kind;
+    h.resize(511, ' ');
+    return h + "\n";
 }
 
 struct TextFixture {
@@ -95,6 +102,38 @@ static std::string make_line(unsigned i)
     std::string s(b);
     s.append(i % 97, (char)('a' + i % 26));
     return s;
+}
+
+// Whole day through read_day_chunk with a given buffer size.
+static bool read_all(PreallocTextLog &log, long day, std::string &out, size_t chunk = 1000)
+{
+    out.clear();
+    std::vector<char> b(chunk);
+    uint64_t off = 0;
+    bool eof = false;
+    for (long guard = 0; !eof; guard++) {
+        size_t n = 0;
+        uint64_t before = off;
+        if (!log.read_day_chunk(day, off, b.data(), chunk, &n, &off, &eof)) {
+            return false;
+        }
+        out.append(b.data(), n);
+        if ((off == before && !eof) || guard > 100000000) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static PreallocTextOptions opts(unsigned retry, unsigned preclear_per_tick = 128,
+                                unsigned window = 6 * 3600, unsigned confirm = 600)
+{
+    PreallocTextOptions o;
+    o.retry_seconds = retry;
+    o.preclear_sectors_per_tick = preclear_per_tick;
+    o.preclear_window_seconds = window;
+    o.jump_confirm_seconds = confirm;
+    return o;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -220,8 +259,10 @@ static void test_flush_timing_and_rewrite_bound()
     CHECK_EQ(f.slot_text(slot), expect);
     uint32_t lo = f.lba(slot), hi = lo + f.slot_sectors;
     uint64_t extra = f.dev.total_sector_writes(lo, hi) - f.dev.distinct_written(lo, hi);
-    // Each flush leaves at most one partial sector, rewritten once by the next write.
+    // Each flush leaves at most one partial sector, rewritten once by the next write. The
+    // header sector is written once only.
     CHECK(extra <= (uint64_t)flush_writes);
+    CHECK_EQ(f.dev.wcount[lo], 1u);
     CHECK_EQ(f.dev.violations, 0u);
     printf("  flushes: %ld flush writes, %llu repeated sector writes, max %u per sector\n",
            flush_writes, (unsigned long long)extra, f.dev.max_writes(lo, hi));
@@ -281,6 +322,9 @@ static void test_crash_partial_line()
     std::string garbage(5000, 'G');
     memcpy(&crashed.data[end], garbage.data(), garbage.size());
     crashed.reset_counts();
+    // Only the crash garbage may be overwritten.
+    uint32_t g0 = (uint32_t)(end / 512), g1 = (uint32_t)((end + garbage.size() + 511) / 512);
+    crashed.rewrite_ok = [g0, g1](uint32_t lba) { return lba >= g0 && lba < g1; };
     FakeResolver res;
     for (unsigned i = 0; i < 2; i++) {
         char p[64];
@@ -305,12 +349,15 @@ static void test_crash_partial_line()
     CHECK_EQ(got, expect);
     CHECK(got.find("lost in RAM") == std::string::npos);
     CHECK(got.find('G') == std::string::npos);
+    CHECK_EQ(crashed.violations, 0u);
+    CHECK(crashed.garbage_rewrites > 0u);
     delete log;   // the original object goes away now (its flush hits the old device only)
 }
 
 static void test_crash_long_garbage_fallback()
 {
-    // An unfinished line longer than the 64-sector scan window: it is ended with '\n'.
+    // An unfinished line longer than the 64-sector scan window: it is kept and ended with
+    // "#TRUNC\n".
     TextFixture f(1, 512);
     time_t t = local_time(2026, 12, 21, 12, 30);
     std::string hdr = header("2026-12-21");
@@ -321,7 +368,7 @@ static void test_crash_long_garbage_fallback()
     CHECK(log.append(t, "next"));
     CHECK(log.flush());
     std::string got = f.slot_text(0);
-    std::string tail = "\nnext\n";
+    std::string tail = "Z#TRUNC\nnext\n";   // the unfinished line is kept and marked
     CHECK(got.size() > tail.size() &&
           got.compare(got.size() - tail.size(), tail.size(), tail) == 0);
     CHECK_EQ(f.dev.violations, 0u);
@@ -392,13 +439,20 @@ static void test_day_rollover_and_reuse()
     CHECK(log.flush());
     CHECK_EQ(f.slot_text(s1), e1);
     std::string txt;
-    CHECK(log.read_day(day0, txt, 1 << 20));
+    CHECK(read_all(log, day0, txt));
     CHECK_EQ(txt, e0);
+    CHECK(log.read_day(day0, txt, 1 << 20));   // the convenience is capped
+    CHECK_EQ(txt.size() <= PreallocTextLog::READ_DAY_MAX, true);
+    CHECK(txt.size() > PreallocTextLog::READ_DAY_MAX - 600);
+    CHECK_EQ(e0.compare(0, txt.size(), txt), 0);
+    CHECK_EQ(txt.back(), '\n');
     // Day 2 reuses day 0's slot: it must be cleared (old end found by binary search), each
     // sector at most twice in total (data, then clearing) plus new data once.
     uint32_t lo = f.lba(s0), hi = lo + f.slot_sectors;
     uint32_t old_sectors = (uint32_t)((e0.size() + 511) / 512);
     f.dev.reset_counts();
+    f.dev.clear_ranges.push_back(std::make_pair(lo, hi));
+    long w0 = f.dev.write_calls;
     CHECK(log.append(d2, "reused"));
     e2 += "reused\n";
     CHECK(log.flush());
@@ -411,11 +465,28 @@ static void test_day_rollover_and_reuse()
         }
     }
     CHECK_EQ(f.dev.distinct_written(lo, hi), old_sectors);   // only the old range is touched
-    CHECK(f.dev.max_writes(lo, hi) <= 2u);   // sector 0: clear+header write, then flush
-    // The one write that changes old bytes is sector 0's old header becoming the new one;
-    // every other old sector was cleared to zeros exactly once.
-    CHECK_EQ(f.dev.violations, 1u);
-    CHECK_EQ(f.dev.clear_sector_writes, old_sectors - 1);
+    CHECK(f.dev.max_writes(lo, hi) <= 2u);   // sector 0: cleared, then the header flush
+    // Every old sector was cleared to zeros exactly once, backwards, sector 0 alone and last.
+    CHECK_EQ(f.dev.violations, 0u);
+    CHECK_EQ(f.dev.clear_sector_writes, old_sectors);
+    {
+        bool descending = true;
+        uint32_t prev = UINT32_MAX;
+        size_t n = 0;
+        for (auto &w : f.dev.write_log) {
+            if (n++ >= (size_t)(f.dev.write_calls - w0) - 1) {
+                break;   // the last write is the header flush
+            }
+            descending = descending && w.first + w.second <= prev;
+            prev = w.first;
+        }
+        CHECK(descending);
+        CHECK(f.dev.write_log.size() >= 2);
+        if (f.dev.write_log.size() >= 2) {
+            auto &last_clear = f.dev.write_log[f.dev.write_log.size() - 2];
+            CHECK(last_clear.first == lo && last_clear.second == 1u);
+        }
+    }
     CHECK(!log.read_day(day0, txt, 100));   // day 0 is gone
     CHECK(log.read_day(day0 + 1, txt, 1 << 20));
     CHECK_EQ(txt, e1);
@@ -439,7 +510,9 @@ static void test_reuse_clear_interrupted()
     // Fail the third clearing write: clearing goes backwards, so the slot stays "data then
     // zeros" and a retry finds the true remaining end.
     f.dev.fail_write_at = f.dev.write_calls + 3;
+    f.dev.clear_ranges.push_back(std::make_pair(f.lba(0), f.lba(0) + f.slot_sectors));
     PreallocTextLog log(&f.res, DIR_, "message", 1);
+    log.set_options(opts(0));
     CHECK(!log.append(d1, "x"));
     CHECK_EQ(log.dropped(), 1u);
     std::string partial = f.slot_text(0);
@@ -453,6 +526,7 @@ static void test_reuse_clear_interrupted()
             break;
         }
     }
+    CHECK_EQ(f.dev.violations, 0u);
 }
 
 static void test_multiblock_and_sanitize()
@@ -481,6 +555,7 @@ static void test_io_failures()
     {
         TextFixture f(1, 256);
         PreallocTextLog log(&f.res, DIR_, "message", 1);
+        log.set_options(opts(0));
         time_t t = local_time(2026, 12, 21, 15, 0);
         f.dev.fail_read_at = 1;
         CHECK(!log.append(t, "a"));
@@ -494,6 +569,7 @@ static void test_io_failures()
     {
         TextFixture f(1, 256);
         PreallocTextLog log(&f.res, DIR_, "message", 1, 4096);
+        log.set_options(opts(0));
         time_t t = local_time(2026, 12, 21, 15, 0);
         std::string expect = header("2026-12-21");
         unsigned i = 0;
@@ -511,10 +587,11 @@ static void test_io_failures()
         CHECK_EQ(f.dev.violations, 0u);
     }
     // 3. A line longer than a block whose second block write fails: its head is on the card
-    //    already, so it is ended there with '\n' and later lines stay intact.
+    //    already, so it is ended there with "#TRUNC\n" and later lines stay intact.
     {
         TextFixture f(1, 256);
         PreallocTextLog log(&f.res, DIR_, "message", 1, 4096);
+        log.set_options(opts(0));
         time_t t = local_time(2026, 12, 21, 15, 0);
         f.dev.fail_write_at = 2;
         CHECK(!log.append(t, std::string(9000, 'H')));
@@ -522,7 +599,10 @@ static void test_io_failures()
         CHECK(log.flush());
         std::string got = f.slot_text(0);
         std::string hdr = header("2026-12-21");
-        CHECK_EQ(got, hdr + std::string(4096 - hdr.size(), 'H') + "\ntail\n");
+        CHECK_EQ(got, hdr + std::string(4096 - hdr.size(), 'H') + "#TRUNC\ntail\n");
+        std::string l;
+        CHECK(log.last_line(t, l));
+        CHECK_EQ(l, std::string("tail"));
         CHECK_EQ(log.dropped(), 1u);
     }
     // 4. Flush failure keeps the data and a later tick writes it.
@@ -542,6 +622,7 @@ static void test_io_failures()
     {
         TextFixture f(1, 256);
         PreallocTextLog log(&f.res, DIR_, "message", 1);
+        log.set_options(opts(0));
         time_t t = local_time(2026, 12, 21, 15, 0);
         f.res.fail = true;
         CHECK(!log.append(t, "a"));
@@ -551,7 +632,7 @@ static void test_io_failures()
         CHECK_EQ(log.dropped(), 2u);
         long calls = f.res.calls;
         CHECK(log.append(t, "c"));
-        CHECK_EQ(f.res.calls, calls);   // extent is cached per slot
+        CHECK_EQ(f.res.calls, calls);   // no resolve while the day stays open
         CHECK(log.flush());
         CHECK_EQ(f.slot_text(0), header("2026-12-21") + "b\nc\n");
     }
@@ -594,6 +675,8 @@ static void test_random_reboots_and_crashes()
     std::string durable = header("2026-12-21"), pending;
     PreallocTextLog *log = new PreallocTextLog(&f.res, DIR_, "message", 1, 4096, 60);
     unsigned flushes = 0, reboots = 0, crashes = 0, garbage_sectors = 0;
+    std::set<uint32_t> garbage;   // sectors holding crash garbage: the only ones a write may change
+    f.dev.rewrite_ok = [&garbage](uint32_t lba) { return garbage.count(lba) != 0; };
     for (unsigned i = 0; i < 4000; i++) {
         unsigned op = next() % 100;
         if (op < 85) {
@@ -615,7 +698,7 @@ static void test_random_reboots_and_crashes()
             log = new PreallocTextLog(&f.res, DIR_, "message", 1, 4096, 60);
             reboots++;
             std::string txt;
-            CHECK(log->read_day(PreallocTextLog::day_number(t), txt, 1 << 20));
+            CHECK(read_all(*log, PreallocTextLog::day_number(t), txt, 1 + next() % 3000));
             CHECK(txt == durable);
         } else {
             // Power cut: whole blocks written by appends are on the card, RAM is lost.
@@ -624,7 +707,7 @@ static void test_random_reboots_and_crashes()
             std::vector<uint8_t> card = f.dev.data;
             log = new PreallocTextLog(&f.res, DIR_, "message", 1, 4096, 60);
             std::string txt;
-            CHECK(log->read_day(PreallocTextLog::day_number(t), txt, 1 << 20));
+            CHECK(read_all(*log, PreallocTextLog::day_number(t), txt, 1 + next() % 3000));
             // The card holds the durable text plus any whole blocks written since.
             CHECK(txt.compare(0, durable.size(), durable) == 0);
             CHECK(txt.size() <= durable.size() + pending.size());
@@ -637,6 +720,9 @@ static void test_random_reboots_and_crashes()
             }
             if (g > txt.size()) {
                 garbage_sectors += (unsigned)((g + 511) / 512 - txt.size() / 512);
+                for (size_t s = txt.size() / 512; s < (g + 511) / 512; s++) {
+                    garbage.insert(f.lba(0) + (uint32_t)s);
+                }
             }
             durable = txt;
             pending.clear();
@@ -652,11 +738,12 @@ static void test_random_reboots_and_crashes()
     delete log;
     durable += pending;
     CHECK_EQ(f.slot_text(0), durable);
-    CHECK(f.dev.violations <= garbage_sectors);
+    CHECK_EQ(f.dev.violations, 0u);
+    CHECK(f.dev.garbage_rewrites <= garbage_sectors);
     CHECK(f.guards_intact());
     printf("  random: %zu bytes, %u flushes, %u reboots, %u power cuts, %u changed sectors "
            "(<= %u crash-garbage sectors), max %u writes/sector\n",
-           durable.size(), flushes, reboots, crashes, f.dev.violations, garbage_sectors,
+           durable.size(), flushes, reboots, crashes, f.dev.garbage_rewrites, garbage_sectors,
            f.dev.max_writes(f.lba(0), f.lba(0) + f.slot_sectors));
 }
 
@@ -670,6 +757,7 @@ static void test_random_write_failures()
     auto next = [&rng]() { rng = rng * 1103515245u + 12345u; return (rng >> 8) & 0xffff; };
     time_t t = local_time(2026, 12, 21, 2, 0);
     PreallocTextLog log(&f.res, DIR_, "message", 1, 4096, 60);
+    log.set_options(opts(0));
     struct Ev {
         bool ok;
         std::string line;
@@ -710,14 +798,17 @@ static void test_random_write_failures()
                 break;
             }
             p = nl + 1;
-        } else if (nl != std::string::npos && !got.empty() && got.size() < e.line.size() &&
-                   e.line.compare(0, got.size(), got) == 0) {
-            heads++;
+        } else if (nl != std::string::npos && got.size() > 6 &&
+                   got.compare(got.size() - 6, 6, "#TRUNC") == 0 &&
+                   got.size() - 6 < e.line.size() &&
+                   e.line.compare(0, got.size() - 6, got, 0, got.size() - 6) == 0) {
+            heads++;   // a truncated head always carries the marker
             p = nl + 1;
         }
     }
     CHECK(good);
     CHECK_EQ(p, txt.size());
+    CHECK_EQ(f.dev.violations, 0u);
     printf("  failures: %u of %zu lines refused, %u truncated heads\n", refused, evs.size(),
            heads);
 }
@@ -748,8 +839,10 @@ static std::vector<uint8_t> fake_jpeg(size_t n, uint8_t seed)
     for (size_t i = 0; i < n; i++) {
         v[i] = (uint8_t)(seed + i * 7);
     }
-    if (n >= 2) {
+    if (n >= 4) {
         v[0] = 0xFF;
+        v[1] = 0xD8;
+        v[n - 2] = 0xFF;
         v[n - 1] = 0xD9;
     }
     return v;
@@ -762,7 +855,9 @@ static void test_image_store()
     PreallocImageStore store(&f.res, "/sdcard/img", "roi", 5, 4096, &index);
     CHECK_EQ(store.slot_path(1234), std::string("/sdcard/img/roi/001/001234.jpg"));
     time_t t = local_time(2026, 12, 21, 17, 0);
+    CHECK_EQ(store.max_image_bytes(), 4096u - PreallocImageStore::TRAILER_BYTES);
     CHECK(!store.begin(t));   // empty index
+    CHECK(store.started());
     CHECK_EQ(store.next_slot(), 0u);
 
     std::vector<uint8_t> a = fake_jpeg(1000, 1);
@@ -775,28 +870,49 @@ static void test_image_store()
     std::vector<uint8_t> out;
     CHECK(store.read(0, 1000, out));
     CHECK(out == a);
-    // Only the front part is written: 2 sectors, the last padded with zeros; the rest of the
-    // slot keeps its old bytes.
+    CHECK(store.read(0, 1000, out, (long long)t));
+    CHECK(out == a);
+    CHECK(!store.read(0, 1000, out, (long long)t + 1));   // another time: not this image
+    CHECK(!store.read(0, 999, out));                       // another length
+    // Only the front part is written: 2 sectors, the last padded with zeros and ending with
+    // the trailer; the rest of the slot keeps its old bytes.
     CHECK_EQ(f.img.wcount[f.lba(0)], 1u);
     CHECK_EQ(f.img.wcount[f.lba(0) + 1], 1u);
     CHECK_EQ(f.img.wcount[f.lba(0) + 2], 0u);
     CHECK_EQ(f.img.data[(size_t)f.lba(0) * 512 + 1000], 0u);
-    CHECK_EQ(f.img.data[(size_t)f.lba(0) * 512 + 1023], 0u);
+    CHECK_EQ(f.img.data[(size_t)f.lba(0) * 512 + 1023 - 20], 0u);
+    CHECK_EQ(memcmp(&f.img.data[(size_t)f.lba(0) * 512 + 1024 - 20], "AIMG", 4), 0);
     CHECK_EQ(f.img.data[(size_t)f.lba(0) * 512 + 1024], 0xEEu);
 
     // Oversize and empty images are refused without touching the ring.
-    std::vector<uint8_t> big = fake_jpeg(4097, 2);
+    std::vector<uint8_t> big = fake_jpeg(4077, 2);
     CHECK(!store.save(t, "big.jpg", big.data(), big.size()));
     CHECK(!store.save(t, "empty.jpg", big.data(), 0));
     CHECK_EQ(store.next_slot(), 1u);
-    CHECK(!store.read(0, 4097, out));
+    CHECK(!store.read(0, 4077, out));
+    std::vector<uint8_t> notjpeg(100, 0x11);
+    CHECK(!store.save(t, "x.jpg", notjpeg.data(), notjpeg.size()));
+    CHECK_EQ(store.next_slot(), 1u);
 
-    // Exactly one slot, whole sectors (no padding write).
-    std::vector<uint8_t> full = fake_jpeg(4096, 3);
+    // Exactly fills the slot with its trailer.
+    std::vector<uint8_t> full = fake_jpeg(4076, 3);
     CHECK(store.save(t, "full.jpg", full.data(), full.size(), &slot));
     CHECK_EQ(slot, 1u);
-    CHECK(store.read(1, 4096, out));
+    CHECK(store.read(1, 4076, out));
     CHECK(out == full);
+    // A JPEG ending exactly on a sector boundary gets its trailer in one extra sector.
+    std::vector<uint8_t> whole = fake_jpeg(2048, 5);
+    ImageFixture g(1, 8);
+    PreallocImageStore one(&g.res, "/sdcard/img", "roi", 1, 4096, nullptr);
+    CHECK(one.save(t, "w.jpg", whole.data(), whole.size()));
+    CHECK_EQ(g.img.wcount[g.lba(0) + 4], 1u);
+    CHECK_EQ(g.img.wcount[g.lba(0) + 5], 0u);
+    CHECK(one.read(0, 2048, out, (long long)t));
+    CHECK(out == whole);
+    std::vector<uint8_t> small(2048);
+    CHECK(one.read(0, 2048, small.data(), small.size(), (long long)t));
+    CHECK(small == whole);
+    CHECK(!one.read(0, 2048, small.data(), 2047));
 
     // Ring wraparound: slots 2,3,4 then 0 again.
     for (uint32_t i = 2; i < 6; i++) {
@@ -830,8 +946,11 @@ static void test_image_store()
     PreallocImageStore rebooted(&f.res, "/sdcard/img", "roi", 5, 4096, &index2);
     CHECK(rebooted.begin(tomorrow + 60));
     CHECK_EQ(rebooted.next_slot(), 1u);
-    // Two days later nothing is found: start at 0.
-    CHECK(!rebooted.begin(local_time(2026, 12, 24, 12, 0)));
+    // Two days later the newest line is still found (every retained day is searched).
+    CHECK(rebooted.begin(local_time(2026, 12, 24, 12, 0)));
+    CHECK_EQ(rebooted.next_slot(), 1u);
+    // Beyond the index's retention (4 days) nothing is found: start at 0.
+    CHECK(!rebooted.begin(local_time(2026, 12, 26, 12, 0)));
     CHECK_EQ(rebooted.next_slot(), 0u);
 
     // A failed image write advances the ring and adds no index line.
@@ -852,6 +971,9 @@ static void test_image_store()
     CHECK(PreallocImageStore::parse_index_line(good.data(), good.size(), &k, &s, &l, &ut));
     CHECK(k == "roi" && s == 12 && l == 3456 && ut == 1797000000LL);
     std::string bad1 = "x,roi,1,2,n", bad2 = "1,roi,1,2", bad3 = "1,,1,2,n", bad4 = "1,r,99999999999,2,n";
+    std::string bad5 = "1797000000,roi,12,3456,a.jp#TRUNC", bad6 = "1797000000,roi,12,34#TRUNC";
+    CHECK(!PreallocImageStore::parse_index_line(bad5.data(), bad5.size(), &k, &s, &l, &ut));
+    CHECK(!PreallocImageStore::parse_index_line(bad6.data(), bad6.size(), &k, &s, &l, &ut));
     CHECK(!PreallocImageStore::parse_index_line(bad1.data(), bad1.size(), &k, &s, &l, &ut));
     CHECK(!PreallocImageStore::parse_index_line(bad2.data(), bad2.size(), &k, &s, &l, &ut));
     CHECK(!PreallocImageStore::parse_index_line(bad3.data(), bad3.size(), &k, &s, &l, &ut));
@@ -865,7 +987,7 @@ static void test_image_index_in_ram()
     PreallocTextLog index(&f.text.res, "/sdcard/log/message", "images", 4);
     PreallocImageStore store(&f.res, "/sdcard/img", "roi", 3, 4096, &index);
     time_t t = local_time(2026, 12, 21, 18, 0);
-    std::vector<uint8_t> j = fake_jpeg(512, 4);
+    std::vector<uint8_t> j = fake_jpeg(512 - PreallocImageStore::TRAILER_BYTES, 4);
     CHECK(store.save(t, "a.jpg", j.data(), j.size()));
     CHECK(store.save(t, "b.jpg", j.data(), j.size()));
     CHECK_EQ(f.text.dev.write_calls, 0L);
@@ -873,7 +995,835 @@ static void test_image_index_in_ram()
     CHECK(other.begin(t));
     CHECK_EQ(other.next_slot(), 2u);
     CHECK_EQ(f.img.wcount[f.lba(0)], 1u);
-    CHECK_EQ(f.img.wcount[f.lba(0) + 1], 0u);   // 512 bytes: exactly one sector
+    CHECK_EQ(f.img.wcount[f.lba(0) + 1], 0u);   // 492 bytes + trailer: exactly one sector
+}
+
+// --- regression tests for the review findings (from /tmp/review-C/adv) -----------------------
+
+static bool all_zero_range(const FakeDev &dev, uint32_t lo, uint32_t hi)
+{
+    for (size_t i = (size_t)lo * 512; i < (size_t)hi * 512; i++) {
+        if (dev.data[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::string slot_bytes(const FakeDev &dev, uint32_t lba, uint32_t sectors)
+{
+    return std::string((const char *)&dev.data[(size_t)lba * 512], (size_t)sectors * 512);
+}
+
+static void test_zero_sector_inside_text()
+{
+    // adv.cpp case 1 and hole2.cpp: a zeroed sector inside the text (card fault or torn write)
+    // must not be taken for the end: nothing after it may be overwritten, appends go after the
+    // real end, and readers skip the hole.
+    for (uint32_t hole : {1u, 20u, 128u, 170u}) {
+        TextFixture f(1, 1024);
+        time_t t = local_time(2026, 12, 21, 9, 0);
+        long day = PreallocTextLog::day_number(t);
+        std::string expect = header("2026-12-21");
+        {
+            PreallocTextLog l(&f.res, DIR_, "message", 1);
+            for (int i = 0; i < 2000; i++) {
+                std::string line = "line " + std::to_string(i) + " xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+                CHECK(l.append(t, line));
+                expect += line + "\n";
+            }
+            CHECK(l.flush());
+        }
+        uint32_t used = (uint32_t)((expect.size() + 511) / 512);
+        CHECK(hole < used);
+        memset(&f.dev.data[(size_t)(f.lba(0) + hole) * 512], 0, 512);
+        std::string without = expect.substr(0, hole * 512) + expect.substr(hole * 512 + 512);
+        f.dev.reset_counts();
+        {
+            PreallocTextLog l(&f.res, DIR_, "message", 1);
+            std::string last;
+            CHECK(l.last_line(t, last));   // found across the hole, from the card
+            CHECK_EQ(last, std::string("line 1999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+            CHECK(l.append(t, "AFTER-HOLE"));
+            CHECK(l.flush());
+            std::string got;
+            CHECK(read_all(l, day, got, 777));
+            CHECK_EQ(got, without + "AFTER-HOLE\n");
+        }
+        CHECK_EQ(f.dev.violations, 0u);
+        std::string all = slot_bytes(f.dev, f.lba(0), f.slot_sectors);
+        CHECK_EQ(all.find("AFTER-HOLE"), expect.size());
+        {
+            PreallocTextLog l(&f.res, DIR_, "message", 1);
+            CHECK(l.append(t, "AFTER-REBOOT"));
+            CHECK(l.flush());
+            std::string got;
+            CHECK(read_all(l, day, got, 512));   // closed path is not used: day is open
+            CHECK_EQ(got, without + "AFTER-HOLE\nAFTER-REBOOT\n");
+        }
+        {
+            PreallocTextLog l(&f.res, DIR_, "message", 1);   // closed-day read from the card
+            std::string got;
+            CHECK(read_all(l, day, got, 4096));
+            CHECK_EQ(got, without + "AFTER-HOLE\nAFTER-REBOOT\n");
+            CHECK(l.read_day(day, got, 2048));
+            CHECK_EQ(without.compare(0, got.size(), got), 0);
+            CHECK(got.size() > 1900 && got.back() == '\n');
+        }
+        CHECK_EQ(f.dev.violations, 0u);
+        CHECK(f.guards_intact());
+    }
+}
+
+static void test_header_sector_lost()
+{
+    // Sector 0 of today's slot zeroed while text follows: the header is written back into the
+    // zero sector and appends continue after the text; nothing non-zero is overwritten.
+    TextFixture f(1, 256);
+    time_t t = local_time(2026, 12, 21, 9, 0);
+    std::string expect = header("2026-12-21");
+    {
+        PreallocTextLog l(&f.res, DIR_, "message", 1);
+        for (int i = 0; i < 100; i++) {
+            CHECK(l.append(t, make_line(i)));
+            expect += make_line(i) + "\n";
+        }
+    }
+    memset(&f.dev.data[(size_t)f.lba(0) * 512], 0, 512);
+    f.dev.reset_counts();
+    PreallocTextLog l(&f.res, DIR_, "message", 1);
+    CHECK(l.append(t, "next"));
+    CHECK(l.flush());
+    std::string got;
+    CHECK(read_all(l, PreallocTextLog::day_number(t), got));
+    CHECK_EQ(got, header("2026-12-21") + expect.substr(512) + "next\n");
+    CHECK_EQ(f.dev.violations, 0u);
+}
+
+static void test_image_begin_after_gap()
+{
+    // adv.cpp case 2: a day without captures must not restart the ring at slot 0.
+    TextFixture tf(4, 256);
+    PreallocTextLog idx(&tf.res, "/sdcard/log/message", "images", 4);
+    ImageFixture f(10, 8);
+    time_t d1 = local_time(2026, 12, 21, 9, 0);
+    PreallocImageStore s(&f.res, "/sdcard/img", "roi", 10, 4096, &idx);
+    CHECK(!s.begin(d1));
+    std::vector<uint8_t> j = fake_jpeg(1000, 7);
+    for (int i = 0; i < 6; i++) {
+        CHECK(s.save(d1 + i, "a.jpg", j.data(), j.size()));
+    }
+    CHECK(idx.flush());
+    CHECK_EQ(s.next_slot(), 6u);
+    PreallocImageStore s2(&f.res, "/sdcard/img", "roi", 10, 4096, &idx);
+    CHECK(s2.begin(local_time(2026, 12, 23, 9, 0)));   // nothing on the 22nd
+    CHECK_EQ(s2.next_slot(), 6u);
+    PreallocTextLog idx2(&tf.res, "/sdcard/log/message", "images", 4);   // after a reboot
+    PreallocImageStore s3(&f.res, "/sdcard/img", "roi", 10, 4096, &idx2);
+    CHECK(s3.begin(local_time(2026, 12, 24, 9, 0)));
+    CHECK_EQ(s3.next_slot(), 6u);
+    // An unreadable index day: begin() does not start (save() retries), and starts after three
+    // failures with what it found.
+    PreallocImageStore s4(&f.res, "/sdcard/img", "roi", 10, 4096, &idx2);
+    tf.dev.fail_all_reads = true;
+    CHECK(!s4.begin(local_time(2026, 12, 24, 9, 0)));
+    CHECK(!s4.started());
+    tf.dev.fail_all_reads = false;
+    CHECK(s4.begin(local_time(2026, 12, 24, 9, 0)));
+    CHECK_EQ(s4.next_slot(), 6u);
+}
+
+static void test_image_clock_unset()
+{
+    // adv.cpp case 2b: no images or index lines with a clock before 2020; begin() again after
+    // the first time sync, or save() does it.
+    TextFixture tf(4, 256);
+    PreallocTextLog idx(&tf.res, "/sdcard/log/message", "images", 4);
+    ImageFixture f(10, 8);
+    time_t d1 = local_time(2026, 12, 21, 9, 0);
+    {
+        PreallocImageStore s(&f.res, "/sdcard/img", "roi", 10, 4096, &idx);
+        std::vector<uint8_t> j = fake_jpeg(1000, 1);
+        for (int i = 0; i < 3; i++) {
+            CHECK(s.save(d1 + i, "a.jpg", j.data(), j.size()));
+        }
+    }
+    PreallocImageStore s3(&f.res, "/sdcard/img", "roi", 10, 4096, &idx);
+    CHECK(!s3.begin(1000));
+    CHECK(!s3.started());
+    std::vector<uint8_t> j = fake_jpeg(1000, 2);
+    long w = f.img.write_calls;
+    uint32_t dropped = idx.dropped();
+    CHECK(!s3.save(1000, "b.jpg", j.data(), j.size()));
+    CHECK_EQ(f.img.write_calls, w);
+    CHECK_EQ(idx.dropped(), dropped);
+    // First save after the time sync recovers the ring itself.
+    uint32_t slot = 99;
+    CHECK(s3.save(d1 + 100, "c.jpg", j.data(), j.size(), &slot));
+    CHECK_EQ(slot, 3u);
+    CHECK(s3.begin(d1 + 101));   // and begin() may be called again
+    CHECK_EQ(s3.next_slot(), 4u);
+}
+
+static void test_image_stale_index()
+{
+    // A stale index line (slot reused after the ring wrapped, or a torn image write) must not
+    // serve the wrong image.
+    TextFixture tf(4, 256);
+    PreallocTextLog idx(&tf.res, "/sdcard/log/message", "images", 4);
+    ImageFixture f(2, 8);
+    PreallocImageStore s(&f.res, "/sdcard/img", "roi", 2, 4096, &idx);
+    time_t t = local_time(2026, 12, 21, 10, 0);
+    std::vector<uint8_t> a = fake_jpeg(1500, 1), b = fake_jpeg(1500, 2), c = fake_jpeg(3000, 3);
+    uint32_t sa, sb, sc;
+    CHECK(s.save(t, "a.jpg", a.data(), a.size(), &sa));
+    CHECK(s.save(t + 1, "b.jpg", b.data(), b.size(), &sb));
+    std::vector<uint8_t> out;
+    CHECK(s.read(sa, a.size(), out, (long long)t) && out == a);
+    // Same length and slot, newer image: the old line's time no longer matches.
+    CHECK(s.save(t + 2, "a2.jpg", b.data(), b.size(), &sc));
+    CHECK_EQ(sc, sa);
+    CHECK(!s.read(sa, a.size(), out, (long long)t));
+    CHECK(s.read(sa, b.size(), out, (long long)t + 2) && out == b);
+    // A torn write of a longer image: the old line's length/time no longer match, and the new
+    // image's head without its trailer is not served either.
+    f.img.fail_write_at = f.img.write_calls + 2;   // first chunk lands, the rest fails
+    CHECK(!s.save(t + 3, "c.jpg", c.data(), c.size(), &sc));
+    CHECK_EQ(sc, sb);
+    CHECK(!s.read(sb, b.size(), out, (long long)t + 1));
+    CHECK(!s.read(sb, c.size(), out));
+    // A flipped byte fails the CRC.
+    CHECK(s.save(t + 4, "c.jpg", c.data(), c.size(), &sc));
+    CHECK(s.read(sc, c.size(), out, (long long)t + 4) && out == c);
+    f.img.data[(size_t)f.lba(sc) * 512 + 100] ^= 1;
+    CHECK(!s.read(sc, c.size(), out));
+    CHECK(out.empty());
+    CHECK_EQ(PreallocImageStore::crc32((const uint8_t *)"123456789", 9), 0xCBF43926u);
+}
+
+static void test_dead_card_backoff()
+{
+    // adv.cpp case 3: a dead card is not probed for every log line.
+    FakeResolver res;
+    res.fail = true;
+    PreallocTextLog l(&res, DIR_, "message", 32);
+    time_t t = local_time(2026, 12, 21, 9, 0);
+    for (int i = 0; i < 1000; i++) {
+        CHECK(!l.append(t + i / 100, "x"));   // 10 s of logging
+    }
+    CHECK(res.calls <= 32);   // one probe (the slot scan), then back-off
+    CHECK_EQ(l.dropped(), 1000u);
+    CHECK(l.io_errors() >= 1u);
+    long calls = res.calls;
+    CHECK(!l.append(t + 31, "x"));   // back-off over: one more probe
+    CHECK(res.calls > calls);
+    CHECK(res.calls <= calls + 32);
+
+    // Device I/O errors with an open day: lines in the RAM block keep going, the full block is
+    // not retried for every line, and everything is written once the card answers again.
+    TextFixture f(1, 256);
+    PreallocTextLog g(&f.res, DIR_, "message", 1, 4096);
+    PreallocTextOptions o;
+    o.retry_seconds = 45;
+    g.set_options(o);
+    std::string expect = header("2026-12-21");
+    unsigned i = 0;
+    while (expect.size() < 3900) {
+        CHECK(g.append(t, make_line(i)));
+        expect += make_line(i++) + "\n";
+    }
+    f.dev.fail_all_writes = true;
+    CHECK(!g.append(t, std::string(400, 'L')));   // needs the block written: fails, backs off
+    long writes = f.dev.write_calls;
+    for (int k = 0; k < 500; k++) {
+        CHECK(!g.append(t + 10, std::string(400, 'M')));
+    }
+    CHECK_EQ(f.dev.write_calls, writes);   // no write attempts during the back-off
+    g.tick(t + 30);
+    CHECK_EQ(f.dev.write_calls, writes);
+    f.dev.fail_all_writes = false;
+    CHECK(g.append(t + 46, "back"));   // back-off over: the block is retried and written
+    expect += "back\n";
+    CHECK(g.flush());
+    CHECK_EQ(f.slot_text(0), expect);
+    CHECK_EQ(g.dropped(), 501u);
+    CHECK_EQ(f.dev.violations, 0u);
+}
+
+static void test_preclear_bounded()
+{
+    // adv.cpp case 4: the midnight clear must not be one big synchronous rewrite. tick()
+    // clears tomorrow's slot a bounded number of sectors at a time in the evening, backwards
+    // and header last; the first line after midnight then writes almost nothing.
+    const unsigned S = 8192;
+    TextFixture f(2, S);
+    time_t day1 = local_time(2026, 12, 21, 9, 0);
+    {
+        // Fill both slots: the 20th (slot of the 22nd) and the 21st.
+        PreallocTextLog l(&f.res, DIR_, "message", 2);
+        std::string line(200, 'q');
+        time_t d0 = local_time(2026, 12, 20, 9, 0);
+        while (l.append(d0, line)) {
+        }
+        CHECK(l.append(day1, line));
+        CHECK(l.flush());
+    }
+    long day0 = PreallocTextLog::day_number(local_time(2026, 12, 20, 9, 0));
+    unsigned s0 = (unsigned)(day0 % 2);
+    uint32_t lo = f.lba(s0), hi = lo + S;
+    f.dev.reset_counts();
+    f.dev.clear_ranges.push_back(std::make_pair(lo, hi));
+    PreallocTextLog l(&f.res, DIR_, "message", 2);
+    l.set_options(opts(30, 256, 6 * 3600));
+    CHECK(l.append(day1, "morning"));
+    l.tick(local_time(2026, 12, 21, 12, 0));   // outside the window: no clearing
+    CHECK_EQ(f.dev.total_sector_writes(lo, hi), 0u);
+    unsigned ticks = 0;
+    uint64_t max_per_tick = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> clears;
+    for (time_t t = local_time(2026, 12, 21, 18, 0); t < local_time(2026, 12, 22, 0, 0); t += 30) {
+        uint64_t before = f.dev.total_sector_writes(lo, hi);
+        size_t log_before = f.dev.write_log.size();
+        l.tick(t);
+        uint64_t n = f.dev.total_sector_writes(lo, hi) - before;
+        max_per_tick = n > max_per_tick ? n : max_per_tick;
+        for (size_t k = log_before; k < f.dev.write_log.size(); k++) {
+            if (f.dev.write_log[k].first >= lo && f.dev.write_log[k].first < hi) {
+                clears.push_back(f.dev.write_log[k]);
+            }
+        }
+        ticks++;
+    }
+    CHECK(max_per_tick <= 256u);
+    CHECK(max_per_tick > 0u);
+    // Strictly backwards, sector 0 alone and last.
+    bool desc = true;
+    for (size_t k = 1; k < clears.size(); k++) {
+        desc = desc && clears[k].first + clears[k].second <= clears[k - 1].first;
+    }
+    CHECK(desc);
+    CHECK(!clears.empty() && clears.back().first == lo && clears.back().second == 1u);
+    CHECK(all_zero_range(f.dev, lo, hi));
+    CHECK_EQ(f.dev.violations, 0u);
+    // Before midnight the day stays readable in full on the other slot; after midnight the
+    // first line writes nothing synchronously (the header is written with the first block).
+    long w2 = f.dev.write_calls;
+    CHECK(l.append(local_time(2026, 12, 22, 0, 0, 5), "new day"));
+    CHECK(f.dev.write_calls - w2 <= 1);   // only the flush of the 21st's partial block
+    CHECK(l.flush());
+    CHECK_EQ(f.slot_text(s0), header("2026-12-22") + "new day\n");
+    printf("  preclear: %u ticks, max %llu sectors per tick, %zu clearing writes\n", ticks,
+           (unsigned long long)max_per_tick, clears.size());
+
+    // Without ticks the day change still clears synchronously (fallback), and a pre-clear that
+    // was cut short (reboot) is finished from where it stopped.
+    TextFixture g(2, 512);
+    {
+        PreallocTextLog a(&g.res, DIR_, "message", 2);
+        for (unsigned i = 0; i < 1000; i++) {
+            CHECK(a.append(local_time(2026, 12, 20, 9, 0), make_line(i)));
+        }
+        CHECK(a.append(day1, "x"));
+        CHECK(a.flush());
+        a.set_options(opts(30, 16, 6 * 3600));
+        a.tick(local_time(2026, 12, 21, 23, 0));   // clears 16 sectors only
+    }
+    uint32_t glo = g.lba(s0);
+    g.dev.reset_counts();
+    g.dev.clear_ranges.push_back(std::make_pair(glo, glo + 512));
+    PreallocTextLog b(&g.res, DIR_, "message", 2);
+    CHECK(b.append(local_time(2026, 12, 22, 0, 1), "y"));
+    CHECK(b.flush());
+    CHECK_EQ(g.slot_text(s0), header("2026-12-22") + "y\n");
+    CHECK_EQ(g.dev.violations, 0u);
+    CHECK(g.dev.clear_sector_writes > 0u);
+}
+
+static void test_bad_manifest_and_caps()
+{
+    // Huge slot counts must not allocate per-slot tables or crash: the writers are disabled.
+    FakeResolver res;
+    PreallocTextLog big(&res, DIR_, "message", 1000000);
+    CHECK_EQ(big.slot_count(), 0u);
+    CHECK(!big.append(local_time(2026, 12, 21, 9, 0), "x"));
+    CHECK_EQ(big.dropped(), 1u);
+    std::string out;
+    CHECK(!big.read_day(20808, out, 100));
+    big.tick(local_time(2026, 12, 21, 9, 0));
+    CHECK(big.flush());
+    PreallocTextLog ok(&res, DIR_, "message", PreallocTextLog::MAX_SLOTS, 1 << 20);
+    CHECK_EQ(ok.slot_count(), PreallocTextLog::MAX_SLOTS);
+    PreallocImageStore img(&res, "/sdcard/img", "roi", 2000000, 4096, nullptr);
+    CHECK_EQ(img.slot_count(), 0u);
+    PreallocImageStore img2(&res, "/sdcard/img", "roi", 10, 64u * 1024 * 1024, nullptr);
+    CHECK_EQ(img2.slot_count(), 0u);
+    std::vector<uint8_t> j = fake_jpeg(100, 1);
+    CHECK(!img2.save(local_time(2026, 12, 21, 9, 0), "a.jpg", j.data(), j.size()));
+}
+
+static void test_read_day_chunk()
+{
+    // Chunked reads give the same text for any buffer size, from RAM and from the card.
+    TextFixture f(2, 512);
+    PreallocTextLog l(&f.res, DIR_, "message", 2, 4096);
+    time_t t = local_time(2026, 12, 21, 9, 0);
+    long day = PreallocTextLog::day_number(t);
+    std::string expect = header("2026-12-21");
+    for (unsigned i = 0; i < 700; i++) {
+        CHECK(l.append(t, make_line(i)));
+        expect += make_line(i) + "\n";
+    }
+    for (size_t chunk : {1u, 7u, 511u, 512u, 513u, 4096u, 9000u, 300000u}) {
+        std::string got;
+        CHECK(read_all(l, day, got, chunk));
+        CHECK(got == expect);
+    }
+    CHECK(l.flush());
+    PreallocTextLog r(&f.res, DIR_, "message", 2, 4096);
+    for (size_t chunk : {1u, 100u, 512u, 1024u, 65536u}) {
+        std::string got;
+        CHECK(read_all(r, day, got, chunk));
+        CHECK(got == expect);
+    }
+    // Offsets in the middle, and past the end.
+    char buf[64];
+    size_t n;
+    uint64_t next;
+    bool eof;
+    CHECK(r.read_day_chunk(day, 1000, buf, sizeof(buf), &n, &next, &eof));
+    CHECK_EQ(n, sizeof(buf));
+    CHECK_EQ(std::string(buf, n), expect.substr(1000, 64));
+    CHECK_EQ(next, (uint64_t)1064);
+    CHECK(!eof);
+    CHECK(r.read_day_chunk(day, expect.size(), buf, sizeof(buf), &n, &next, &eof));
+    CHECK(eof && n == 0);
+    CHECK(!r.read_day_chunk(day - 1, 0, buf, sizeof(buf), &n, &next, &eof));
+    CHECK(!r.read_day_chunk(day, 0, nullptr, 10, &n, &next, &eof));
+}
+
+static void test_card_swap_invalidate()
+{
+    // Cached extents must not outlive a card swap: after invalidate() (or an I/O error) the
+    // open slot is re-resolved and its header re-checked before anything is written.
+    TextFixture f(1, 256);
+    FakeDev other(f.dev.data.size() / 512);
+    PreallocTextLog l(&f.res, DIR_, "message", 1);
+    l.set_options(opts(0));
+    time_t t = local_time(2026, 12, 21, 9, 0);
+    CHECK(l.append(t, "a"));
+    CHECK(l.flush());
+    CHECK(l.append(t, "b"));
+    // Same card, remounted: RAM lines are kept.
+    l.invalidate();
+    long calls = f.res.calls;
+    CHECK(l.flush());
+    CHECK(f.res.calls > calls);
+    CHECK_EQ(f.slot_text(0), header("2026-12-21") + "a\nb\n");
+    // Another card in the slot (other contents at that place): nothing is written there, the
+    // lines in RAM are counted as dropped, and the day is opened again on the new card.
+    CHECK(l.append(t, "c"));
+    std::string foreign = "# aiote slot day=2026-12-01 kind=message\nold\n";
+    memcpy(&other.data[(size_t)f.lba(0) * 512], foreign.data(), foreign.size());
+    f.res.add(std::string(DIR_) + "/slot_00.txt", &other, f.lba(0) + 0, 256);
+    other.clear_ranges.push_back(std::make_pair(f.lba(0), f.lba(0) + 256));
+    l.invalidate();
+    long w = other.write_calls;
+    CHECK(!l.flush());
+    CHECK_EQ(other.write_calls, w);
+    CHECK_EQ(l.dropped(), 1u);
+    CHECK(l.append(t, "d"));
+    CHECK(l.flush());
+    CHECK_EQ(other.text(f.lba(0), 256), header("2026-12-21") + "d\n");
+    CHECK_EQ(other.violations, 0u);
+    // An I/O error drops the extent cache too: the retry re-resolves and re-checks the header.
+    other.fail_write_at = other.write_calls + 1;
+    CHECK(l.append(t, "e"));
+    CHECK(!l.flush());
+    calls = f.res.calls;
+    CHECK(l.flush());
+    CHECK(f.res.calls > calls);
+    CHECK_EQ(other.text(f.lba(0), 256), header("2026-12-21") + "d\ne\n");
+    CHECK_EQ(l.dropped(), 1u);
+}
+
+static void test_clock_jump()
+{
+    // A bad forward clock jump must not wipe a retained day.
+    TextFixture f(4, 256);
+    PreallocTextLog l(&f.res, DIR_, "message", 4);
+    time_t t = local_time(2026, 12, 21, 9, 0);
+    long day = PreallocTextLog::day_number(t);
+    for (long d = 0; d < 4; d++) {
+        CHECK(l.append(t - (3 - d) * 86400, "day " + std::to_string(d)));
+    }
+    CHECK(l.flush());
+    std::string snapshot = slot_bytes(f.dev, f.lba(0), 4 * 256);
+    // One bad timestamp 101 days ahead (slot of the 18th), then the clock is right again.
+    time_t bad = t + 101 * 86400;
+    CHECK(l.append(bad, "glitch"));
+    CHECK_EQ(l.current_day(), day);
+    CHECK(l.append(t + 60, "fine"));
+    CHECK(l.flush());
+    std::string txt;
+    CHECK(read_all(l, day - 3, txt));
+    CHECK_EQ(txt, header("2026-12-18") + "day 0\n");
+    CHECK(read_all(l, day, txt));
+    CHECK_EQ(txt, header("2026-12-21") + "day 3\nglitch\nfine\n");
+    for (unsigned sl = 0; sl < 4; sl++) {   // the other three days are untouched
+        if (sl != (unsigned)(day % 4)) {
+            CHECK(slot_bytes(f.dev, f.lba(sl), 256) == snapshot.substr((size_t)sl * 256 * 512, 256 * 512));
+        }
+    }
+    // A lasting jump is accepted once seen twice at least 10 minutes apart.
+    CHECK(l.append(bad, "j1"));
+    CHECK(l.append(bad + 300, "j2"));
+    CHECK_EQ(l.current_day(), day);
+    CHECK(l.append(bad + 600, "j3"));
+    CHECK_EQ(l.current_day(), day + 101);
+    CHECK(l.flush());
+    CHECK(read_all(l, day + 101, txt));
+    CHECK_EQ(txt, header("2027-04-01") + "j3\n");
+    // Same at boot: the newest day on the card is the reference.
+    TextFixture g(4, 256);
+    {
+        PreallocTextLog a(&g.res, DIR_, "message", 4);
+        CHECK(a.append(t, "today"));
+    }
+    PreallocTextLog b(&g.res, DIR_, "message", 4);
+    CHECK(b.append(t + 5 * 86400, "far"));
+    CHECK_EQ(b.current_day(), day);
+    CHECK(b.append(t + 86400, "tomorrow"));   // the next day is fine at once
+    CHECK_EQ(b.current_day(), day + 1);
+    // Backwards beyond the retained window needs confirmation too.
+    CHECK(b.append(t - 10 * 86400, "old"));
+    CHECK_EQ(b.current_day(), day + 1);
+    PreallocTextLog c(&g.res, DIR_, "message", 4);
+    c.set_options(opts(30, 128, 6 * 3600, 0));   // check off
+    CHECK(c.append(t + 5 * 86400, "far"));
+    CHECK_EQ(c.current_day(), day + 5);
+}
+
+static void test_concurrent_try_lock()
+{
+    // Without the external mutex, overlapping calls are refused, never interleaved.
+    TextFixture f(1, 4096);
+    PreallocTextLog l(&f.res, DIR_, "message", 1);
+    time_t t = local_time(2026, 12, 21, 9, 0);
+    const int N = 20000;
+    int ok[2] = {0, 0};
+    auto worker = [&](int id) {
+        for (int i = 0; i < N; i++) {
+            if (l.append(t, (id ? "B" : "A") + std::to_string(i))) {
+                ok[id]++;
+            }
+            std::this_thread::yield();
+        }
+    };
+    std::thread a(worker, 0), b(worker, 1);
+    a.join();
+    b.join();
+    CHECK(l.flush());
+    CHECK_EQ((uint32_t)(ok[0] + ok[1]) + l.dropped(), (uint32_t)(2 * N));
+    std::string got;
+    CHECK(read_all(l, PreallocTextLog::day_number(t), got));
+    size_t lines = 0;
+    for (char c : got) {
+        lines += c == '\n';
+    }
+    CHECK_EQ(lines, (size_t)(ok[0] + ok[1] + 1));
+    printf("  try-lock: %d + %d accepted, %u refused\n", ok[0], ok[1], l.dropped());
+}
+
+// Day of a slot header, parsed independently of the writer.
+static long test_header_day(const uint8_t *p)
+{
+    char b[80];
+    memcpy(b, p, sizeof(b) - 1);
+    b[sizeof(b) - 1] = 0;
+    int y, m, d;
+    char kind[16];
+    if (sscanf(b, "# aiote slot day=%4d-%2d-%2d kind=%15s", &y, &m, &d, kind) != 4) {
+        return LONG_MIN;
+    }
+    char date[16];
+    snprintf(date, sizeof(date), "%04d-%02d-%02d", y % 10000, m % 100, d % 100);
+    if (memcmp(p, header(date, kind).data(), 512) != 0) {
+        return LONG_MIN;   // torn or damaged header sector
+    }
+    return PreallocTextLog::day_number(local_time(y, m, d, 12, 0));
+}
+
+static void test_multiday_random_crashes()
+{
+    // Many days over few slots (each slot is reused many times), with flushes, ticks (some days
+    // none, so the day change clears synchronously), orderly reboots, power cuts at random
+    // writes (also inside the incremental and the synchronous clear, with torn sectors), and
+    // zeroed sectors injected into the text. The fake device allows exactly three kinds of
+    // change to a non-zero byte: crash garbage after the last complete line (computed here from
+    // the card after each power cut), and all-zero writes into a slot whose header day has
+    // expired (older than the S - 1 newest days). Anything else is a violation.
+    const unsigned S = 4;
+    const uint32_t SS = 256;   // 128 KiB slots
+    TextFixture f(S, SS);
+    uint32_t rng = getenv("MDSEED") ? (uint32_t)atol(getenv("MDSEED")) : 4242;
+    auto next = [&rng]() { rng = rng * 1103515245u + 12345u; return (rng >> 8) & 0xffff; };
+    time_t t = local_time(2026, 11, 1, 0, 30);
+    long now_day = PreallocTextLog::day_number(t);
+    std::set<uint32_t> garbage;
+    f.dev.rewrite_ok = [&garbage](uint32_t lba) { return garbage.count(lba) != 0; };
+    std::map<unsigned, long> torn_header_day;   // slot -> day whose first header write tore
+    f.dev.clear_ok = [&](uint32_t lba) {
+        if (lba < GUARD || lba >= GUARD + S * SS) {
+            return false;
+        }
+        unsigned sl = (lba - GUARD) / SS;
+        long h = test_header_day(&f.dev.data[(size_t)f.lba(sl) * 512]);
+        if (h == LONG_MIN && torn_header_day.count(sl)) {
+            h = torn_header_day[sl];
+        }
+        return h != LONG_MIN && h <= now_day + 1 - (long)S;
+    };
+    struct Epoch {
+        long id;
+        std::vector<std::string> lines;
+    };
+    std::map<long, std::vector<Epoch>> model;
+    std::set<long> holey;
+    long epoch = 0;
+    PreallocTextOptions o = opts(0, 8, 4 * 3600);
+    auto make = [&]() {
+        PreallocTextLog *l = new PreallocTextLog(&f.res, DIR_, "message", S, 4096, 60);
+        l->set_options(o);
+        return l;
+    };
+    PreallocTextLog *log = make();
+    unsigned crashes = 0, clear_crashes = 0, torn_zero = 0, holes = 0, reboots = 0;
+    unsigned verified_days = 0, sync_clears = 0, lines_ok = 0;
+    bool ticks_today = true;
+    long ticks_day = now_day;
+
+    unsigned cur_step = 0;
+    auto verify = [&](PreallocTextLog &l) {
+        for (auto &kv : model) {
+            long d = kv.first;
+            // Only the S - 1 newest days are fully retained: the oldest slot may be in the
+            // middle of being cleared (torn clearing writes leave short holes there).
+            if (d <= now_day + 1 - (long)S || holey.count(d)) {
+                continue;
+            }
+            unsigned sl = (unsigned)(d % S);
+            if (test_header_day(&f.dev.data[(size_t)f.lba(sl) * 512]) != d &&
+                !(l.current_day() == d)) {
+                continue;   // pre-cleared already, or never reached the card
+            }
+            std::string txt;
+            bool ok = read_all(l, d, txt, 1 + next() % 5000);
+            if (!ok) {
+                fprintf(stderr, "  step %u day %ld: read failed (open %ld, header %ld, io %u)\n", cur_step, d,
+                        l.current_day(), test_header_day(&f.dev.data[(size_t)f.lba(sl) * 512]),
+                        l.io_errors());
+            }
+            CHECK(ok);
+            if (!ok) {
+                continue;
+            }
+            char date[32];
+            {
+                time_t base = local_time(2026, 1, 1, 12, 0);
+                time_t noon = base + (d - PreallocTextLog::day_number(base)) * 86400;
+                struct tm tm;
+                localtime_r(&noon, &tm);
+                strftime(date, sizeof(date), "%Y-%m-%d", &tm);
+            }
+            std::string h = header(date);
+            bool good = txt.compare(0, h.size(), h) == 0;
+            // Every line read must continue the current epoch, or start a later one: lines lost
+            // in a power cut are always a suffix of an epoch.
+            size_t p = h.size(), ei = 0, li = 0;
+            const std::vector<Epoch> &ep = kv.second;
+            while (good && p < txt.size()) {
+                size_t nl = txt.find('\n', p);
+                if (nl == std::string::npos) {
+                    good = false;
+                    break;
+                }
+                std::string line = txt.substr(p, nl - p);
+                p = nl + 1;
+                for (;;) {
+                    if (ei >= ep.size()) {
+                        good = false;
+                        break;
+                    }
+                    if (li < ep[ei].lines.size() && ep[ei].lines[li] == line) {
+                        li++;
+                        lines_ok++;
+                        break;
+                    }
+                    ei++;
+                    li = 0;
+                }
+            }
+            if (!good) {
+                fprintf(stderr, "  day %ld: content does not match the model (open %ld)\n", d,
+                        l.current_day());
+            }
+            CHECK(good);
+            verified_days++;
+        }
+    };
+
+    for (unsigned step = 0; step < 6000; step++) {
+        cur_step = step;
+        long d = PreallocTextLog::day_number(t);
+        if (d != ticks_day) {
+            ticks_day = d;
+            ticks_today = next() % 4 != 0;   // one day in four: no ticks (synchronous clear)
+        }
+        now_day = d;
+        unsigned op = next() % 100;
+        if (op < 70) {
+            std::string l(next() % 400, (char)('a' + step % 26));
+            l = "#" + std::to_string(step) + " " + l;
+            long w0 = f.dev.write_calls;
+            uint32_t c0 = f.dev.clear_sector_writes;
+            long before_day = log->current_day();
+            if (log->append(t, l)) {
+                CHECK_EQ(log->current_day(), d);
+                std::vector<Epoch> &ep = model[d];
+                if (ep.empty() || ep.back().id != epoch) {
+                    ep.push_back(Epoch{epoch, {}});
+                }
+                ep.back().lines.push_back(l);
+            }
+            if (before_day != d && f.dev.clear_sector_writes > c0 && f.dev.write_calls > w0) {
+                sync_clears++;
+            }
+        } else if (op < 85) {
+            if (ticks_today) {
+                log->tick(t);
+            }
+        } else if (op < 90) {
+            log->flush();
+        } else if (op < 93) {
+            if (!f.dev.dead) {
+                delete log;   // orderly reboot (unless the power cut hits its flush)
+                log = nullptr;
+                if (!f.dev.dead) {
+                    epoch++;
+                    reboots++;
+                    log = make();
+                    verify(*log);
+                }
+            }
+        } else if (op < 98) {
+            if (f.dev.crash_at < 0) {
+                f.dev.crash_at = f.dev.write_calls + 1 + next() % 6;
+                f.dev.torn_sectors = next() % 9;
+                f.dev.torn_bytes = next() % 2 ? next() % 512 : 0;
+                f.dev.torn_zero_rest = next() % 2;
+            }
+        } else {
+            // Card fault: zero one sector inside the written text of a random slot (not the
+            // header sector), and mark that slot's day as not checkable.
+            unsigned sl = next() % S;
+            long h = test_header_day(&f.dev.data[(size_t)f.lba(sl) * 512]);
+            uint32_t used = 0;
+            for (uint32_t k = SS; k-- > 1;) {
+                if (!all_zero_range(f.dev, f.lba(sl) + k, f.lba(sl) + k + 1)) {
+                    used = k;
+                    break;
+                }
+            }
+            if (h != LONG_MIN && used > 2) {
+                uint32_t k = 1 + next() % (used - 1);
+                memset(&f.dev.data[(size_t)(f.lba(sl) + k) * 512], 0, 512);
+                holey.insert(h);
+                holes++;
+            }
+        }
+        if (f.dev.dead) {
+            // A power cut happened during the last call. Did it hit a clearing write?
+            crashes++;
+            if (f.dev.crash_was_zero) {
+                clear_crashes++;
+                // A torn clear of a header sector leaves a damaged header on an expired slot.
+                for (unsigned sl = 0; sl < S; sl++) {
+                    if (f.dev.torn_lba == f.lba(sl) || f.dev.crash_lba == f.lba(sl)) {
+                        torn_header_day[sl] = LONG_MIN + 1;
+                    }
+                }
+            }
+            if (f.dev.torn_zeroed_text) {
+                torn_zero++;
+                for (unsigned sl = 0; sl < S; sl++) {
+                    if (f.dev.torn_lba >= f.lba(sl) && f.dev.torn_lba < f.lba(sl) + SS) {
+                        long h = test_header_day(&f.dev.data[(size_t)f.lba(sl) * 512]);
+                        holey.insert(h);
+                        holey.insert(d);
+                    }
+                }
+            }
+            delete log;   // its writes fail: the power is off
+            f.dev.power_on();
+            epoch++;
+            // Crash garbage: bytes after the last '\n' up to the last non-zero byte of each slot
+            // (computed from the card, not by the writer's algorithm).
+            garbage.clear();
+            for (unsigned sl = 0; sl < S; sl++) {
+                size_t base = (size_t)f.lba(sl) * 512, n = (size_t)SS * 512, last_nz = n;
+                for (size_t i = n; i-- > 0;) {
+                    if (f.dev.data[base + i]) {
+                        last_nz = i;
+                        break;
+                    }
+                }
+                if (last_nz == n) {
+                    continue;
+                }
+                size_t nl = last_nz + 1;
+                while (nl > 0 && f.dev.data[base + nl - 1] != '\n') {
+                    nl--;
+                }
+                for (size_t i = nl / 512; i <= last_nz / 512; i++) {
+                    if (nl <= last_nz) {
+                        garbage.insert(f.lba(sl) + (uint32_t)i);
+                    }
+                }
+                if (nl == 0) {
+                    torn_header_day[sl] = d;   // the header itself is crash garbage
+                }
+            }
+            log = make();
+            verify(*log);
+        }
+        t += next() % 1200;   // up to 20 minutes per step
+    }
+    if (!f.dev.dead) {
+        f.dev.crash_at = -1;   // no power cut in the final orderly shutdown
+    }
+    delete log;
+    f.dev.power_on();
+    log = make();
+    verify(*log);
+    delete log;
+    CHECK_EQ(f.dev.violations, 0u);
+    if (f.dev.violations) {
+        for (uint32_t v : f.dev.violation_lbas) {
+            fprintf(stderr, "  violation at slot %u sector %u\n", (v - GUARD) / SS, (v - GUARD) % SS);
+        }
+    }
+    CHECK(f.guards_intact());
+    CHECK(crashes > 50);
+    CHECK(clear_crashes > 0);
+    CHECK(sync_clears > 0);
+    CHECK(f.dev.clear_sector_writes > 0);
+    CHECK(verified_days > 100);
+    printf("  multiday: %ld days, %u reboots, %u power cuts (%u inside a clear, %u tore text), "
+           "%u holes, %u sync clears, %u cleared sectors, %u garbage rewrites, %u days / %u "
+           "lines verified\n",
+           now_day - PreallocTextLog::day_number(local_time(2026, 11, 1, 0, 30)) + 1, reboots,
+           crashes, clear_crashes, torn_zero, holes, sync_clears, f.dev.clear_sector_writes,
+           f.dev.garbage_rewrites, verified_days, lines_ok);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -914,6 +1864,12 @@ static void test_manifest()
         "kind=a b dir=a slots=1 bytes=512",            // token without '='
         "kind=a kind=b dir=a slots=1 bytes=512",       // duplicate key
         "kind=a dir=a slots=1 bytes=512 ext=png",
+        "kind=a dir=a slots=401 bytes=4096 ext=txt",      // text slot cap
+        "kind=a dir=a slots=1 bytes=512 ext=txt",         // text slot too small
+        "kind=a dir=a slots=1 bytes=268435968 ext=txt",   // text slot too big
+        "kind=a dir=a slots=1 bytes=16777216 ext=jpg",    // image slot too big
+        "kind=a dir=a slots=1 bytes=512 ext=jpg",         // no room for a trailer
+        "kind=a dir=a slots=1 bytes=268435968",           // too big without ext
         "kind=a/b dir=a slots=1 bytes=512",
         "kind= dir=a slots=1 bytes=512",
         "kind=a dir=a slots=1 bytes=512\nkind=a dir=b slots=1 bytes=512",   // duplicate kind
@@ -933,6 +1889,9 @@ static void test_manifest()
     CHECK(!parse_manifest(std::string("kind=a dir=a slots=1 bytes=512\0", 31), m, &err));
     CHECK(parse_manifest("kind=a dir=a slots=1 bytes=512\nkind=b dir=a slots=1 bytes=512", m,
                          &err));
+    CHECK(parse_manifest("kind=a dir=a slots=400 bytes=268435456 ext=txt\n"
+                         "kind=b dir=b slots=1000000 bytes=8388608 ext=jpg", m, &err));
+    CHECK_EQ(m.size(), (size_t)2);
     CHECK(err.empty());
 }
 
@@ -961,6 +1920,19 @@ int main()
         {"random_write_failures", test_random_write_failures},
         {"image_store", test_image_store},
         {"image_index_in_ram", test_image_index_in_ram},
+        {"zero_sector_inside_text", test_zero_sector_inside_text},
+        {"header_sector_lost", test_header_sector_lost},
+        {"image_begin_after_gap", test_image_begin_after_gap},
+        {"image_clock_unset", test_image_clock_unset},
+        {"image_stale_index", test_image_stale_index},
+        {"dead_card_backoff", test_dead_card_backoff},
+        {"preclear_bounded", test_preclear_bounded},
+        {"bad_manifest_and_caps", test_bad_manifest_and_caps},
+        {"read_day_chunk", test_read_day_chunk},
+        {"card_swap_invalidate", test_card_swap_invalidate},
+        {"clock_jump", test_clock_jump},
+        {"concurrent_try_lock", test_concurrent_try_lock},
+        {"multiday_random_crashes", test_multiday_random_crashes},
         {"manifest", test_manifest},
     };
     for (auto &t : tests) {
