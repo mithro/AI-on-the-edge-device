@@ -98,7 +98,9 @@ string getSDCardPartitionSize()
 	uint32_t fre_clust, tot_sect;
 
 	/* Get volume information and free clusters of drive 0 */
-	f_getfree("0:", (DWORD *)&fre_clust, &fs);
+	if ((f_getfree("0:", (DWORD *)&fre_clust, &fs) != FR_OK) || (SDCardCsd.sector_size == 0)) {
+		return "0"; // No (mounted) SD card
+	}
 	tot_sect = ((fs->n_fatent - 2) * fs->csize) / 1024 / (1024 / SDCardCsd.sector_size); // corrected by SD Card sector size (usually 512 bytes) and convert to MB
 
 	// ESP_LOGD(TAG, "%d MB total drive space (Sector size [bytes]: %d)", (int)tot_sect, (int)fs->ssize);
@@ -112,7 +114,9 @@ string getSDCardFreePartitionSpace()
 	uint32_t fre_clust, fre_sect;
 
 	/* Get volume information and free clusters of drive 0 */
-	f_getfree("0:", (DWORD *)&fre_clust, &fs);
+	if ((f_getfree("0:", (DWORD *)&fre_clust, &fs) != FR_OK) || (SDCardCsd.sector_size == 0)) {
+		return "0"; // No (mounted) SD card
+	}
 	fre_sect = (fre_clust * fs->csize) / 1024 / (1024 / SDCardCsd.sector_size); // corrected by SD Card sector size (usually 512 bytes) and convert to MB
 
 	// ESP_LOGD(TAG, "%d MB free drive space (Sector size [bytes]: %d)", (int)fre_sect, (int)fs->ssize);
@@ -126,7 +130,9 @@ string getSDCardPartitionAllocationSize()
 	uint32_t fre_clust, allocation_size;
 
 	/* Get volume information and free clusters of drive 0 */
-	f_getfree("0:", (DWORD *)&fre_clust, &fs);
+	if (f_getfree("0:", (DWORD *)&fre_clust, &fs) != FR_OK) {
+		return "0"; // No (mounted) SD card
+	}
 	allocation_size = fs->ssize;
 
 	// ESP_LOGD(TAG, "SD Card Partition Allocation Size: %d bytes", allocation_size);
@@ -159,6 +165,10 @@ string getSDCardName()
 
 string getSDCardCapacity()
 {
+	if (SDCardCsd.sector_size == 0) {
+		return "0"; // No SD card info available
+	}
+
 	int SDCardCapacity = SDCardCsd.capacity / (1024 / SDCardCsd.sector_size) / 1024; // total sectors * sector size  --> Byte to MB (1024*1024)
 	// ESP_LOGD(TAG, "SD Card Capacity: %s", std::to_string(SDCardCapacity).c_str());
 
@@ -264,7 +274,12 @@ bool MakeDir(std::string path)
 			parent = path.substr(0, path.find_last_of('/'));
 			LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Need to create parent folder first: " + parent);
 
-			if (MakeDir(parent))
+			if (parent.empty() || (parent == path)) {
+				// Reached the root without finding a mounted file system (e.g. no SD card): stop recursion
+				LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to create folder: " + path + " (no file system mounted)");
+				bSuccess = false;
+			}
+			else if (MakeDir(parent))
 			{
 				// Now, try to create again.
 				bSuccess = 0 == ::mkdir(path.c_str(), 0775);

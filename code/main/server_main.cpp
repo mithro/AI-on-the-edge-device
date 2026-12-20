@@ -251,7 +251,8 @@ esp_err_t hello_main_handler(httpd_req_t *req)
         if (isSetSystemStatusFlag(SYSTEM_STATUS_PSRAM_BAD) || // Initialization failed with crritical errors!
             isSetSystemStatusFlag(SYSTEM_STATUS_CAM_BAD) ||
             isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD) ||
-            isSetSystemStatusFlag(SYSTEM_STATUS_FOLDER_CHECK_BAD)) 
+            isSetSystemStatusFlag(SYSTEM_STATUS_FOLDER_CHECK_BAD) ||
+            isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) 
         {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "We have a critical error, not serving main page!");
 
@@ -263,6 +264,10 @@ esp_err_t hello_main_handler(httpd_req_t *req)
                     snprintf(buf, sizeof(buf), "0x%08X", 1<<i);
                     message += std::string(buf) + "<br>";
                 }
+            }
+
+            if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
+                message += "<br><b>SD card missing or unreadable</b> (API endpoints still work)<br>";
             }
 
             message += "<br>Please check logs with log viewer and/or <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";

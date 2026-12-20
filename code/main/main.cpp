@@ -100,9 +100,13 @@ bool Init_NVS_SDCard()
 {
     esp_err_t ret = nvs_flash_init();
 	
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES) {
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ret = nvs_flash_init();
+    }
+
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "NVS init failed (%s)", esp_err_to_name(ret));
     }
 
     ESP_LOGD(TAG, "Using SDMMC peripheral");
@@ -234,17 +238,23 @@ extern "C" void app_main(void)
     // ********************************************
     ESP_LOGI(TAG, "\n\n\n\n================ Start app_main =================");
  
-    // Init SD card
+    // Init NVS + SD card
+    // Without a usable SD card the device still starts camera, WiFi and the API endpoints
+    // (camera-only device). Card-only steps and the flow (scheduled capture + AI reading) are skipped.
     // ********************************************
+    bool bSDCardMissing = false;
     if (!Init_NVS_SDCard())
     {
-        ESP_LOGE(TAG, "Device init aborted!");
-        return; // No way to continue without working SD card!
+        ESP_LOGE(TAG, "SD card not usable. Continuing without SD card: flow and web UI disabled, API only");
+        setSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING); // critical: flow task will not be started
+        bSDCardMissing = true;
     }
 
     // SD card: Create log directories (if not already existing)
     // ********************************************
-    LogFile.CreateLogDirectories(); // mandatory for logging + image saving
+    if (!bSDCardMissing) {
+        LogFile.CreateLogDirectories(); // mandatory for logging + image saving
+    }
 
     // ********************************************
     // Highlight start of logfile logging
@@ -254,9 +264,9 @@ extern "C" void app_main(void)
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "==================== Start ======================");
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "=================================================");
 
-    // SD card: basic R/W check
+    // SD card: basic R/W check (skipped without SD card)
     // ********************************************
-    int iSDCardStatus = SDCardCheckRW();
+    int iSDCardStatus = bSDCardMissing ? 0 : SDCardCheckRW();
     if (iSDCardStatus < 0) {
         if (iSDCardStatus <= -1 && iSDCardStatus >= -2) { // write error
             StatusLED(SDCARD_CHECK, 1, true);
@@ -273,15 +283,20 @@ extern "C" void app_main(void)
     // SD card: Create further mandatory directories (if not already existing)
     // Correct creation of these folders will be checked with function "SDCardCheckFolderFilePresence"
     // ********************************************
-    MakeDir("/sdcard/firmware");         // mandatory for OTA firmware update
-    MakeDir("/sdcard/img_tmp");          // mandatory for setting up alignment marks
-    MakeDir("/sdcard/demo");             // mandatory for demo mode
-    MakeDir("/sdcard/config/certs");     // mandatory for mqtt certificates
+    if (!bSDCardMissing) {
+        MakeDir("/sdcard/firmware");         // mandatory for OTA firmware update
+        MakeDir("/sdcard/img_tmp");          // mandatory for setting up alignment marks
+        MakeDir("/sdcard/demo");             // mandatory for demo mode
+        MakeDir("/sdcard/config/certs");     // mandatory for mqtt certificates
+    }
 
     // Check for updates
+    // CheckOTAUpdate does not use the SD card (it marks a freshly flashed firmware as valid), so it always runs
     // ********************************************
     CheckOTAUpdate();
-    CheckUpdate();
+    if (!bSDCardMissing) {
+        CheckUpdate(); // update.txt / zip update from SD card
+    }
 
     // Init external PSRAM
     // ********************************************
@@ -395,14 +410,17 @@ extern "C" void app_main(void)
 
     // Start SoftAP for initial remote setup
     // Note: Start AP if no wlan.ini and/or config.ini available, e.g. SD card empty; function does not exit anymore until reboot
+    // Without SD card a missing config.ini is expected: only start the AP if there are no WiFi settings either
     // ********************************************
     #ifdef ENABLE_SOFTAP
-        CheckStartAPMode(); 
+        if (!bSDCardMissing || !FileExists(WLAN_CONFIG_FILE)) {
+            CheckStartAPMode();
+        }
     #endif
 
     // SD card: Check presence of some mandatory folders / files
     // ********************************************
-    if (!SDCardCheckFolderFilePresence()) {
+    if (!bSDCardMissing && !SDCardCheckFolderFilePresence()) {
         StatusLED(SDCARD_CHECK, 4, true);
         setSystemStatusFlag(SYSTEM_STATUS_FOLDER_CHECK_BAD); // reduced web interface going to be loaded
     }
@@ -417,10 +435,11 @@ extern "C" void app_main(void)
     }
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, versionFormated);
 
-    if (getHTMLcommit().substr(0, 7) == "?")
+    // Web UI version file lives on the SD card: skip the checks without card
+    if (!bSDCardMissing && (getHTMLcommit().substr(0, 7) == "?"))
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("Failed to read file html/version.txt to parse Web UI version"));
  
-    if (getHTMLcommit().substr(0, 7) != std::string(GIT_REV).substr(0, 7)) { // Compare the first 7 characters of both hashes
+    if (!bSDCardMissing && (getHTMLcommit().substr(0, 7) != std::string(GIT_REV).substr(0, 7))) { // Compare the first 7 characters of both hashes
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Web UI version (" + getHTMLcommit() + ") does not match firmware version (" + std::string(GIT_REV) + ")");
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Recommendation: Repeat installation using AI-on-the-edge-device__update__*.zip");    
     }
@@ -514,8 +533,13 @@ extern "C" void app_main(void)
     
     // Print SD-Card info
     // ********************************************
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "SD card info: Name: " + getSDCardName() + ", Capacity: " + 
-                        getSDCardCapacity() + "MB, Free: " + getSDCardFreePartitionSpace() + "MB");
+    if (bSDCardMissing) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SD card info: no usable SD card. Running without flow and web UI (API only)");
+    }
+    else {
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "SD card info: Name: " + getSDCardName() + ", Capacity: " + 
+                            getSDCardCapacity() + "MB, Free: " + getSDCardFreePartitionSpace() + "MB");
+    }
 
     xDelay = 2000 / portTICK_PERIOD_MS;
     ESP_LOGD(TAG, "main: sleep for: %ldms", (long) xDelay * CONFIG_FREERTOS_HZ/portTICK_PERIOD_MS);
@@ -549,8 +573,9 @@ extern "C" void app_main(void)
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Initialization completed successfully");
         InitializeFlowTask();
     }
-    else if (isSetSystemStatusFlag(SYSTEM_STATUS_CAM_FB_BAD) || // Non critical errors occured, we try to continue...
-             isSetSystemStatusFlag(SYSTEM_STATUS_NTP_BAD)) {
+    else if (((getSystemStatus() & 0xFF) == 0) && // No critical error (first byte) set, e.g. SYSTEM_STATUS_SDCARD_MISSING
+             (isSetSystemStatusFlag(SYSTEM_STATUS_CAM_FB_BAD) || // Non critical errors occured, we try to continue...
+              isSetSystemStatusFlag(SYSTEM_STATUS_NTP_BAD))) {
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Initialization completed with non-critical errors!");
         InitializeFlowTask();
     }
