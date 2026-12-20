@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <algorithm>
 #include <new>
 #include <vector>
 
@@ -496,6 +497,80 @@ bool storage_text_last_line(const char *kind, std::string &out)
     time_t now = time(nullptr);
     Lock lock(LOCK_IO_TICKS);
     return lock.ok() && w->log->last_line(now, out);
+}
+
+storage_day_status_t storage_text_day_end(const char *kind, long day, uint64_t *end)
+{
+    if (!end || !part_ok(STORAGE_PART_LOG)) {
+        return STORAGE_DAY_ERROR;
+    }
+    TextWriter *w = find_text(kind);
+    if (!w) {
+        return STORAGE_DAY_ERROR;
+    }
+    Lock lock(LOCK_IO_TICKS);
+    if (!lock.ok()) {
+        return STORAGE_DAY_ERROR;
+    }
+    switch (w->log->day_text_end(day, end)) {
+    case PreallocTextLog::FIND_FOUND:
+        return STORAGE_DAY_FOUND;
+    case PreallocTextLog::FIND_NONE:
+        return STORAGE_DAY_NONE;
+    default:
+        return STORAGE_DAY_ERROR;
+    }
+}
+
+bool storage_text_days(const char *kind, std::vector<long> &days)
+{
+    days.clear();
+    if (!part_ok(STORAGE_PART_LOG)) {
+        return false;
+    }
+    TextWriter *w = find_text(kind);
+    if (!w) {
+        return false;
+    }
+    const unsigned n = w->log->slot_count();   // fixed after construction
+    for (unsigned s = 0; s < n; s++) {
+        long d = LONG_MIN;
+        PreallocTextLog::FindResult r;
+        {
+            Lock lock(LOCK_IO_TICKS);   // per slot, so log appends can run in between
+            if (!lock.ok()) {
+                days.clear();
+                return false;
+            }
+            r = w->log->slot_day(s, &d);
+        }
+        if (r == PreallocTextLog::FIND_ERROR) {
+            days.clear();
+            return false;
+        }
+        if (r == PreallocTextLog::FIND_FOUND && d != LONG_MIN) {
+            days.push_back(d);
+        }
+    }
+    std::sort(days.begin(), days.end(), [](long a, long b) { return a > b; });
+    days.erase(std::unique(days.begin(), days.end()), days.end());
+    return true;
+}
+
+unsigned storage_text_slots(const char *kind)
+{
+    TextWriter *w = part_ok(STORAGE_PART_LOG) ? find_text(kind) : nullptr;
+    return w ? w->log->slot_count() : 0;
+}
+
+long storage_text_current_day(const char *kind)
+{
+    TextWriter *w = part_ok(STORAGE_PART_LOG) ? find_text(kind) : nullptr;
+    if (!w) {
+        return LONG_MIN;
+    }
+    Lock lock(LOCK_STATS_TICKS);
+    return lock.ok() ? w->log->current_day() : LONG_MIN;
 }
 
 bool storage_image_available(const char *kind)

@@ -1401,6 +1401,74 @@ static void test_read_day_chunk()
     CHECK(!r.read_day_chunk(day, 0, nullptr, 10, &n, &next, &eof));
 }
 
+static void test_day_text_end_and_slot_day()
+{
+    // day_text_end() is where read_day_chunk() stops (RAM lines included); slot_day() names the
+    // day in each slot header, and the open day even before its header reached the card.
+    TextFixture f(4, 256);
+    PreallocTextLog l(&f.res, DIR_, "message", 4, 4096);
+    l.set_options(opts(30, 128, 6 * 3600, 0));
+    time_t t1 = local_time(2026, 12, 20, 9, 0);
+    time_t t2 = local_time(2026, 12, 21, 9, 0);
+    long d1 = PreallocTextLog::day_number(t1), d2 = PreallocTextLog::day_number(t2);
+    uint64_t end = 0;
+    long d = 0;
+    CHECK_EQ(l.day_text_end(d1, &end), PreallocTextLog::FIND_NONE);
+    for (unsigned s = 0; s < 4; s++) {
+        CHECK_EQ(l.slot_day(s, &d), PreallocTextLog::FIND_NONE);
+        CHECK_EQ(d, LONG_MIN);
+    }
+    std::string e1 = header("2026-12-20");
+    for (unsigned i = 0; i < 50; i++) {
+        CHECK(l.append(t1, make_line(i)));
+        e1 += make_line(i) + "\n";
+    }
+    // Open day, nothing flushed yet: from RAM.
+    CHECK_EQ(l.day_text_end(d1, &end), PreallocTextLog::FIND_FOUND);
+    CHECK_EQ(end, (uint64_t)e1.size());
+    CHECK_EQ(l.slot_day((unsigned)(d1 % 4), &d), PreallocTextLog::FIND_FOUND);
+    CHECK_EQ(d, d1);
+    std::string e2 = header("2026-12-21");
+    for (unsigned i = 0; i < 30; i++) {
+        CHECK(l.append(t2, make_line(i)));
+        e2 += make_line(i) + "\n";
+    }
+    CHECK(l.flush());
+    // Closed day from the card, open day from RAM + card.
+    CHECK_EQ(l.day_text_end(d1, &end), PreallocTextLog::FIND_FOUND);
+    CHECK_EQ(end, (uint64_t)e1.size());
+    CHECK_EQ(l.day_text_end(d2, &end), PreallocTextLog::FIND_FOUND);
+    CHECK_EQ(end, (uint64_t)e2.size());
+    CHECK_EQ(l.day_text_end(d2 + 1, &end), PreallocTextLog::FIND_NONE);
+    // A fresh object sees the same from the card.
+    PreallocTextLog r(&f.res, DIR_, "message", 4, 4096);
+    CHECK_EQ(r.day_text_end(d2, &end), PreallocTextLog::FIND_FOUND);
+    CHECK_EQ(end, (uint64_t)e2.size());
+    std::set<long> days;
+    for (unsigned s = 0; s < 4; s++) {
+        PreallocTextLog::FindResult fr = r.slot_day(s, &d);
+        CHECK(fr != PreallocTextLog::FIND_ERROR);
+        if (fr == PreallocTextLog::FIND_FOUND) {
+            days.insert(d);
+        }
+    }
+    CHECK(days == std::set<long>({d1, d2}));
+    CHECK_EQ(r.slot_day(4, &d), PreallocTextLog::FIND_NONE);
+    // Reading from the end gives nothing more.
+    char buf[16];
+    size_t n = 1;
+    uint64_t next = 0;
+    bool eof = false;
+    CHECK(r.read_day_chunk(d2, end, buf, sizeof(buf), &n, &next, &eof));
+    CHECK(eof && n == 0);
+    // I/O errors are FIND_ERROR, not "no such day".
+    f.dev.fail_all_reads = true;
+    PreallocTextLog q(&f.res, DIR_, "message", 4, 4096);
+    CHECK_EQ(q.slot_day((unsigned)(d1 % 4), &d), PreallocTextLog::FIND_ERROR);
+    CHECK_EQ(q.day_text_end(d1, &end), PreallocTextLog::FIND_ERROR);
+    f.dev.fail_all_reads = false;
+}
+
 static void test_card_swap_invalidate()
 {
     // Cached extents must not outlive a card swap: after invalidate() (or an I/O error) the
@@ -1929,6 +1997,7 @@ int main()
         {"preclear_bounded", test_preclear_bounded},
         {"bad_manifest_and_caps", test_bad_manifest_and_caps},
         {"read_day_chunk", test_read_day_chunk},
+        {"day_text_end_and_slot_day", test_day_text_end_and_slot_day},
         {"card_swap_invalidate", test_card_swap_invalidate},
         {"clock_jump", test_clock_jump},
         {"concurrent_try_lock", test_concurrent_try_lock},

@@ -28,7 +28,7 @@
 
 <body style="font-family: arial; padding: 0px 10px;">
     <h2>Data Export(CSV)</h2>
-    <p>With the following action the <a href="/fileserver/log/data/" target="_self">data</a> folder on the SD-card gets zipped and provided as a download.</p>
+    <p>With the following action the data files (one CSV per day kept on the SD-card) get zipped and provided as a download.</p>
     <button class="button" id="startExportData" type="button" onclick="startExportData()">Export Data</button>
     <p></p>
     <hr>
@@ -60,28 +60,29 @@ function startExportData() {
     zipFilename = hostname + "_" + dateTime + "_csv" + ".zip";
     console.log(zipFilename);
 
-    // Get files list
+    // Get the list of days (data CSV kept in day slots on the SD card, read through /api/v1/log)
     setStatus("Fetching File List...");
+    var urls = [];
     try {
         var xhttp = new XMLHttpRequest();
-        xhttp.open("GET", getDomainname() + "/fileserver/log/data/", false);
+        xhttp.open("GET", getDomainname() + "/api/v1/log/days?kind=data", false);
         xhttp.send();
-        
-        var parser = new DOMParser();
-        var content = parser.parseFromString(xhttp.responseText, 'text/html');
+        if (xhttp.status != 200) {
+            throw new Error("HTTP " + xhttp.status + ": " + xhttp.responseText);
+        }
+        var days = JSON.parse(xhttp.responseText).days;
+        for (var day of days) {
+            urls.push(getDomainname() + "/api/v1/log?kind=data&day=" + day);
+        }
     }
     catch(err) {
         setStatus("Failed to fetch files list: " + err.message);
         return;
     }
-    
-    const list = content.querySelectorAll("a");
-    
-    var urls = [];
-    
-    for (a of list) {
-        url = a.getAttribute("href");
-        urls.push(getDomainname() + url);
+
+    if (urls.length == 0) {
+        setStatus("No data files on the SD-card");
+        return;
     }
     
     // Pack as zip and download
@@ -199,7 +200,12 @@ function setStatus(status) {
 }
 
 function getFilenameFromUrl(url) {
-    return filename = url.substring(url.lastIndexOf('/')+1);
+    // /api/v1/log?kind=data&day=YYYY-MM-DD -> data_YYYY-MM-DD.csv (upstream's file names)
+    var m = url.match(/[?&]day=(\d{4}-\d{2}-\d{2})/);
+    if (m) {
+        return "data_" + m[1] + ".csv";
+    }
+    return url.substring(url.lastIndexOf('/')+1);
 }
 
 </script>

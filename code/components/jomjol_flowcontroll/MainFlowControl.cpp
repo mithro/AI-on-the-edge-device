@@ -1708,11 +1708,8 @@ void task_autodoFlow(void *pvParameter)
 #endif
             flowisrunning = true;
             doflow();
-#ifdef DEBUG_DETAIL_ON
-            ESP_LOGD(TAG, "Remove older log files");
-#endif
-            LogFile.RemoveOldLogFile();
-            LogFile.RemoveOldDataLog();
+            // fork (storage split): no old log / data files to remove any more; the message log
+            // and the data CSV are rings of preallocated day slots on card partition 2.
         }
 
         // Round finished -> Logfile

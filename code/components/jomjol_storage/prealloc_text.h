@@ -20,6 +20,7 @@
 //   600 s); until then lines go to the day already in use. See STORAGE_DESIGN.md.
 // - A line whose head reached the card before a write failure is ended with "#TRUNC\n"; so is an
 //   unfinished line found at resume that cannot be overwritten (hole in it, or > 64 sectors).
+// - day_text_end() and slot_day() are new (HTTP readers: tail of a day, list of retained days).
 // - Format: the slot header line is padded with spaces to exactly 512 bytes (sector 0 is written
 //   once per day, never rewritten). Readers that match "...kind=<kind>\s*$" are unaffected.
 // - Card holes (zeroed sectors inside the text) are tolerated: the end search looks past them and
@@ -109,6 +110,15 @@ public:
     // FIND_ERROR: a read failed or the object is busy.
     FindResult find_last_status(long day, LineMatch match, void *ctx, std::string &out);
     bool find_last(long day, LineMatch match, void *ctx, std::string &out);
+
+    // End of a day's text: the byte position in the slot just after its last complete line
+    // (RAM lines included for the day open for writing), i.e. what read_day_chunk() stops at.
+    // FIND_FOUND sets *end; FIND_NONE: the slot holds another day; FIND_ERROR: read failed/busy.
+    FindResult day_text_end(long day, uint64_t *end);
+    // Day named by a slot's header (the open day for the slot open for writing, whose header may
+    // still be in RAM). FIND_FOUND sets *day; FIND_NONE: no valid header, or the slot file does
+    // not exist; FIND_ERROR: read failed or busy. One sector read per call.
+    FindResult slot_day(unsigned slot, long *day);
 
     // Drop every cached extent (card swapped or remounted, or an I/O error elsewhere). The open
     // slot is re-resolved and its header re-checked before the next write; RAM lines are kept

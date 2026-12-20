@@ -217,6 +217,9 @@ static const char STORAGE_PAGE_TAIL[] =
     "<li><a href=\"/capture\">/capture</a> (camera image, no card needed)</li>"
     "<li><a href=\"/json\">/json</a> (last reading)</li>"
     "<li><a href=\"/api/v1/storage\">/api/v1/storage</a> (card and partition state)</li>"
+    "<li><a href=\"/api/v1/log/recent\">/api/v1/log/recent</a> (recent log lines, kept in RAM)</li>"
+    "<li><a href=\"/api/v1/log?kind=message&amp;tail=81920\">/api/v1/log?kind=message</a> "
+    "(today's log on the card, needs partition 2)</li>"
     "</ul><p>Prepare or replace the card on a PC with tools/sdcard, then "
     "<a href=\"/reboot\">reboot</a>.</p></body></html>";
 
