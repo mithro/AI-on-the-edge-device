@@ -24,6 +24,8 @@ bool publishSystemData(int qos);
 std::string getTimeUnit(void);
 void GotConnected(std::string maintopic, bool SetRetainFlag);
 esp_err_t sendDiscovery_and_static_Topics(void);
+bool mqttServer_isDiscoveryScheduled(void);
+void mqttServer_scheduleDiscovery(void);
 
 std::string createNodeId(std::string &topic);
 

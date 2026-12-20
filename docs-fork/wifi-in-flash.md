@@ -56,11 +56,33 @@ MQTT_Init after WiFi is up, and publish the device status / a "card missing" pro
 message on the existing problem/status topics (LWT already exists). When the flow
 does run normally, it must not double-configure (flow init stays the owner then,
 or reuse the boot config; no duplicate client).
+- Implemented in MQTTWithoutFlow.cpp: app_main only creates task_MQTTNoFlow, which
+  reads config.ini, starts the client and republishes the state on connect and every
+  5 minutes. HA discovery announces the per-number entities from the ROI names, so the
+  "Problem" binary sensors exist and turn on. /doinit answers 503 while it runs.
+- Dependency: config.ini (/sdcard/config/config.ini) and the MQTT certificate files
+  are on the SD card until the sibling branch's LittleFS settings partition (mounted
+  at /sdcard/config) is merged. Until then, with no card, there is no config.ini and
+  MQTT is not started; it does work for the other critical errors (camera, PSRAM...).
 
 ## Firmware OTA without a card
 Upstream /ota stages the upload in /sdcard/firmware then flashes it. Add a
-direct-to-flash path: when the card is missing (or always for .bin uploads),
-stream the HTTP POST body straight into the inactive OTA slot with
+direct-to-flash path as a separate endpoint for scripts, POST /ota_direct: stream
+the HTTP POST body (raw firmware.bin) straight into the inactive OTA slot with
 esp_ota_begin/esp_ota_write/esp_ota_end, verify, set boot partition, reply, reboot.
-Keep the existing zip/html update flow for when the card is present. Respect
-basic auth (APPLY_BASIC_AUTH_FILTER). Reject bodies larger than the slot.
+/ota is unchanged when the card is present (zip/html update flow); without a card
+it answers 503 and points to /ota_direct. Respect basic auth
+(APPLY_BASIC_AUTH_FILTER). Reject bodies larger than the slot.
+- Usage: curl -H "Content-Type: application/octet-stream" --data-binary @firmware.bin http://<host>/ota_direct
+  (Content-Type is required so a browser page on another site cannot post it
+  without a CORS preflight; add -u user:pass with basic auth.)
+- Checks before anything is stopped: image and app descriptor magic, chip id of
+  this target, same project_name as the running firmware (?force=1 skips the
+  project name check).
+- A running flow is stopped at a safe point (between rounds) and parked; if no
+  round ends within 60 s, the flow task is suspended and the device restarts with
+  esp_restart() directly afterwards (no SD card, log or camera access).
+- Follow-up: no app rollback yet (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE off), so a
+  bad image that boots but never gets WiFi or the web server up is not undone.
+  Enabling it needs the new app to be marked valid only after WiFi and httpd are
+  up (today CheckOTAUpdate marks it at boot, before WiFi).

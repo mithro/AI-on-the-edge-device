@@ -320,6 +320,16 @@ esp_err_t scheduleSendingDiscovery_and_static_Topics(httpd_req_t *req) {
 }
 
 
+/* Fork addition (MQTTWithoutFlow.cpp): read / set the "send discovery and static topics" flag without a request */
+bool mqttServer_isDiscoveryScheduled(void) {
+    return sendingOf_DiscoveryAndStaticTopics_scheduled;
+}
+
+void mqttServer_scheduleDiscovery(void) {
+    sendingOf_DiscoveryAndStaticTopics_scheduled = true;
+}
+
+
 esp_err_t sendDiscovery_and_static_Topics(void) {
     bool success = false;
 
