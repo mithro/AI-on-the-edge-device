@@ -39,7 +39,10 @@ separate "WiFi config into ESP32 flash" work. This document owns everything else
 | ota_1    | app  | ota_1    | 0x1D0000 | 1792K  |                                       |
 | settings | data | littlefs | 0x390000 | 448K   | LittleFS, mounted at /sdcard/config   |
 
-Changing the partition table needs one USB flash per camera; OTA cannot change it.
+Changing the partition table needs one USB flash per camera; OTA cannot change it. That first
+USB flash must also write `ota_data_initial.bin` at 0xD000 (or erase 0xD000-0xEFFF), or the
+bootloader may follow stale otadata into ota_1, which now starts in the middle of the old ota_0.
+The settings partition is not written by the flash. Full commands: `docs/FLASHING.md`.
 
 ### Settings partition
 
@@ -47,17 +50,64 @@ Changing the partition table needs one USB flash per camera; OTA cannot change i
   pinned tag). Mounted at `/sdcard/config` (14 chars, under ESP_VFS_PATH_MAX 15). ESP-IDF VFS
   picks the longest matching prefix, so `/sdcard/config/...` goes to LittleFS while the rest of
   `/sdcard` goes to card partition 2. This keeps every upstream `/sdcard/config/...` path working.
-  Mount it before the card. If it fails to mount, format it and log loudly.
+  Mount it before the card.
+- Formatting: only when the partition holds no LittleFS superblock (the "littlefs" magic is not
+  in block 0 or 1): erased flash, or old firmware bytes (stock ota_1 covered 0x390000). A
+  LittleFS that exists but fails to mount (corruption, or a newer on-disk version) is NOT
+  formatted: the partition stays unmounted and the error is logged, so `wlan.ini` survives.
+  sdkconfig.defaults pins the on-disk version (`CONFIG_LITTLEFS_MULTIVERSION`,
+  `CONFIG_LITTLEFS_DISK_VERSION_2_1`) and turns LittleFS asserts off
+  (`CONFIG_LITTLEFS_ASSERTS` unset), so corruption returns an error instead of a boot loop.
 - Holds: config.ini, ref*.jpg, reference.jpg, align.txt, certs/, wlan.ini (WiFi work).
+- align.txt (fast alignment values) is written only with alignment algorithm 2 (the only reader)
+  and only when its values differ from the stored ones; the values in RAM are not reloaded from
+  the file after each round.
 - Seeding: if `/sdcard/config/config.ini` does not exist after mount and the card's read-only
-  partition has `/sdcard/ro/config_seed/`, copy every file from there into `/sdcard/config/`.
+  partition has `/sdcard/ro/config_seed/`, copy every file from there into `/sdcard/config/`,
+  except models (`*.tfl`, `*.tflite`), which stay in `/sdcard/ro/models`.
   While copying config.ini, rewrite any `Model = /config/<name>` (any section, any whitespace) to
-  `Model = /ro/models/<name>`.
+  `Model = /ro/models/<name>`. Before copying, the seed's size (rounded up to 4 KiB blocks, plus
+  a block per file and two per directory, plus 16 KiB reserve) is checked against the free space
+  from `esp_littlefs_info`; if it does not fit, nothing is copied. A failed or interrupted seed
+  leaves `/sdcard/config/seed_failed.txt` holding the seed's signature (file count and bytes) and
+  the attempt count; the same seed is tried at most twice, so a broken seed cannot rewrite the
+  flash on every boot. A changed seed, or deleting the marker, allows a new attempt.
+- No config.ini and no seed: logged at error level, naming the likely cause (see "Upgrading from
+  a stock card"); the device runs unconfigured with WiFi, API and /capture.
 - Model lookup fallback: if a configured model path does not exist and its basename exists in
-  `/sdcard/ro/models/`, use that and log a warning.
+  `/sdcard/ro/models/`, use that and log a warning (once per configured path).
 - prevalue: moves out of the file `/sdcard/config/prevalue.ini` into NVS namespace `prevalue`,
-  one key per number name (string value, same text the ini used). NVS appends entries, so no file
-  rewrite every round. One-time import: if NVS has no entry and the old ini exists, import it.
+  one key per number name (string value, same text the ini used: `name\ttime\tvalue`). NVS
+  appends entries, so no file rewrite every round.
+  - Keys: `n<name>` when the name is 1-14 printable ASCII characters; otherwise
+    `h<FNV-1a hash of name>`, then `h<hash>.1` .. `h<hash>.7` when another name already holds a
+    key (the stored name is compared on load and before a write). Different prefixes keep the
+    two schemes from colliding.
+  - One-time import: if NVS has no entry for any number and the old ini exists, import it. After
+    the import is committed to NVS the ini is renamed to `prevalue.ini.imported`, so an NVS erase
+    (main.cpp erases NVS on ESP_ERR_NVS_NO_FREE_PAGES) cannot re-import a stale value.
+  - Locking: SetPreValue() runs in the HTTP and MQTT tasks. A recursive mutex in
+    ClassFlowPostProcessing guards the prevalue fields, the saved-value cache and the NVS writes;
+    doFlow() holds it for the post-processing of a round.
+  - Writes: an entry is written when its value changes, or, for an unchanged value, when the
+    stored timestamp is older than PreValueAgeStartup/4 (at least 60 s). Upstream rewrote the
+    file every round with the time of the last good reading.
+  - Effect on the startup window: after a reboot the loaded time can be up to PreValueAgeStartup/4
+    older than the last good reading, so the prevalue is accepted only if the last good reading
+    was within 75% to 100% of PreValueAgeStartup (never longer than configured). The first rate
+    check after a reboot also divides by a slightly longer time. Storing the true last-change
+    time separately was considered and not done: the startup check needs the time of the last
+    good reading, not of the last change, and only a write every round would record that. The
+    error is on the safe side (a stale prevalue is dropped, not trusted); a smaller divisor
+    means more NVS writes.
+
+### Upgrading from a stock card
+
+A card used with stock firmware has one FAT partition with the settings in `config/`. With this
+firmware `/sdcard/config` is the LittleFS mount, which hides a FAT `config/` folder, so an old
+card's settings are never read. `tools/sdcard/prepare_sdcard.py` builds the new three-partition
+card and copies a camera's old `config/` into `config_seed/` (its models into `models/`); the
+first boot then seeds the settings partition from it. Steps: `docs/FLASHING.md`.
 
 ## Card layout (MBR, made by tools/sdcard/prepare_sdcard.py)
 

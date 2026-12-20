@@ -258,49 +258,71 @@ bool ClassFlowAlignment::doFlow(string time)
     delete ImageTMP;
     ImageTMP = NULL;
 
-    // no align algo if set to 3 = off => no draw ref //add disable aligment algo |01.2023
-    if (References[0].alignment_algo != 3) {
-        return LoadReferenceAlignmentValues();
-    }
-
+    // The fast alignment values in RAM are current (Align() updated them, and
+    // SaveReferenceAlignmentValues() stored them if they changed), so they are not read back
+    // from align.txt here: with an unchanged or missing file that would only undo or fail.
     return true;
+}
+
+// align.txt keeps the fast alignment values (alignment algorithm 2 only) across reboots. It
+// lives in the settings partition in flash, so it is written only when its values change,
+// never as a matter of course every round.
+static std::string AlignmentValuesLine(const RefInfo &_ref)
+{
+    std::string zwvalue = std::to_string(_ref.fastalg_x) + "\t" + std::to_string(_ref.fastalg_y);
+    zwvalue = zwvalue + "\t" + std::to_string(_ref.fastalg_SAD) + "\t" + std::to_string(_ref.fastalg_min);
+    zwvalue = zwvalue + "\t" + std::to_string(_ref.fastalg_max) + "\t" + std::to_string(_ref.fastalg_avg);
+    return zwvalue + "\n";
 }
 
 void ClassFlowAlignment::SaveReferenceAlignmentValues()
 {
-    FILE *pFile;
-    std::string zwtime, zwvalue;
+    // Only the fast alignment (algorithm 2) reads these values back; with the other
+    // algorithms min/max/avg/SAD are not even computed, so there is nothing worth storing.
+    if (References[0].alignment_algo != 2) {
+        return;
+    }
+
+    std::string values = AlignmentValuesLine(References[0]) + AlignmentValuesLine(References[1]);
+
+    // Compare with the stored values (the first line is only a timestamp).
+    FILE *pFile = fopen(FileStoreRefAlignment.c_str(), "r");
+
+    if (pFile != NULL) {
+        char zw[256];
+        std::string stored;
+
+        if (fgets(zw, sizeof(zw), pFile)) {
+            while (fgets(zw, sizeof(zw), pFile)) {
+                stored += zw;
+            }
+        }
+
+        fclose(pFile);
+
+        if (stored == values) {
+            return;   // unchanged: no flash write
+        }
+    }
 
     pFile = fopen(FileStoreRefAlignment.c_str(), "w");
 
-    if (strlen(zwtime.c_str()) == 0) {
-        time_t rawtime;
-        struct tm *timeinfo;
-        char buffer[80];
-
-        time(&rawtime);
-        timeinfo = localtime(&rawtime);
-
-        strftime(buffer, 80, "%Y-%m-%dT%H:%M:%S", timeinfo);
-        zwtime = std::string(buffer);
+    if (pFile == NULL) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cannot write " + FileStoreRefAlignment);
+        return;
     }
 
-    fputs(zwtime.c_str(), pFile);
-    fputs("\n", pFile);
+    time_t rawtime;
+    char buffer[80];
 
-    zwvalue = std::to_string(References[0].fastalg_x) + "\t" + std::to_string(References[0].fastalg_y);
-    zwvalue = zwvalue + "\t" + std::to_string(References[0].fastalg_SAD) + "\t" + std::to_string(References[0].fastalg_min);
-    zwvalue = zwvalue + "\t" + std::to_string(References[0].fastalg_max) + "\t" + std::to_string(References[0].fastalg_avg);
-    fputs(zwvalue.c_str(), pFile);
-    fputs("\n", pFile);
+    time(&rawtime);
+    strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", localtime(&rawtime));
 
-    zwvalue = std::to_string(References[1].fastalg_x) + "\t" + std::to_string(References[1].fastalg_y);
-    zwvalue = zwvalue + "\t" + std::to_string(References[1].fastalg_SAD) + "\t" + std::to_string(References[1].fastalg_min);
-    zwvalue = zwvalue + "\t" + std::to_string(References[1].fastalg_max) + "\t" + std::to_string(References[1].fastalg_avg);
-    fputs(zwvalue.c_str(), pFile);
-    fputs("\n", pFile);
+    bool ok = (fputs(buffer, pFile) >= 0) && (fputs("\n", pFile) >= 0) && (fputs(values.c_str(), pFile) >= 0);
 
-    fclose(pFile);
+    if ((fclose(pFile) != 0) || !ok) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Writing " + FileStoreRefAlignment + " failed");
+    }
 }
 
 bool ClassFlowAlignment::LoadReferenceAlignmentValues(void)
