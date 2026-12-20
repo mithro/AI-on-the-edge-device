@@ -94,6 +94,12 @@ bool MQTTPublish(std::string _key, std::string _content, int qos, bool retained_
     }
 }
 
+/* Fork addition: MQTTPublish() skips all publishing for the rest of a flow round after a failure. Without the flow
+ * there are no rounds, so the caller resets this before each publish cycle (see MQTTWithoutFlow.cpp) */
+void MQTTresetPublishFailure() {
+    failedOnRound = -1;
+}
+
 static esp_err_t mqtt_event_handler_cb(esp_mqtt_event_handle_t event) {
     std::string topic = "";
     switch (event->event_id) {

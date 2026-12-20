@@ -83,6 +83,7 @@ int getCountFlowRounds(void);
 
 #ifdef ENABLE_MQTT
 esp_err_t MQTTCtrlFlowStart(std::string _topic);
+void MQTTStartWithoutFlow(void);  // Call only when the flow task is not started (MQTTWithoutFlow.cpp)
 #endif // ENABLE_MQTT
 
 esp_err_t GetRawJPG(httpd_req_t *req);

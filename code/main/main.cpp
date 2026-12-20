@@ -556,6 +556,9 @@ extern "C" void app_main(void)
     }
     else { // Any other error is critical and makes running the flow impossible. Init is going to abort.
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Initialization failed. Flow task start aborted. Loading reduced web interface...");
+        #ifdef ENABLE_MQTT
+            MQTTStartWithoutFlow(); // The flow normally owns MQTT: start it from config.ini so Home Assistant sees the state
+        #endif //ENABLE_MQTT
     }
 }
 
