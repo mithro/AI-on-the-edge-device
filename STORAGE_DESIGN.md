@@ -440,13 +440,18 @@ work out of the tasks that log:
   their end and block): the tick task's rounds (`tick_once()`), `storage_image_save()` (flow task),
   `storage_service_flush_all()` (before a reboot), the file server's upload and delete handlers
   (OTA staging into `/sdcard/firmware`, setup files), `delete_all_in_directory()`, `unzip()` /
-  `unzip_new()`, and the WiFi task's import of the card's `wlan.ini` with its scrub
-  (`connect_wlan.cpp`). Without the tick task the logging task's own card work keeps the 1.5 s
-  limit (it may be httpd). FatFS's own volume lock (`CONFIG_FATFS_TIMEOUT_MS`, 10 s) still makes a
+  `unzip_new()`, the WiFi task's import of the card's `wlan.ini` with its scrub
+  (`connect_wlan.cpp`), `server_ota.cpp`'s card work (in `/ota`: the staged image check, writing
+  `update.txt`, deleting staged files, and `ota_install_model`'s read of the staged model, each
+  scope ending before the reply is sent; at boot `CheckUpdate()` and the install task
+  `task_do_Update_ZIP` / `ota_update_task()`; in the confirm task the `update.txt` check
+  `ota_staged_update_needs_reboot()`), and the boot-time recovery of the card's leftover
+  `wlan.ini.tmp` / `.bak` (`RecoverWlanFile()` in `read_wlanini.cpp`, through `LoadWlanConfig()`
+  in `main.cpp` and `WlanFileConfigUsable()` in `CheckStartAPMode()`, `softAP.cpp`). Without the
+  tick task the logging task's own card work keeps the 1.5 s limit (it may be httpd). The setup
+  access point's page (`SendHTTPResponse()`, httpd) calls `WlanFileConfigUsable()` unscoped, so
+  its reads keep 1.5 s. FatFS's own volume lock (`CONFIG_FATFS_TIMEOUT_MS`, 10 s) still makes a
   FatFS call on partition 2 or 3 wait while another task's FatFS call on that volume runs.
-  Not yet scoped (files owned by other work): `server_ota.cpp`'s own FatFS writes (`update.txt`,
-  reading the staged model for `ota_install_model`) and `read_wlanini.cpp`'s boot-time recovery of
-  card `wlan.ini.tmp` / `.bak` files; their reads keep 1.5 s.
 
 ### Crash recovery (RTC memory)
 

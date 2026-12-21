@@ -665,7 +665,13 @@ extern "C" void app_main(void)
     // Order: wlan.ini on SD card (imported into flash after a successful connection), wlan.ini in flash,
     // settings stored by the WiFi driver (fallback inside wifi_init_sta)
     // ********************************************
-    int iWLANStatus = LoadWlanConfig();
+    int iWLANStatus;
+    {
+        // Boot, main task (not httpd): the recovery of the card's leftover wlan.ini.tmp / .bak (RecoverWlanFile) renames
+        // and deletes on card partition 2, so its reads may wait like a write (see sd_partitions.h)
+        SdLongWaitScope long_wait;
+        iWLANStatus = LoadWlanConfig();
+    }
     if (iWLANStatus == 0) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WLAN config loaded, init WIFI...");
     }

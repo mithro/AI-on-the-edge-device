@@ -53,6 +53,7 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 #include "esp_littlefs.h"
 #include "settings_fs.h"
 #include "storage_service.h"
+#include "sd_partitions.h"
 #include <unistd.h>
 #include "../../include/defines.h"
 
@@ -199,6 +200,9 @@ static bool ota_check_staged_image(const std::string &fn, std::string &err, esp_
 
 void task_do_Update_ZIP(void *pvParameter)
 {
+    // Writing work (reads the staged image off card partition 2, deletes it): a slow card must not fail the install
+    // halfway. Never returns (doRebootOTA()).
+    SdLongWaitScope long_wait;
     StatusLED(AP_OR_OTA, 1, true);  // Signaling an OTA update
     
     std::string filetype = toUpper(getFileType(_file_name_update));
@@ -238,6 +242,9 @@ static bool ota_running_app_pending_verify(void);
 void CheckUpdate()
 {
  	FILE *pfile;
+    // Boot, main task (not httpd): reading and deleting update.txt is writing work. The scope ends on return; with an
+    // update the main task only waits for the reboot below (task_do_Update_ZIP has its own scope).
+    SdLongWaitScope long_wait;
     if (ota_running_app_pending_verify()) {
         // esp_ota_begin() refuses while this app is not confirmed: keep update.txt for the boot after the confirmation
         if (FileExists("/sdcard/update.txt")) {
@@ -626,6 +633,7 @@ static bool ota_reboot_allowed(const char *context, std::string &msg)
  * CheckUpdate() deals with it at the next boot, whenever that comes. At most one reboot per staged image this way. */
 static bool ota_staged_update_needs_reboot(void)
 {
+    SdLongWaitScope long_wait;   // confirm task (not httpd): reads update.txt and the staged image, may delete update.txt
     std::string fn;
     FILE *pfile = fopen("/sdcard/update.txt", "r");
     if (pfile != NULL) {
@@ -682,6 +690,7 @@ static void task_ota_confirm(void *pvParameter)
                 break; // Confirmed by a reboot or a handler in the meantime
             }
             if (r == OTA_CONFIRM_DONE_NOW) {
+                SdLongWaitScope long_wait;   // confirm task (not httpd): the update.txt check reads the card
                 // An update staged on the card before (update.txt) waits for a boot of a confirmed firmware (CheckUpdate()):
                 // nothing else reboots, so reboot now to install it (only if it is another, installable image)
                 if (!isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && FileExists("/sdcard/update.txt") &&
@@ -785,57 +794,107 @@ static esp_err_t ota_send_error(httpd_req_t *req, const char *status, const std:
 // Install an uploaded model (.tflite/.tfl) from the staging file into the settings partition
 // in flash. The old model stays in place until the new one is complete: copy to <dest>.tmp,
 // then rename over <dest> (LittleFS replaces the destination atomically).
-static esp_err_t ota_install_model(httpd_req_t *req, const std::string &staged)
+// The file work only, without the HTTP reply: returns NULL on success, else the HTTP status and msg.
+static const char *ota_install_model_files(const std::string &staged, std::string &out, std::string &msg)
 {
-    const std::string out = std::string(STORAGE_SETTINGS_MOUNT "/") + getFileFullFileName(staged);
+    out = std::string(STORAGE_SETTINGS_MOUNT "/") + getFileFullFileName(staged);
     const std::string tmp = out + ".tmp";
     unlink(tmp.c_str()); // leftover of an interrupted earlier install
 
     struct stat st;
     if (stat(staged.c_str(), &st) != 0) {
-        return ota_send_error(req, "404 Not Found", "Neural Network File install failed: " + staged + " not found.");
+        msg = "Neural Network File install failed: " + staged + " not found.";
+        return "404 Not Found";
     }
     if (!settings_fs_mounted()) {
         DeleteFile(staged);
-        return ota_send_error(req, "503 Service Unavailable",
-                              "Neural Network File install failed: settings partition " STORAGE_SETTINGS_MOUNT " not mounted.");
+        msg = "Neural Network File install failed: settings partition " STORAGE_SETTINGS_MOUNT " not mounted.";
+        return "503 Service Unavailable";
     }
     size_t total = 0, used = 0;
     if (esp_littlefs_info(STORAGE_SETTINGS_LABEL, &total, &used) != ESP_OK || used > total) {
         DeleteFile(staged);
-        return ota_send_error(req, "500 Internal Server Error",
-                              "Neural Network File install failed: cannot read the settings partition size.");
+        msg = "Neural Network File install failed: cannot read the settings partition size.";
+        return "500 Internal Server Error";
     }
     const uint64_t free_bytes = total - used;
     if ((uint64_t)st.st_size + OTA_MODEL_MIN_FREE_BYTES > free_bytes) {
         DeleteFile(staged);
-        return ota_send_error(req, "507 Insufficient Storage",
-                              "Neural Network File not installed: " + std::to_string((long)st.st_size) +
-                              " bytes would leave less than " + std::to_string(OTA_MODEL_MIN_FREE_BYTES / 1024) +
-                              " KiB free in the settings partition (" + std::to_string((unsigned long)(free_bytes / 1024)) +
-                              " KiB free). Delete an unused model from " STORAGE_SETTINGS_MOUNT " first, or put the model on "
-                              "the card's read-only partition (" STORAGE_MODELS_DIR ") with tools/sdcard.");
+        msg = "Neural Network File not installed: " + std::to_string((long)st.st_size) +
+              " bytes would leave less than " + std::to_string(OTA_MODEL_MIN_FREE_BYTES / 1024) +
+              " KiB free in the settings partition (" + std::to_string((unsigned long)(free_bytes / 1024)) +
+              " KiB free). Delete an unused model from " STORAGE_SETTINGS_MOUNT " first, or put the model on "
+              "the card's read-only partition (" STORAGE_MODELS_DIR ") with tools/sdcard.";
+        return "507 Insufficient Storage";
     }
 
     if (!CopyFile(staged, tmp)) {
         unlink(tmp.c_str());
         DeleteFile(staged);
-        return ota_send_error(req, "507 Insufficient Storage",
-                              "Neural Network File copy to " + tmp + " FAILED (settings partition full?). Old model kept.");
+        msg = "Neural Network File copy to " + tmp + " FAILED (settings partition full?). Old model kept.";
+        return "507 Insufficient Storage";
     }
     if (rename(tmp.c_str(), out.c_str()) != 0) {
         int e = errno;
         unlink(tmp.c_str());
         DeleteFile(staged);
-        return ota_send_error(req, "500 Internal Server Error",
-                              "Neural Network File rename " + tmp + " -> " + out + " FAILED (errno " + std::to_string(e) +
-                              "). Old model kept.");
+        msg = "Neural Network File rename " + tmp + " -> " + out + " FAILED (errno " + std::to_string(e) +
+              "). Old model kept.";
+        return "500 Internal Server Error";
     }
     DeleteFile(staged);
+    return NULL;
+}
+
+
+static esp_err_t ota_install_model(httpd_req_t *req, const std::string &staged)
+{
+    std::string out, msg;
+    const char *status;
+    {
+        // Writing work: reads the staged model off card partition 2 (and deletes it), so a slow card does not fail the
+        // copy halfway. Only the file work: the scope ends before the reply is sent.
+        SdLongWaitScope long_wait;
+        status = ota_install_model_files(staged, out, msg);
+    }
+    if (status != NULL) {
+        return ota_send_error(req, status, msg);
+    }
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Model installed: " + out);
 
     httpd_resp_sendstr_chunk(req, "Neural Network File copied.");
     return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+
+// Delete a staged upload (or update.txt) on card partition 2 from the httpd handler: FatFS unlink is writing work
+// (it reads FAT and directory sectors), see upload_post_handler. Only the delete is in the scope.
+static void ota_delete_card_file(const std::string &fn)
+{
+    SdLongWaitScope long_wait;
+    DeleteFile(fn);
+}
+
+
+// Write /sdcard/update.txt naming the staged firmware fn (writing work, so in an SdLongWaitScope; the httpd handler
+// sends its reply after). On failure update.txt and fn are deleted. Returns 0 on success, 1 if update.txt cannot be
+// created, 2 if writing it failed.
+static int ota_write_update_txt(const std::string &fn)
+{
+    SdLongWaitScope long_wait;
+    FILE *pfile = fopen("/sdcard/update.txt", "w");
+    if (pfile == NULL) {
+        DeleteFile(fn); // the staged firmware cannot be used without update.txt
+        return 1;
+    }
+    bool written = fwrite(fn.c_str(), fn.length(), 1, pfile) == 1;
+    written = (fclose(pfile) == 0) && written;
+    if (!written) {
+        DeleteFile("/sdcard/update.txt"); // a truncated name would fail at boot
+        DeleteFile(fn);
+        return 2;
+    }
+    return 0;
 }
 
 
@@ -942,7 +1001,7 @@ esp_err_t handler_ota_update(httpd_req_t *req)
         {
             // Web pages are on the read-only card partition 1: refuse and drop the staged ZIP
             // from /sdcard/firmware/ so it does not sit on the card.
-            DeleteFile(fn);
+            ota_delete_card_file(fn);
             return ota_send_error(req, "409 Conflict", OTA_HTML_READONLY_MSG);
         }
 
@@ -951,8 +1010,15 @@ esp_err_t handler_ota_update(httpd_req_t *req)
             // The same image checks as at boot (ota_update_task(), which has no force): say so now instead of rebooting
             // into a refusal that only the log shows
             std::string image_err;
-            if (!ota_check_staged_image(fn, image_err)) {
-                DeleteFile(fn);
+            bool image_ok;
+            {
+                SdLongWaitScope long_wait;   // reads the staged image start off the card; only the card work
+                image_ok = ota_check_staged_image(fn, image_err);
+                if (!image_ok) {
+                    DeleteFile(fn);
+                }
+            }
+            if (!image_ok) {
                 return ota_send_error(req, "409 Conflict", "Update refused, " + fn + " deleted: " + image_err +
                                       ". /ota only installs firmware images of this fork (an ESP32 "
                                       "app image of another AI-on-the-edge build can still be flashed with POST "
@@ -963,26 +1029,20 @@ esp_err_t handler_ota_update(httpd_req_t *req)
             // reboot would go back to the previous firmware (and CheckUpdate() would not install it before the confirmation)
             std::string pending_msg;
             if (!ota_reboot_allowed("/ota", pending_msg)) {
-                DeleteFile(fn);
+                ota_delete_card_file(fn);
                 return ota_send_error(req, "503 Service Unavailable", "Update refused: " + pending_msg);
             }
 
-           	FILE *pfile;
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Update for reboot");
-            pfile = fopen("/sdcard/update.txt", "w");
-            if (pfile == NULL) {
-                DeleteFile(fn); // the staged firmware cannot be used without update.txt
+            int update_txt = ota_write_update_txt(fn);
+            if (update_txt == 1) {
                 return ota_send_error(req, "503 Service Unavailable",
                                       "Update failed - cannot write /sdcard/update.txt (card partition 2 not available), so /ota "
                                       "cannot stage the update.\nUpload the firmware .bin directly to flash instead: POST it to "
                                       "/ota_direct, e.g.\ncurl -H \"Content-Type: application/octet-stream\" --data-binary "
                                       "@firmware.bin http://<host>/ota_direct\n");
             }
-            bool written = fwrite(fn.c_str(), fn.length(), 1, pfile) == 1;
-            written = (fclose(pfile) == 0) && written;
-            if (!written) {
-                DeleteFile("/sdcard/update.txt"); // a truncated name would fail at boot
-                DeleteFile(fn);
+            if (update_txt != 0) {
                 return ota_send_error(req, "503 Service Unavailable",
                                       "Update failed - writing /sdcard/update.txt failed (card error?). Use /ota_direct "
                                       "to write the firmware .bin directly to flash.");
@@ -1044,16 +1104,19 @@ esp_err_t handler_ota_update(httpd_req_t *req)
     if (_file_del)
     {
         ESP_LOGD(TAG, "Delete !! _file_del: %s", fn.c_str());
-        struct stat file_stat;
-        int _result = stat(fn.c_str(), &file_stat);
-        ESP_LOGD(TAG, "Ergebnis %d\n", _result);
-        if (_result == 0) {
-            ESP_LOGD(TAG, "Deleting file: %s", fn.c_str());
-            /* Delete file */
-            unlink(fn.c_str());
-        }
-        else
+        int _result;
         {
+            SdLongWaitScope long_wait;   // writing work (FatFS unlink on the card); only the card work
+            struct stat file_stat;
+            _result = stat(fn.c_str(), &file_stat);
+            if (_result == 0) {
+                ESP_LOGD(TAG, "Deleting file: %s", fn.c_str());
+                /* Delete file */
+                unlink(fn.c_str());
+            }
+        }
+        ESP_LOGD(TAG, "Ergebnis %d\n", _result);
+        if (_result != 0) {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File does not exist: " + fn);
         }
         /* Respond with an empty chunk to signal HTTP response completion */

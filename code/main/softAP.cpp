@@ -39,6 +39,7 @@
 #include "read_wlanini.h"
 #include "storage_paths.h"
 #include "settings_fs.h"
+#include "sd_partitions.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
@@ -723,7 +724,12 @@ void CheckStartAPMode()
     // The setup page never offers the upstream "upload sd-card content" step (see SendHTTPResponse)
     isConfigINI = true;
     bool retryRequested = ConsumeSetupAPRequest();
-    isWlanINI = WlanFileConfigUsable();
+    {
+        // Boot, main task (not httpd): WlanFileConfigUsable() first recovers the card's leftover wlan.ini.tmp / .bak
+        // (renames and deletes on card partition 2), so its reads may wait like a write (see sd_partitions.h)
+        SdLongWaitScope long_wait;
+        isWlanINI = WlanFileConfigUsable();
+    }
 
     if (retryRequested) {
         if (WlanFlashCopyUnconfirmed()) {
