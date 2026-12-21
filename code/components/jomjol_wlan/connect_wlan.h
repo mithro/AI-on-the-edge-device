@@ -4,6 +4,7 @@
 #define CONNECT_WLAN_H
 
 #include <string>
+#include "esp_err.h"
 
 int wifi_init_sta(void);
 
@@ -27,6 +28,9 @@ bool getWIFIisConnected();
 /* WiFi diagnostics as JSON for GET /api/v1/wifi (no secrets): RSSI, channel, phy mode, power save, bandwidth, counters of
  * esp_wifi_set_config / esp_wifi_set_storage calls since boot (and of those made while connected: must be 0), heap */
 std::string WlanDiagJson(void);
+/* Station power save mode ("none", "min" or "max": WIFI_PS_NONE / _MIN_MODEM / _MAX_MODEM) until reboot (not persisted).
+ * ESP_ERR_INVALID_ARG: unknown mode, ESP_ERR_INVALID_STATE: WiFi driver not initialized, else esp_wifi_set_ps() */
+esp_err_t WlanSetPowerSave(const std::string &mode);
 void WIFIDestroy();
 
 #if (defined WLAN_USE_MESH_ROAMING && defined WLAN_USE_MESH_ROAMING_ACTIVATE_CLIENT_TRIGGERED_QUERIES)

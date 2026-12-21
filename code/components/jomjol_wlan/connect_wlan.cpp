@@ -27,6 +27,10 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "sdkconfig.h"
+#if CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
 #include "nvs_flash.h"
 #include "mbedtls/platform_util.h"
 
@@ -1144,8 +1148,8 @@ static void task_wlan_card_import(void *pvParameter)
 
 
 /* ------------------------------------------------------------------------------------------------------------------
- * WiFi diagnostics (GET /api/v1/wifi, and one log line 60 s after the first IP address). Reads only: no driver setting
- * is changed. No secrets: no SSID, password or BSSID. */
+ * WiFi diagnostics (GET /api/v1/wifi, and one log line 60 s after the first IP address). Reads only, except
+ * WlanSetPowerSave() (GET /api/v1/wifi?ps=...). No secrets: no SSID, password or BSSID. */
 
 static const char *wifi_phy_mode_name(wifi_phy_mode_t mode)
 {
@@ -1171,16 +1175,39 @@ static const char *wifi_ps_name(wifi_ps_type_t ps)
 }
 
 
+static const char *wifi_second_chan_name(wifi_second_chan_t second)
+{
+	switch (second) {
+		case WIFI_SECOND_CHAN_NONE:		return "none";
+		case WIFI_SECOND_CHAN_ABOVE:	return "above";
+		case WIFI_SECOND_CHAN_BELOW:	return "below";
+		default:						return "unknown";
+	}
+}
+
+
 struct WlanDiag {
 	bool connected;
 	int rssi;				// -127: not associated
 	int channel;			// 0: unknown
+	const char *secondChannel;
+	int apPhy11b;			// -1: not associated
+	int apPhy11g;
+	int apPhy11n;
 	const char *phyMode;
 	const char *apModes;	// What the AP offers (b/g/n flags of its beacon)
 	uint8_t protocols;		// esp_wifi_get_protocol bitmap (WIFI_PROTOCOL_11B 1, 11G 2, 11N 4, LR 8)
 	const char *bandwidth;
 	const char *ps;
+	const char *psGetResult;	// esp_err_to_name() of esp_wifi_get_ps()
 	int listenInterval;		// -1: unknown
+	char countryCode[4];	// esp_wifi_get_country(): cc (printable characters only), "" if unknown
+	int countrySchan;		// -1: unknown
+	int countryNchan;
+	int pmConfigured;		// esp_pm_get_configuration() succeeded: 1, else 0 (-1: CONFIG_PM_ENABLE off)
+	int pmMaxFreqMhz;
+	int pmMinFreqMhz;
+	int pmLightSleep;
 	int pmfCapable;
 	int pmfRequired;
 	uint32_t setConfigCalls;
@@ -1207,7 +1234,18 @@ static void wifi_collect_diag(struct WlanDiag &d)
 	d.apModes = "";
 	d.bandwidth = "unknown";
 	d.ps = "unknown";
+	d.psGetResult = "not initialized";
+	d.secondChannel = "unknown";
+	d.apPhy11b = -1;
+	d.apPhy11g = -1;
+	d.apPhy11n = -1;
 	d.listenInterval = -1;
+	d.countrySchan = -1;
+	d.countryNchan = -1;
+	d.pmConfigured = -1;
+	d.pmMaxFreqMhz = -1;
+	d.pmMinFreqMhz = -1;
+	d.pmLightSleep = -1;
 	d.pmfCapable = -1;
 	d.pmfRequired = -1;
 
@@ -1216,6 +1254,10 @@ static void wifi_collect_diag(struct WlanDiag &d)
 		if (esp_wifi_sta_get_ap_info(ap.get()) == ESP_OK) {
 			d.rssi = ap->rssi;
 			d.channel = ap->primary;
+			d.secondChannel = wifi_second_chan_name(ap->second);
+			d.apPhy11b = ap->phy_11b ? 1 : 0;
+			d.apPhy11g = ap->phy_11g ? 1 : 0;
+			d.apPhy11n = ap->phy_11n ? 1 : 0;
 			snprintf(d.apModesBuf, sizeof(d.apModesBuf), "%s%s%s", ap->phy_11b ? "b" : "", ap->phy_11g ? "g" : "", ap->phy_11n ? "n" : "");
 			d.apModes = d.apModesBuf;
 			wifi_phy_mode_t phy;
@@ -1225,8 +1267,10 @@ static void wifi_collect_diag(struct WlanDiag &d)
 		else {
 			uint8_t primary = 0;
 			wifi_second_chan_t second;
-			if (esp_wifi_get_channel(&primary, &second) == ESP_OK)
+			if (esp_wifi_get_channel(&primary, &second) == ESP_OK) {
 				d.channel = primary;
+				d.secondChannel = wifi_second_chan_name(second);
+			}
 		}
 
 		uint8_t protocols = 0;
@@ -1238,8 +1282,25 @@ static void wifi_collect_diag(struct WlanDiag &d)
 			d.bandwidth = (bw == WIFI_BW_HT40) ? "HT40" : ((bw == WIFI_BW_HT20) ? "HT20" : "other");
 
 		wifi_ps_type_t ps;
-		if (esp_wifi_get_ps(&ps) == ESP_OK)
+		esp_err_t psErr = esp_wifi_get_ps(&ps);
+		d.psGetResult = esp_err_to_name(psErr);
+		if (psErr == ESP_OK)
 			d.ps = wifi_ps_name(ps);
+
+		wifi_country_t country;
+		memset(&country, 0, sizeof(country));
+		if (esp_wifi_get_country(&country) == ESP_OK) {
+			size_t n = 0;
+			for (size_t i = 0; (i < sizeof(country.cc)) && (country.cc[i] != '\0'); ++i) {
+				char c = country.cc[i];		// Third character: ' ', 'O', 'I' or a table number: keep letters and digits only
+				d.countryCode[n++] = ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) ? c : '_';
+			}
+			while ((n > 0) && (d.countryCode[n - 1] == '_'))
+				--n;
+			d.countryCode[n] = '\0';
+			d.countrySchan = country.schan;
+			d.countryNchan = country.nchan;
+		}
 
 		auto conf = std::make_unique<wifi_config_t>();	// Read only for listen interval and PMF; wiped (holds the password)
 		if (esp_wifi_get_config(WIFI_IF_STA, conf.get()) == ESP_OK) {
@@ -1249,6 +1310,20 @@ static void wifi_collect_diag(struct WlanDiag &d)
 		}
 		mbedtls_platform_zeroize(conf.get(), sizeof(*conf));
 	}
+
+#if CONFIG_PM_ENABLE
+	esp_pm_config_t pm;
+	memset(&pm, 0, sizeof(pm));
+	if (esp_pm_get_configuration(&pm) == ESP_OK) {
+		d.pmConfigured = 1;
+		d.pmMaxFreqMhz = pm.max_freq_mhz;
+		d.pmMinFreqMhz = pm.min_freq_mhz;
+		d.pmLightSleep = pm.light_sleep_enable ? 1 : 0;
+	}
+	else {
+		d.pmConfigured = 0;
+	}
+#endif
 
 	d.setConfigCalls = wifiSetConfigCalls;
 	d.setStorageCalls = wifiSetStorageCalls;
@@ -1272,21 +1347,59 @@ std::string WlanDiagJson(void)
 	struct WlanDiag &d = *dHeap;
 	wifi_collect_diag(d);
 
-	char buf[768];
+	char buf[1152];
 	snprintf(buf, sizeof(buf),
-			 "{\"connected\":%s,\"rssi\":%d,\"channel\":%d,\"phy_mode\":\"%s\",\"ap_phy\":\"%s\",\"protocols\":%u,"
-			 "\"bandwidth\":\"%s\",\"power_save\":\"%s\",\"listen_interval\":%d,\"pmf_capable\":%d,\"pmf_required\":%d,"
+			 "{\"connected\":%s,\"rssi\":%d,\"channel\":%d,\"second_channel\":\"%s\",\"phy_mode\":\"%s\",\"ap_phy\":\"%s\","
+			 "\"ap_phy_11b\":%d,\"ap_phy_11g\":%d,\"ap_phy_11n\":%d,\"protocols\":%u,"
+			 "\"bandwidth\":\"%s\",\"power_save\":\"%s\",\"power_save_get_result\":\"%s\",\"listen_interval\":%d,"
+			 "\"pmf_capable\":%d,\"pmf_required\":%d,"
+			 "\"country\":{\"cc\":\"%s\",\"schan\":%d,\"nchan\":%d},"
+			 "\"pm\":{\"configured\":%d,\"max_freq_mhz\":%d,\"min_freq_mhz\":%d,\"light_sleep_enable\":%d},"
 			 "\"set_config_calls\":%lu,\"set_storage_calls\":%lu,\"driver_calls_while_connected\":%lu,"
 			 "\"disconnects\":%lu,\"last_disconnect_reason\":%lu,"
 			 "\"heap_internal_free\":%u,\"heap_internal_largest\":%u,\"heap_internal_min_free\":%u,\"psram_free\":%u,"
 			 "\"uptime_s\":%lld,\"first_ip_uptime_s\":%lld}",
-			 d.connected ? "true" : "false", d.rssi, d.channel, d.phyMode, d.apModes, (unsigned)d.protocols,
-			 d.bandwidth, d.ps, d.listenInterval, d.pmfCapable, d.pmfRequired,
+			 d.connected ? "true" : "false", d.rssi, d.channel, d.secondChannel, d.phyMode, d.apModes,
+			 d.apPhy11b, d.apPhy11g, d.apPhy11n, (unsigned)d.protocols,
+			 d.bandwidth, d.ps, d.psGetResult, d.listenInterval, d.pmfCapable, d.pmfRequired,
+			 d.countryCode, d.countrySchan, d.countryNchan,
+			 d.pmConfigured, d.pmMaxFreqMhz, d.pmMinFreqMhz, d.pmLightSleep,
 			 (unsigned long)d.setConfigCalls, (unsigned long)d.setStorageCalls, (unsigned long)d.callsWhileConnected,
 			 (unsigned long)d.disconnects, (unsigned long)d.lastDisconnectReason,
 			 (unsigned)d.internalFree, (unsigned)d.internalLargest, (unsigned)d.internalMinFree, (unsigned)d.psramFree,
 			 (long long)d.uptimeS, (long long)d.firstIpS);
 	return std::string(buf);
+}
+
+
+/* Station power save mode for A/B tests without a rebuild (GET /api/v1/wifi?ps=none|min|max). Not persisted: the next
+ * boot uses the default again (WIFI_PS_MIN_MODEM). ESP_ERR_INVALID_ARG: unknown mode (nothing changed),
+ * ESP_ERR_INVALID_STATE: the WiFi driver is not initialized. */
+esp_err_t WlanSetPowerSave(const std::string &mode)
+{
+	wifi_ps_type_t ps;
+	if (mode == "none")
+		ps = WIFI_PS_NONE;
+	else if (mode == "min")
+		ps = WIFI_PS_MIN_MODEM;
+	else if (mode == "max")
+		ps = WIFI_PS_MAX_MODEM;
+	else
+		return ESP_ERR_INVALID_ARG;
+
+	if (!wifiInitDone)
+		return ESP_ERR_INVALID_STATE;
+
+	wifi_ps_type_t before;
+	const char *beforeName = (esp_wifi_get_ps(&before) == ESP_OK) ? wifi_ps_name(before) : "unknown";
+	esp_err_t err = esp_wifi_set_ps(ps);
+	if (err == ESP_OK)
+		LogFile.WriteToFile(ESP_LOG_INFO, TAG, std::string("WiFi power save set to ") + wifi_ps_name(ps) + " (was " +
+							beforeName + ") via /api/v1/wifi, until reboot");
+	else
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("WiFi power save ") + wifi_ps_name(ps) + " failed: " +
+							esp_err_to_name(err));
+	return err;
 }
 
 

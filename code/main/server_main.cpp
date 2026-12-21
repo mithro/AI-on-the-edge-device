@@ -553,10 +553,43 @@ esp_err_t storage_api_handler(httpd_req_t *req)
 }
 
 
-// GET /api/v1/wifi: WiFi link and driver diagnostics (RSSI, channel, phy mode, power save, bandwidth, counters of WiFi
-// driver configuration calls since boot, heap, uptime). No secrets (no SSID, password or BSSID). Works with no card.
+// GET /api/v1/wifi: WiFi link and driver diagnostics (RSSI, channel, phy mode, power save, bandwidth, country, power
+// management, counters of WiFi driver configuration calls since boot, heap, uptime). No secrets (no SSID, password or
+// BSSID). Works with no card.
+// GET /api/v1/wifi?ps=none|min|max: first sets the station power save mode (WIFI_PS_NONE / _MIN_MODEM / _MAX_MODEM)
+// until reboot (not persisted), for A/B tests without a rebuild; the answer shows the new mode. A state change: with
+// basic auth off the Host header must name this device (basic_auth_host_ok(), as /reboot). Other values: 400.
 esp_err_t wifi_api_handler(httpd_req_t *req)
 {
+    size_t queryLen = httpd_req_get_url_query_len(req);
+    if (queryLen > 0) {
+        std::string query(queryLen + 1, '\0');
+        char ps[8];
+        if (httpd_req_get_url_query_str(req, &query[0], query.size()) != ESP_OK) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid query string");
+        }
+        esp_err_t found = httpd_query_key_value(query.c_str(), "ps", ps, sizeof(ps));
+        if (found != ESP_ERR_NOT_FOUND) {
+            if (!basic_auth_host_ok(req)) {
+                return basic_auth_send_host_rejected(req);
+            }
+            if (found != ESP_OK) {
+                return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid 'ps' value: none, min or max");
+            }
+            esp_err_t err = WlanSetPowerSave(ps);
+            if (err == ESP_ERR_INVALID_ARG) {
+                return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid 'ps' value: none, min or max");
+            }
+            if (err != ESP_OK) {
+                std::string msg = std::string("WiFi power save not changed: ") + esp_err_to_name(err) + "\n";
+                httpd_resp_set_status(req, (err == ESP_ERR_INVALID_STATE) ? "503 Service Unavailable" : "500 Internal Server Error");
+                httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+                httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+                return httpd_resp_send(req, msg.c_str(), msg.length());
+            }
+        }
+    }
+
     std::string out = WlanDiagJson();
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
