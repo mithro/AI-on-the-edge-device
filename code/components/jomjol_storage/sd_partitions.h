@@ -56,10 +56,25 @@ bool sd_partitions_card_failed(void);
 esp_err_t sd_partitions_card_status(void);
 
 // Long card-mutex wait (30 s instead of 1.5 s) for the reads of the calling task, while at least
-// one SdLongWaitScope is alive in it (per FreeRTOS task, nests). For writing work only: the
-// storage tick task's rounds, image saves, the pre-reboot flush, OTA staging and the wlan.ini
-// import / scrub, whose reads may be part of a FatFS write or a raw writer's read-back. Never in
-// httpd's readers: a busy or dying card must not stall the API for 30 s per access.
+// one SdLongWaitScope is alive in it (per FreeRTOS task, nests). For writing work only, whose
+// reads may be part of a FatFS write or a raw writer's read-back. The users:
+// - storage_service.cpp: the tick task's rounds (tick_once), image saves (storage_image_save, the
+//   flow task), the pre-reboot flush (storage_service_flush_all) and, when there is no tick task,
+//   the fallback card work in storage_text_append() (in the caller's task, httpd included; the
+//   scope ends with that append);
+// - server_ota.cpp: the install task (task_do_Update_ZIP), the boot update.txt check
+//   (CheckUpdate), the confirm task (task_ota_confirm, ota_staged_update_needs_reboot) and, in
+//   handler_ota_update, the model install, the staged image check, the update.txt write and the
+//   deletes of staged files (ota_delete_card_file and the _file_del path);
+// - server_file.cpp: upload_post_handler, delete_post_handler, delete_all_in_directory, unzip and
+//   unzip_new;
+// - softAP.cpp (setup AP): upload_post_handlerAP, config_ini_handler's wlan.ini write on the card,
+//   and the boot wlan.ini recovery in CheckStartAPMode();
+// - main.cpp: the boot wlan.ini recovery around LoadWlanConfig();
+// - connect_wlan.cpp: the wlan.ini import and scrub task (task_wlan_card_import).
+// httpd takes the long wait only around writing work, scoped to that card work, never for plain
+// reads (downloads, image and log reads, stats): a busy or dying card must not stall the API for
+// 30 s per access.
 void sd_partitions_long_wait_enter(void);
 void sd_partitions_long_wait_exit(void);
 bool sd_partitions_long_wait(void);

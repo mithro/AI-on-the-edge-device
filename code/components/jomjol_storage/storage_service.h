@@ -14,8 +14,11 @@
 // a card error path) does not deadlock: the writer that is already busy refuses the nested call.
 //
 // Who touches the card when (round 3; STORAGE_DESIGN.md "storage_service"):
-// - storage_text_append() never waits more than ~30 ms for the mutex and never touches the card
-//   (no scan, resolve, open, clear or write): it copies the line into the open day's RAM block;
+// - With the tick task running, storage_text_append() never waits more than ~30 ms for the mutex
+//   and never touches the card (no scan, resolve, open, clear or write). In the fallback (no tick
+//   task, see the last point) the append writes from the caller's task, waiting up to 2 s for
+//   the mutex and as long as the card writes take. Normally it copies the line into the open
+//   day's RAM block;
 //   a block that fills waits in a second RAM block for the tick task. A line that cannot go
 //   there now (clock not set yet, before init, mutex busy, its day not open, earlier lines still
 //   queued, both RAM blocks full) goes into an 8 KiB RAM line queue (PSRAM) with the time it was
