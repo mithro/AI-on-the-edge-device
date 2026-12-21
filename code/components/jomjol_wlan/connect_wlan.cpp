@@ -20,12 +20,14 @@
 #include "esp_mbo.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"
 #include <netdb.h>
 #include "esp_log.h"
 #include "nvs_flash.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
+#include "lwip/dhcp.h"
 #ifdef ENABLE_MQTT
     #include "interface_mqtt.h"
 #endif //ENABLE_MQTT
@@ -871,6 +873,65 @@ static WlanSwitchResult wifi_switch_settings(const struct wlan_config &active, W
 }
 
 
+/* In the lwIP task (esp_netif_tcpip_exec): renew the DHCP lease now if the client holds one. */
+static esp_err_t wifi_dhcp_renew_in_lwip(void *ctx)
+{
+	struct netif *netif = (struct netif *)ctx;
+	if ((netif == NULL) || !dhcp_supplied_address(netif))	// Not bound (yet): the next DISCOVER / REQUEST carries the new name anyway
+		return ESP_ERR_INVALID_STATE;
+	return (dhcp_renew(netif) == ERR_OK) ? ESP_OK : ESP_FAIL;
+}
+
+
+/* A new hostname while connected: wifi_apply_hostname() changes mDNS at once and the name the DHCP client sends, but the
+ * router only learns it with the next DHCP request (lease renewal, often hours away). With DHCP, renew the lease now:
+ * the DHCP REQUEST carries the new name and the IP address stays (unlike esp_netif_dhcpc_stop() + start, which drops the
+ * IP address and with it every open connection: web interface, MQTT). Most routers update the name on that renewal,
+ * some only for a new lease (next reconnect or reboot). Nothing to do with a static IP (no DHCP). */
+static void wifi_announce_hostname(void)
+{
+	esp_netif_dhcp_status_t status;
+	if ((my_sta == NULL) || (esp_netif_dhcpc_get_status(my_sta, &status) != ESP_OK) || (status != ESP_NETIF_DHCP_STARTED))
+		return;
+
+	esp_err_t retval = esp_netif_tcpip_exec(wifi_dhcp_renew_in_lwip, esp_netif_get_netif_impl(my_sta));
+	if (retval == ESP_OK) {
+		LogFile.WriteToFile(ESP_LOG_INFO, TAG, "DHCP lease renewed to announce the new hostname");
+	}
+	else {
+		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "DHCP lease not renewed (error " + std::to_string(retval) + "): the router learns the "
+												"new hostname at the next lease renewal");
+	}
+}
+
+
+/* After the import the settings are proven: let the WiFi driver store them in NVS too (they were kept in RAM while on
+ * trial, see wifi_apply_storage), so its settings (rule 3 fallback, no usable wlan.ini) are the imported ones from now
+ * on and not the old ones until the next boot. The same STA settings are given again: no reconnect is asked for; if the
+ * driver drops the link anyway, the disconnect handler reconnects with these settings. */
+static void wifi_store_imported_settings(void)
+{
+	esp_err_t retval = esp_wifi_set_storage(WIFI_STORAGE_FLASH);
+	if (retval != ESP_OK) {
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_set_storage: Error: "  + std::to_string(retval) +
+												", WiFi driver stores the imported settings at the next boot");
+		return;
+	}
+
+	wifi_config_t current = { };
+	retval = esp_wifi_get_config(WIFI_IF_STA, &current);
+	if (retval == ESP_OK)
+		retval = esp_wifi_set_config(WIFI_IF_STA, &current);
+	if (retval != ESP_OK) {
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to store the imported WiFi settings in the WiFi driver (error " +
+												std::to_string(retval) + "), stored at the next boot");
+		return;
+	}
+
+	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Imported WiFi settings stored by the WiFi driver too");
+}
+
+
 /* After the import: hostname / RSSI threshold changes written to the SD card copy while it was on trial came into flash
  * with it. Apply them now (no reboot follows the import). */
 static void wifi_apply_imported_settings(void)
@@ -892,6 +953,7 @@ static void wifi_apply_imported_settings(void)
 	}
 	if (imported.hostname != active.hostname) {
 		wifi_apply_hostname(imported.hostname);
+		wifi_announce_hostname();
 	}
 	/* The IP address of active is the one in use (DHCP): not compared */
 	if ((imported.ssid != active.ssid) || (imported.password != active.password) || (imported.gateway != active.gateway) ||
@@ -950,8 +1012,10 @@ static void task_wlan_card_import(void *pvParameter)
 	}
 
 	if (wlanConfigSource == WLAN_CONFIG_SOURCE_CARD) {	// Got an IP with the SD card settings
-		if (ImportWlanCardFile())
+		if (ImportWlanCardFile()) {
+			wifi_store_imported_settings();
 			wifi_apply_imported_settings();
+		}
 	}
 	else {
 		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Connected with the WiFi settings from " + wifi_source_name(wlanConfigSource) +
@@ -1056,7 +1120,7 @@ esp_err_t wifi_init_sta(void)
 		}
 		wlanConfigSource = WLAN_CONFIG_SOURCE_DRIVER;
 		if (noAuth) {
-			if (FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE_CARD))
+			if ((WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || (WlanCardCopyAccessible() && FileExists(WLAN_CONFIG_FILE_CARD)))
 				LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "wlan.ini not usable and without HTTP credentials: web interface and API run without authentication");
 			else
 				LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No wlan.ini: no HTTP credentials, web interface and API run without authentication");
