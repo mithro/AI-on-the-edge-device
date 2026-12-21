@@ -20,6 +20,7 @@
 #include "esp_attr.h"
 #include "ClassLogFile.h"
 #include "settings_fs.h"
+#include "sd_partitions.h"
 #include "../../include/defines.h"
 
 static const char *TAG = "WLANINI";
@@ -51,6 +52,81 @@ static bool WlanFlashPathBlocked(const std::string &fn)
         return false;
     ESP_LOGW(TAG, "Settings partition not mounted: %s not used", fn.c_str());
     return true;
+}
+
+
+/* The SD card copy (WLAN_CONFIG_FILE_CARD, its .tmp / .bak) may be read and deleted: card partition 2 is mounted and
+ * the card did not stop answering, or a stock card is mounted read only at /sdcard (settings_fs_mount_legacy_card;
+ * writes to it fail at once). Never touches the card (state flags only), so a dying card never blocks the caller. */
+bool WlanCardCopyAccessible(void)
+{
+    if (sd_partitions_card_failed())
+        return false;
+    return sd_partitions_is_mounted(STORAGE_PART_LOG) || settings_fs_legacy_mounted();
+}
+
+
+/* The SD card copy may be created or rewritten (optional writes: setup access point, hostname / RSSI threshold
+ * changes): accessible, on card partition 2, and the card passed the boot card check (no SDCARD_CHECK_BAD, e.g.
+ * read errors of a dying card). Deleting it (no password left on the card) only needs WlanCardCopyAccessible(). */
+bool WlanCardCopyWritable(void)
+{
+    return WlanCardCopyAccessible() && sd_partitions_is_mounted(STORAGE_PART_LOG) &&
+           !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
+}
+
+
+/* fn is the SD card copy or one of its temporary files (.tmp, .bak) */
+static bool WlanIsCardPath(const std::string &fn)
+{
+    static const std::string card = WLAN_CONFIG_FILE_CARD;
+    return FormatFileName(fn).compare(0, card.length(), card) == 0;
+}
+
+
+/* fn is the SD card copy (or a temporary file of it) and the card can't be used for it: not read, not written */
+static bool WlanCardPathBlocked(const std::string &fn)
+{
+    if (!WlanIsCardPath(fn) || WlanCardCopyAccessible())
+        return false;
+    ESP_LOGW(TAG, "SD card partition 2 not usable: %s not used", fn.c_str());
+    return true;
+}
+
+
+/* Delete a WiFi settings file. On the SD card (FAT) unlink() only frees the clusters: the passwords would stay
+ * readable with undelete tools. So a file on the card is first overwritten in place with zeros over its full
+ * length (FAT writes to the clusters the file already has), flushed and synced, then deleted.
+ * Note: the card's own wear levelling may still keep older copies of these sectors in its spare blocks, out of
+ * reach of the firmware (docs-fork/wifi-in-flash.md). Files in flash (LittleFS) are only deleted.
+ * Returns true if the file is gone. */
+static bool RemoveWlanFile(const std::string &fn)
+{
+    if (WlanIsCardPath(fn) || sd_partitions_path_part(fn.c_str(), NULL)) {
+        FILE* pFile = fopen(fn.c_str(), "r+");
+        if (pFile != NULL) {
+            bool ok = (fseek(pFile, 0, SEEK_END) == 0);
+            long len = ok ? ftell(pFile) : -1;
+            ok = ok && (len >= 0) && (fseek(pFile, 0, SEEK_SET) == 0);
+            if (ok) {
+                static const char zeros[128] = {};
+                long left = len;
+                while (ok && (left > 0)) {
+                    size_t n = (size_t)std::min<long>(left, (long)sizeof(zeros));
+                    ok = (fwrite(zeros, 1, n, pFile) == n);
+                    left -= (long)n;
+                }
+                ok = (fflush(pFile) == 0) && ok;
+                ok = (fsync(fileno(pFile)) == 0) && ok;
+            }
+            ok = (fclose(pFile) == 0) && ok;
+            if (!ok)
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to overwrite " + fn + " before deleting it: deleted only");
+        }
+    }
+
+    unlink(fn.c_str());
+    return !FileExists(fn);
 }
 
 
@@ -137,7 +213,7 @@ static int ParseWlanFile(std::string fn, struct wlan_config &cfg, bool verbose)
     std::vector<string> splitted;
 
     fn = FormatFileName(fn);
-    if (WlanFlashPathBlocked(fn))
+    if (WlanFlashPathBlocked(fn) || WlanCardPathBlocked(fn))
         return -1;
     FILE* pFile = fopen(fn.c_str(), "r");
     if (pFile == NULL) {
@@ -325,7 +401,7 @@ static std::string WlanLineKey(const std::string &line)
 /* Read the lines of a text file. Returns false if it is not readable or has a line longer than WLAN_MAX_LINE_LENGTH */
 static bool ReadFileLines(const std::string &fn, std::vector<std::string> &lines)
 {
-    if (WlanFlashPathBlocked(fn))
+    if (WlanFlashPathBlocked(fn) || WlanCardPathBlocked(fn))
         return false;
     FILE* pFile = fopen(fn.c_str(), "r");
     if (pFile == NULL)
@@ -348,7 +424,7 @@ static bool ReadFileLines(const std::string &fn, std::vector<std::string> &lines
 
 static bool ReadFileToString(const std::string &fn, std::string &content)
 {
-    if (WlanFlashPathBlocked(fn))
+    if (WlanFlashPathBlocked(fn) || WlanCardPathBlocked(fn))
         return false;
     FILE* pFile = fopen(fn.c_str(), "r");
     if (pFile == NULL)
@@ -375,28 +451,29 @@ static bool ReadFileToString(const std::string &fn, std::string &content)
  *     else fn.bak becomes fn again
  *   - fn missing, no fn.bak: fn.tmp may be incomplete (fn did not exist before) -> remove it; whoever wrote it writes it again
  *     (SD card import at next boot, hostname / RSSI threshold change at next flow start)
- *   - fn present: leftover fn.tmp / fn.bak are outdated -> remove them */
+ *   - fn present: leftover fn.tmp / fn.bak are outdated -> remove them
+ * Removed files on the SD card are overwritten first (RemoveWlanFile): they hold passwords. */
 static void RecoverWlanFile(const std::string &fn)
 {
     std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
     std::string tmpfn = fn + ".tmp";
     std::string bakfn = fn + ".bak";
 
-    if (WlanFlashPathBlocked(fn))
+    if (WlanFlashPathBlocked(fn) || WlanCardPathBlocked(fn))
         return;
 
     if (FileExists(fn)) {
         if (FileExists(tmpfn))
-            unlink(tmpfn.c_str());
+            RemoveWlanFile(tmpfn);
         if (FileExists(bakfn))
-            unlink(bakfn.c_str());
+            RemoveWlanFile(bakfn);
         return;
     }
 
     if (FileExists(bakfn)) {
         if (FileExists(tmpfn) && (rename(tmpfn.c_str(), fn.c_str()) == 0)) {
             LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Completed interrupted write of " + fn);
-            unlink(bakfn.c_str());
+            RemoveWlanFile(bakfn);
         }
         else if (rename(bakfn.c_str(), fn.c_str()) == 0) {
             LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Restored " + fn + " after an interrupted write");
@@ -409,7 +486,7 @@ static void RecoverWlanFile(const std::string &fn)
 
     if (FileExists(tmpfn)) {
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Removing incomplete " + tmpfn);
-        unlink(tmpfn.c_str());
+        RemoveWlanFile(tmpfn);
     }
 }
 
@@ -424,6 +501,10 @@ bool WriteWlanFileSafely(const std::string &fn, const std::string &content)
     if (WlanFlashPathBlocked(fn)) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Settings partition (flash) not mounted: not writing " + fn +
                                                 " (it would land on the SD card)");
+        return false;
+    }
+    if (WlanIsCardPath(fn) && !WlanCardCopyWritable()) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SD card partition 2 not usable (missing, failed or failed the card check): not writing " + fn);
         return false;
     }
 
@@ -441,7 +522,7 @@ bool WriteWlanFileSafely(const std::string &fn, const std::string &content)
     ok = (fclose(pFile) == 0) && ok;
     if (!ok) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to write file " + tmpfn);
-        unlink(tmpfn.c_str());
+        RemoveWlanFile(tmpfn);
         return false;
     }
 
@@ -450,21 +531,21 @@ bool WriteWlanFileSafely(const std::string &fn, const std::string &content)
 
     if (!FileExists(fn)) {  // Not the "target exists" case of FAT
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + tmpfn + " to " + fn + ": " + std::string(strerror(errno)));
-        unlink(tmpfn.c_str());
+        RemoveWlanFile(tmpfn);
         return false;
     }
 
     /* FAT does not rename onto an existing file: move the old file aside first, it stays until the new one is in place */
     if (rename(fn.c_str(), bakfn.c_str()) != 0) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + fn + " to " + bakfn + ": " + std::string(strerror(errno)));
-        unlink(tmpfn.c_str());
+        RemoveWlanFile(tmpfn);
         return false;
     }
 
     if (rename(tmpfn.c_str(), fn.c_str()) != 0) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + tmpfn + " to " + fn + ": " + std::string(strerror(errno)));
         if (rename(bakfn.c_str(), fn.c_str()) == 0) {    // Put the old file back; fn.tmp is removed by the next RecoverWlanFile()
-            unlink(tmpfn.c_str());
+            RemoveWlanFile(tmpfn);
         }
         else {                                          // Keep fn.tmp and fn.bak: RecoverWlanFile() completes the write
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + bakfn + " back to " + fn);
@@ -472,7 +553,7 @@ bool WriteWlanFileSafely(const std::string &fn, const std::string &content)
         return false;
     }
 
-    unlink(bakfn.c_str());
+    RemoveWlanFile(bakfn);
     return true;
 }
 
@@ -512,10 +593,12 @@ int LoadWlanConfig(void)
     bool partialFromFlash = false;
     wlanConfigSource = WLAN_CONFIG_SOURCE_NONE;
 
-    RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
+    bool cardAccessible = WlanCardCopyAccessible();    // Not on a missing / failed card, nor without partition 2
+    if (cardAccessible)
+        RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
     RecoverWlanFile(WLAN_CONFIG_FILE);
 
-    if (FileExists(WLAN_CONFIG_FILE_CARD)) {
+    if (cardAccessible && FileExists(WLAN_CONFIG_FILE_CARD)) {
         struct wlan_config cfg;
         int status = ParseWlanFile(WLAN_CONFIG_FILE_CARD, cfg, true);
         if (status == 0) {
@@ -581,6 +664,60 @@ int LoadWlanConfig(void)
 }
 
 
+/* True if there is a wlan.ini that LoadWlanConfig() can use: the SD card copy (only if the card is accessible) or the
+ * flash copy parses with a usable SSID and password. Just existing is not enough: an empty file, an empty or too long
+ * SSID or a password the driver can't take make LoadWlanConfig() fail like no file at all. Repairs an interrupted
+ * write first (like LoadWlanConfig). Logs nothing of the content. For the setup access point decision (CheckStartAPMode). */
+bool WlanFileConfigUsable(void)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    struct wlan_config cfg;
+
+    if (WlanCardCopyAccessible()) {
+        RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
+        if (FileExists(WLAN_CONFIG_FILE_CARD) && (ParseWlanFile(WLAN_CONFIG_FILE_CARD, cfg, false) == 0))
+            return true;
+    }
+
+    if (WlanFlashCopyAvailable()) {
+        RecoverWlanFile(WLAN_CONFIG_FILE);
+        if (FileExists(WLAN_CONFIG_FILE) && (ParseWlanFile(WLAN_CONFIG_FILE, cfg, false) == 0))
+            return true;
+    }
+
+    return false;
+}
+
+
+/* The setup access point's WiFi settings form: write content (no HTTP credentials) to fn. If fn exists already (a
+ * wlan.ini that is not usable, e.g. an empty SSID), its HTTP credential lines are kept (appended), so a fixed SSID never
+ * turns the web interface into one without authentication. */
+bool WriteWlanSetupFile(const std::string &fn, std::string content)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+
+    RecoverWlanFile(fn);
+    if (FileExists(fn)) {
+        std::string httpLines = ReadHttpCredentialLines(fn);
+        if (!httpLines.empty()) {
+            if (!content.empty() && (content[content.length() - 1] != '\n'))
+                content += "\n";
+            content += "\n;++++++++++++++++++++++++++++++++++\n"
+                       "; HTTP credentials kept from the previous WiFi settings\n";
+            content += httpLines;
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings form: keeping the HTTP credentials of " + fn);
+        }
+    }
+
+    std::string check;
+    if (!WriteWlanFileSafely(fn, content) || !ReadFileToString(fn, check) || (check != content)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings form: unable to write " + fn);
+        return false;
+    }
+    return true;
+}
+
+
 /* Copy the WiFi settings from the SD card into flash, then delete the SD card copy (no password stays on the card).
  * Call only after the SD card settings got an IP address.
  * If the SD card file has no HTTP credentials, the ones of the old flash copy are kept (appended).
@@ -593,6 +730,11 @@ bool ImportWlanCardFile(void)
     if (!WlanFlashCopyAvailable()) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: settings partition (flash, /sdcard/config) not mounted, "
                                                 WLAN_CONFIG_FILE_CARD " kept on the SD card and used as is");
+        return false;
+    }
+    if (!WlanCardCopyAccessible()) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: SD card partition 2 no longer usable (card failed?), "
+                                                "not imported; tried again at the next boot");
         return false;
     }
 
@@ -637,14 +779,18 @@ bool ImportWlanCardFile(void)
 
     wlanConfigSource = WLAN_CONFIG_SOURCE_FLASH;    // The flash copy holds the active settings now
 
-    /* Verified copy in flash: remove the SD card copy, so no password stays on the removable card (owner's rule) */
-    if ((unlink(WLAN_CONFIG_FILE_CARD) != 0) || FileExists(WLAN_CONFIG_FILE_CARD)) {
+    /* Verified copy in flash: remove the SD card copy, so no password stays on the removable card (owner's rule).
+     * Overwritten with zeros first (RemoveWlanFile), like any leftover temporary file of it */
+    RemoveWlanFile(WLAN_CONFIG_FILE_CARD ".tmp");
+    RemoveWlanFile(WLAN_CONFIG_FILE_CARD ".bak");
+    if (!RemoveWlanFile(WLAN_CONFIG_FILE_CARD)) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: Copied into flash, but unable to delete "
                                                 WLAN_CONFIG_FILE_CARD " (tried again at the next boot)");
         return true;
     }
 
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings imported from SD card into flash (" WLAN_CONFIG_FILE "), SD card copy deleted");
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings imported from SD card into flash (" WLAN_CONFIG_FILE "), "
+                                           "SD card copy overwritten and deleted");
     return true;
 }
 
@@ -868,13 +1014,21 @@ static bool ChangeWlanSetting(std::string fn, WlanSetting setting, const std::st
 
     if (source == WLAN_CONFIG_SOURCE_CARD) {
         /* SD card settings not imported yet: change the SD card copy, the import carries the change into flash and applies it.
-         * Change the flash copy too (used if the SD card settings fail). No reboot: the SD card settings are on trial */
-        RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
-        int result = ChangeAndVerifyWlanFileSetting(WLAN_CONFIG_FILE_CARD, setting, hostname, rssi, name);
-        if (FileExists(fn) && (ChangeAndVerifyWlanFileSetting(fn, setting, hostname, rssi, name) == 1))
-            result = 1;
+         * Change the flash copy too (used if the SD card settings fail). No reboot: the SD card settings are on trial.
+         * Never on a card that failed or failed the card check (e.g. read errors): then only the flash copy changes */
+        int result = -1;
+        if (WlanCardCopyWritable()) {
+            RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
+            result = ChangeAndVerifyWlanFileSetting(WLAN_CONFIG_FILE_CARD, setting, hostname, rssi, name);
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "SD card not usable for writes: new " + name + " not written to " WLAN_CONFIG_FILE_CARD);
+        }
+        bool flashChanged = FileExists(fn) && (ChangeAndVerifyWlanFileSetting(fn, setting, hostname, rssi, name) == 1);
         if (result == 1)
             LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New " + name + " written to " WLAN_CONFIG_FILE_CARD ", used once these settings got imported into flash");
+        else if (flashChanged)
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New " + name + " written to " + fn + " only, used if the SD card settings are not used");
         return false;
     }
 

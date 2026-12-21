@@ -43,6 +43,10 @@ int LoadWlanConfig(void);
 bool ImportWlanCardFile(void);
 bool WriteWlanFileSafely(const std::string &fn, const std::string &content);
 bool WlanFlashCopyAvailable(void);  // Settings partition (flash) mounted: WLAN_CONFIG_FILE really is in flash
+bool WlanCardCopyAccessible(void);  // WLAN_CONFIG_FILE_CARD may be read / deleted: card partition 2 mounted (or stock card read only), card not failed
+bool WlanCardCopyWritable(void);    // ... and may be written: also on partition 2 and the card passed the boot card check
+bool WlanFileConfigUsable(void);    // A wlan.ini (card or flash) that LoadWlanConfig() can use exists (not just a file)
+bool WriteWlanSetupFile(const std::string &fn, std::string content);   // Setup access point form: keeps fn's HTTP credentials
 bool ChangeHostName(std::string fn, std::string _newhostname);
 bool ChangeRSSIThreshold(std::string fn, int _newrssithreshold);
 
