@@ -5,6 +5,7 @@
   read_card.py verify  CARD [--deep]  MBR, manifests, slot sizes and contiguity
   read_card.py extract CARD OUTDIR    text slots -> OUTDIR/logs/<kind>/<day>.txt,
                                       images (via the image index) -> OUTDIR/images/<kind>/
+                                      (OUTDIR empty or new; --force clears an earlier extract)
 
 Everything is read the way the firmware reads it (cardfmt.py mirrors its code): manifests with
 the firmware's grammar and caps; a text slot up to the end the firmware's search finds, with
@@ -20,6 +21,7 @@ import argparse
 import datetime
 import os
 import re
+import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -32,6 +34,12 @@ EXPECTED = {1: ("AIOTE_RO", 16, (0x04, 0x06, 0x0E)),
             3: ("AIOTE_IMG", 32, (0x0B, 0x0C))}
 MANIFEST_PATH = {2: "/log/manifest.txt", 3: "/manifest.txt"}
 DEFAULT_EXT = {2: "txt", 3: "jpg"}
+# What the firmware does with a manifest it rejects (storage_service.cpp read_manifest()).
+MANIFEST_REJECTED = {
+    2: "the firmware rejects the whole log manifest: no text log of any kind is kept on the "
+       "card (message, data, and the image index, so no images are saved either)",
+    3: "the firmware rejects the whole image manifest: no images are saved",
+}
 HEADER_RE = re.compile(r"^# aiote slot day=(\d{4}-\d{2}-\d{2}) kind=(\S+)\s*$")
 INDEX_KIND = cardfmt.INDEX_KIND
 ALIGN_SECTORS = 4 * MIB // SECTOR
@@ -52,14 +60,16 @@ class Kind:
 def parse_manifest(text, default_ext="txt"):
     """Manifest (bytes or str) -> [Kind], with the firmware's grammar and caps (cardfmt.py:
     manifest.cpp and storage_service.cpp). A line without ext= gets default_ext (txt on
-    partition 2, jpg on partition 3), as the firmware treats it there. Raises FatError."""
+    partition 2, jpg on partition 3) before the caps are checked, as the firmware does, so it
+    gets that kind's caps. Raises FatError for anything the firmware rejects (it then uses no
+    kind of that manifest)."""
     if isinstance(text, str):
         text = text.encode("utf-8")
     try:
-        entries = cardfmt.parse_manifest_file(text)
+        entries = cardfmt.parse_manifest_file(text, default_ext)
     except cardfmt.ManifestError as e:
         raise FatError("manifest %s" % e)
-    return [Kind(e.kind, e.dir, e.slots, e.slot_bytes, e.ext or default_ext) for e in entries]
+    return [Kind(e.kind, e.dir, e.slots, e.slot_bytes, e.ext) for e in entries]
 
 
 class Card:
@@ -217,7 +227,7 @@ def verify_card(card, deep=False, notes=None):
                 notes.append("partition %d: FSInfo free count %d, FAT says %d"
                              % (i, fsi[0], free))
     for idx, err in card.manifest_errors.items():
-        probs.append("partition %d: manifest: %s" % (idx, err))
+        probs.append("partition %d: manifest: %s: %s" % (idx, err, MANIFEST_REJECTED[idx]))
     for idx in (2, 3):
         if idx in card.vols and idx not in card.kinds and idx not in card.manifest_errors:
             probs.append("partition %d: no manifest" % idx)
@@ -246,15 +256,21 @@ def verify_card(card, deep=False, notes=None):
                 probs.append("partition %d kind %s: ext=%s, expected %s"
                              % (idx, k.name, k.ext, want_ext))
                 continue
+            # The parser already refuses these (and then no kind is read at all); checked
+            # again in case a Kind came from elsewhere.
             if idx == 2 and k.slots > cardfmt.MAX_TEXT_SLOTS:
-                probs.append("partition 2 kind %s: %d slots; the firmware disables a text log "
-                             "with more than %d" % (k.name, k.slots, cardfmt.MAX_TEXT_SLOTS))
+                probs.append("partition 2 kind %s: %d slots, more than %d: %s"
+                             % (k.name, k.slots, cardfmt.MAX_TEXT_SLOTS, MANIFEST_REJECTED[2]))
+            if idx == 2 and not (cardfmt.MIN_TEXT_BYTES <= k.slot_bytes <=
+                                 cardfmt.MAX_TEXT_BYTES):
+                probs.append("partition 2 kind %s: slot size %d, outside %d..%d: %s"
+                             % (k.name, k.slot_bytes, cardfmt.MIN_TEXT_BYTES,
+                                cardfmt.MAX_TEXT_BYTES, MANIFEST_REJECTED[2]))
             if idx == 3 and not (cardfmt.MIN_IMAGE_BYTES <= k.slot_bytes <=
                                  cardfmt.MAX_IMAGE_BYTES):
-                probs.append("partition 3 kind %s: slot size %d; the firmware disables an image "
-                             "store outside %d..%d" % (k.name, k.slot_bytes,
-                                                      cardfmt.MIN_IMAGE_BYTES,
-                                                      cardfmt.MAX_IMAGE_BYTES))
+                probs.append("partition 3 kind %s: slot size %d, outside %d..%d: %s"
+                             % (k.name, k.slot_bytes, cardfmt.MIN_IMAGE_BYTES,
+                                cardfmt.MAX_IMAGE_BYTES, MANIFEST_REJECTED[3]))
             entries = card.slot_entries(idx, k)
             extra = set(entries) - set(range(k.slots))
             if extra:
@@ -415,15 +431,37 @@ def _utc(t):
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc)
 
 
-def extract(card, outdir, since=None, want_text=True, want_images=True):
+EXTRACT_OUTPUTS = ("logs", "images", "summary.txt")   # what extract() writes in outdir
+
+
+def prepare_outdir(outdir, force=False):
+    """An empty (or new) output folder, so an extract never mixes with an earlier one (file
+    names that exist already would get _slotNN / _sNNNNNN copies). A folder that is not empty
+    is refused unless force; with force, the outputs of an earlier extract (logs/, images/,
+    summary.txt) are deleted first and anything else in the folder is left alone."""
+    if os.path.isdir(outdir) and os.listdir(outdir):
+        if not force:
+            raise FatError("output folder %s is not empty; give an empty or new folder, or "
+                           "--force to delete its logs/, images/ and summary.txt first" % outdir)
+        for n in EXTRACT_OUTPUTS:
+            p = os.path.join(outdir, n)
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p)
+            elif os.path.lexists(p):
+                os.unlink(p)
+    os.makedirs(outdir, exist_ok=True)
+
+
+def extract(card, outdir, since=None, want_text=True, want_images=True, force=False):
     """Returns the summary text. A damaged slot (or directory) is reported under problems and
-    the rest is still extracted. Holes and unfinished lines are listed under notes."""
+    the rest is still extracted. Holes and unfinished lines are listed under notes. outdir must
+    be empty or new (see prepare_outdir(); force clears an earlier extract's outputs)."""
     summary = []
     problems = []
     notes = []
-    os.makedirs(outdir, exist_ok=True)
     if 2 not in card.kinds:
         raise FatError("partition 2 has no readable manifest")
+    prepare_outdir(outdir, force)
     # (day, slot, line number, kind, image slot, length, name, unix time). The newest line for
     # an image slot is the last one in slot-day order: the unix time is not used for ordering
     # because the clock can jump (no NTP yet after a reboot).
@@ -599,6 +637,9 @@ def main(argv=None):
     p.add_argument("--since", help="only days on or after YYYY-MM-DD (UTC for images)")
     p.add_argument("--no-images", action="store_true")
     p.add_argument("--no-text", action="store_true", help="do not write the text files")
+    p.add_argument("--force", action="store_true",
+                   help="OUTDIR may be non-empty: delete its logs/, images/ and summary.txt "
+                        "(an earlier extract) first")
     args = ap.parse_args(argv)
     try:
         if args.cmd == "verify":
@@ -613,7 +654,7 @@ def main(argv=None):
                 print(info(card))
             else:
                 print(extract(card, args.outdir, args.since, not args.no_text,
-                              not args.no_images), end="")
+                              not args.no_images, args.force), end="")
         finally:
             card.close()
         return 0

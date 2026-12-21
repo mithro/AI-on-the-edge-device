@@ -143,10 +143,12 @@ it (no partitions 2 and 3 in the MBR, a `config/` folder). Then:
 | # | Mount (VFS)   | Size (default)        | FS    | Label    | Firmware access        |
 |---|---------------|-----------------------|-------|----------|------------------------|
 | 1 | /sdcard/ro    | 64 MiB @ 4 MiB offset | FAT16 | AIOTE_RO | read only, enforced    |
-| 2 | /sdcard       | 256 MiB               | FAT32 | AIOTE_LOG| raw in-place writes    |
+| 2 | /sdcard       | 256 MiB or more (*)   | FAT32 | AIOTE_LOG| raw in-place writes    |
 | 3 | /sdcard/img   | rest of card          | FAT32 | AIOTE_IMG| raw in-place writes    |
 
 All partitions start on 4 MiB boundaries (SD erase/allocation units).
+(*) Partition 2 grows past 256 MiB when the image index sized for the card's image slots needs
+it (8 GB card: 364 MiB), unless `--log-mib` is given; see "Image index size".
 
 - One `sdmmc_card_t` init (1-bit mode, same pins/speed as upstream). Read the MBR, register one
   FatFS physical drive per partition with a small diskio shim that adds the partition's LBA
@@ -170,7 +172,34 @@ Directory layout (slot = day number since 1970 modulo slot count):
 |----------------------------------------|-------|-----------|--------------------------------|
 | /sdcard/log/message/slot_NN.txt        | 32    | 4 MiB     | message log (LogFile)          |
 | /sdcard/log/data/slot_NN.txt           | 32    | 1 MiB     | data CSV (one line per round)  |
-| /sdcard/log/images/slot_NN.txt         | 32    | 1 MiB     | image index (slot,time,len,..) |
+| /sdcard/log/images/slot_NN.txt         | auto  | auto      | image index (slot,time,len,..) |
+
+#### Image index size
+
+The image index must still hold the line of every image the image slots hold (an image whose
+index line is gone cannot be listed, found or read: the slot stays on the card unused until the
+ring reaches it again), and one day's lines must fit one slot (a full slot drops the day's
+further lines, and so those images cannot be found either). So the prep tool sizes it from the
+image slots (`images=auto`, the default; `prepare_sdcard.py size_index()`):
+
+- Days the image slots hold: for each image kind, slots / images per day at the expected round
+  interval (`--round-minutes`, default 5) with `--rois-per-round` (default 12) `roi` images and
+  one image of every other kind per round; the most of any kind.
+- Slots: those days x 1.25, plus 2 (today, partly filled, and tomorrow, cleared ahead), at
+  least 7 and at most 400 (the firmware's cap); `slot_100.txt` and up from 100 slots.
+- Slot size: a day of index lines at the shortest supported round interval
+  (`--min-round-minutes`, default 1) with the same images per round, 80 bytes a line (a line
+  is about 70 bytes with ClassFlowImage's names) plus the header sector, rounded up to 64 KiB:
+  13 x 1,440 x 80 bytes = 1.44 MiB.
+
+Defaults per card (`--plan-only`): 1 GB: 13 slots (8 days); 2 GB: 29 slots (21 days); 4 GB:
+62 slots (47 days, partition 2 272 MiB); 8 GB: 126 slots (99 days, partition 2 364 MiB). Partition
+2 takes 256 MiB or what the text slots then need, whichever is more; with `--log-mib` given, the
+index gets the slots that fit (at least 7) and the tool warns that older images cannot be found.
+Slower rounds or fewer ROIs than planned keep images for longer than the index does: the tool's
+estimate is a planning figure, so choose `--round-minutes` and `--rois-per-round` for the camera.
+The firmware takes such a manifest as is (text kind caps: 1..400 slots, 4 KiB..256 MiB, see
+"Manifests"); a ring recovery at boot searches at most every index day, one per tick round.
 
 Each slot's first line is a header: `# aiote slot day=YYYY-MM-DD kind=<kind>`, padded with spaces
 to exactly one sector (511 bytes + `\n`). So sector 0 is written once per day and never rewritten
@@ -297,6 +326,18 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
 
 ### Things that still write through FatFS (rare, accepted)
 
+Exceptions to "Preallocate all the files", all from a person's action, never from an unattended
+round: OTA staging (`/sdcard/firmware`, `/sdcard/update.txt`, see "Boot, settings and OTA"), the
+card's `wlan.ini` (deleted after its import) and the setup work files in `/sdcard/img/tmp/`,
+created or replaced with `fopen(..., "w")`, so FatFS allocates their clusters. The work files
+live in the free space the prep tool keeps after the last image slot (`--img-free-mib`, 32 MiB),
+which starts on a 4 MiB boundary of its own, so they never share an allocation unit with slot
+data. The setup-only `/sdcard/img/tmp/rot.jpg` (below) is such a file on purpose, not an
+oversight: preallocating it would need a fixed-size file whose front is overwritten from a JPEG
+buffer (up to 512 KiB of PSRAM in a setup step) and a file server that serves only the JPEG's
+length (the file handler sends the whole file); not worth it for one write per manual alignment
+step.
+
 - img_tmp work files used during manual alignment and reference image setup in the web UI: these
   move to RAM where upstream allows, otherwise to `/sdcard/img/tmp/` as normal files. Only happen
   when a human is configuring the camera.
@@ -323,8 +364,12 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
     The key is still parsed so old config.ini files load.
 - Saved round images (int-B): `ClassFlowImage::LogImage` encodes the JPEG into a PSRAM buffer
   kept per kind (`CImageBasis::writeToBufferAsJPG`; the buffer is the kind's largest image, at
-  most 512 KiB, allocated on the first save and never freed, so rounds do not fragment PSRAM;
-  an image larger than a slot is skipped and counted with `storage_image_note_too_big`) and
+  most 512 KiB (`JPEG_BUF_LIMIT`), allocated on the first save and never freed, so rounds do not
+  fragment PSRAM; an image larger than a slot is skipped and counted with
+  `storage_image_note_too_big`). The manifest allows image slots up to 8 MiB, but a JPEG over
+  512 KiB is skipped and counted as `too_big` even when its slot could hold it, so slots larger
+  than 512 KiB give no larger images. A failed buffer allocation is logged once, and again after a
+  later allocation has succeeded and failed once more. LogImage then
   calls `storage_image_save("roi"|"raw", "<location label>/<upstream file name>", ...)`. No
   folders are made and nothing is deleted; `*ImagesRetention` is parsed and ignored (logged once).
   Readers: `GET /api/v1/images?kind=&day=&order=asc|desc&offset=&limit=` and
@@ -497,7 +542,8 @@ the owner will decide licensing for the fork and its tools.
 `kind=<name> dir=<path relative to mount> slots=<N> bytes=<slot size> [ext=txt|jpg]`
 Example (partition 2): `kind=message dir=log/message slots=32 bytes=4194304 ext=txt`.
 Example (partition 3): `kind=roi dir=roi slots=65536 bytes=16384 ext=jpg`.
-Text slot file name: `slot_NN.txt` (NN two digits, zero based).
+Text slot file name: `slot_NN.txt` (NN at least two digits, zero based: `slot_07.txt`,
+`slot_123.txt`; firmware `"/slot_%02u.txt"`).
 Image slot file name: `<dir>/DDD/NNNNNN.jpg` where DDD = slot / 1000 (three digits) and NNNNNN =
 slot (six digits).
 

@@ -20,6 +20,7 @@ real card needs --device PATH --yes-really-erase, then typing the device name (o
 import argparse
 import errno
 import fnmatch
+import math
 import os
 import re
 import stat
@@ -37,7 +38,7 @@ ALIGN = 4 * MIB                     # partition and data-region alignment (SD al
 P1_START = 4 * MIB
 MAX_IMAGE_SLOTS = cardfmt.MAX_SLOTS  # NNNNNN six digits, DDD three digits
 FILES_PER_DIR = 1000
-MAX_TEXT_SLOTS = 100                # slot_NN.txt two digits (the firmware takes up to 400)
+MAX_TEXT_SLOTS = cardfmt.MAX_TEXT_SLOTS  # slot_NN.txt, slot_NNN.txt from 100 (both 8.3 names)
 MAX_TEXT_BYTES = cardfmt.MAX_TEXT_BYTES     # the firmware's caps (manifest.cpp)
 MAX_IMAGE_BYTES = cardfmt.MAX_IMAGE_BYTES
 MIN_IMAGE_BYTES = 4096              # the firmware takes 1 KiB; a JPEG needs more
@@ -45,8 +46,22 @@ MIN_IMAGE_BYTES = 4096              # the firmware takes 1 KiB; a JPEG needs mor
 PTYPE_FAT16_LBA = 0x0E
 PTYPE_FAT32_LBA = 0x0C
 
-DEFAULT_TEXT = ["message=32x4MiB", "data=32x1MiB", "images=32x1MiB"]
+DEFAULT_TEXT = ["message=32x4MiB", "data=32x1MiB", "images=auto"]
 DEFAULT_IMAGE = ["roi=16KiB@75", "raw=256KiB@25"]
+DEFAULT_LOG_MIB = 256
+
+# "images=auto": the image index is sized from the image slots (STORAGE_DESIGN.md, "Image index
+# size"). It must keep an index line for every image the slots still hold (an image whose line
+# is gone cannot be found or read), and a day's lines must fit one slot at the fastest rounds.
+DEFAULT_ROUND_MINUTES = 5.0          # expected interval between rounds: days the slots hold
+DEFAULT_MIN_ROUND_MINUTES = 1.0      # shortest supported interval: lines per day, slot size
+DEFAULT_ROIS_PER_ROUND = 12          # "roi" images per round; every other kind 1 per round
+INDEX_LINE_BYTES = 80                # "<time>,<kind>,<slot>,<length>,<name>\n": about 70 bytes
+                                     # with ClassFlowImage's names ("digit/3_main_dig1_<time>.jpg")
+INDEX_DAY_HEADROOM = 1.25            # more days than the slots hold at the expected rate
+INDEX_SPARE_SLOTS = 2                # today (partly filled) and tomorrow (cleared ahead)
+INDEX_MIN_SLOTS = 7
+INDEX_SLOT_STEP = 64 * 1024
 
 KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,7}$")
 
@@ -59,8 +74,9 @@ class PrepError(Exception):
 # Kind specs
 
 class TextKind:
-    def __init__(self, name, slots, slot_bytes):
+    def __init__(self, name, slots, slot_bytes, auto=False):
         self.name, self.slots, self.slot_bytes = name, slots, slot_bytes
+        self.auto = auto          # images=auto: slots and slot_bytes set by size_index()
 
     @property
     def dir(self):
@@ -91,10 +107,13 @@ class ImageKind:
 
 
 def parse_text_kind(spec):
-    """'message=32x4MiB' -> TextKind."""
+    """'message=32x4MiB' -> TextKind; 'images=auto' -> the image index, sized later."""
+    if spec == cardfmt.INDEX_KIND + "=auto":
+        return TextKind(cardfmt.INDEX_KIND, 0, 0, auto=True)
     m = re.match(r"^([^=]+)=(\d+)x(.+)$", spec)
     if not m:
-        raise PrepError("bad --text %r, use NAME=COUNTxSIZE, e.g. message=32x4MiB" % spec)
+        raise PrepError("bad --text %r, use NAME=COUNTxSIZE, e.g. message=32x4MiB (or "
+                        "images=auto)" % spec)
     name, count, size = m.group(1), int(m.group(2)), fatfs.parse_size(m.group(3))
     if not KIND_RE.match(name):
         raise PrepError("text kind name %r must be 1-8 chars of a-z 0-9 _" % name)
@@ -140,7 +159,8 @@ def parse_image_kind(spec):
 
 def is_wlan_file(path):
     """wlan.ini and its copies (wlan.ini.bak, WLANIN~1.BAK, ...), any case, as any component of
-    the path: the firmware's own test (Helper.cpp isWlanSecretFile, mirrored in cardfmt.py).
+    the path: the firmware's own test (wlan_secret_path.cpp isWlanSecretFile, mirrored in
+    cardfmt.py).
     They hold the WiFi and HTTP passwords and never go to partition 1: it is read only to the
     firmware, so it could never delete them, and the firmware ignores them there anyway."""
     return cardfmt.is_wlan_secret_path(path)
@@ -376,6 +396,7 @@ class CardPlan:
         self.card_bytes, self.parts = card_bytes, parts
         self.text_kinds, self.image_kinds = text_kinds, image_kinds
         self.warnings, self.disk_id = warnings, disk_id
+        self.index_info = None
 
     def mbr(self):
         return fatfs.build_mbr([(p.ptype, p.first_lba, p.sectors) for p in self.parts],
@@ -393,6 +414,8 @@ class CardPlan:
         for k in self.text_kinds:
             lines.append("    %-8s %4d x %-8s = %s" % (
                 k.name, k.slots, fmt_size(k.slot_bytes), fmt_size(k.slots * k.slot_bytes)))
+        if self.index_info:
+            lines.append("    (%s)" % self.index_info)
         lines.append("  Image slots (partition 3, /sdcard/img/<kind>/DDD/NNNNNN.jpg):")
         for k in self.image_kinds:
             lines.append("    %-8s %7d x %-8s = %s" % (
@@ -418,7 +441,7 @@ def _dir_clusters_for(count, cb):
 def check_manifest(data, kinds, ext, where):
     """The firmware must read back exactly these kinds (cardfmt mirrors its parser and caps)."""
     try:
-        entries = cardfmt.parse_manifest_file(data)
+        entries = cardfmt.parse_manifest_file(data, ext)     # as storage_service.cpp reads it
     except cardfmt.ManifestError as e:
         raise PrepError("%s would be rejected by the firmware: %s" % (where, e))
     got = [(e.kind, e.dir, e.slots, e.slot_bytes, e.ext) for e in entries]
@@ -527,9 +550,44 @@ def build_p3(sectors, first_lba, image_kinds, reserve_bytes, stamp, zero_images=
     raise PrepError("could not fit the image slots into partition 3")
 
 
-def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64, log_mib=256,
+def images_per_round(kind, rois_per_round):
+    return rois_per_round if kind.name == "roi" else 1
+
+
+def size_index(image_kinds, round_minutes=DEFAULT_ROUND_MINUTES,
+               min_round_minutes=DEFAULT_MIN_ROUND_MINUTES,
+               rois_per_round=DEFAULT_ROIS_PER_ROUND):
+    """(slots, slot_bytes, days the image slots hold) for the image index (images=auto).
+
+    days: the most days any image kind's ring holds at round_minutes, with rois_per_round
+    "roi" images and one image of every other kind per round. Slots: those days with
+    INDEX_DAY_HEADROOM, plus today and tomorrow (cleared ahead), at least INDEX_MIN_SLOTS and at
+    most the firmware's 400. Slot bytes: a day of index lines at min_round_minutes
+    (INDEX_LINE_BYTES each) and the header sector, rounded up to INDEX_SLOT_STEP."""
+    per_day = 1440.0 / round_minutes
+    days = max(k.slots / (images_per_round(k, rois_per_round) * per_day) for k in image_kinds)
+    slots = int(math.ceil(days * INDEX_DAY_HEADROOM)) + INDEX_SPARE_SLOTS
+    slots = min(max(slots, INDEX_MIN_SLOTS), MAX_TEXT_SLOTS)
+    lines = sum(images_per_round(k, rois_per_round) for k in image_kinds) * \
+        int(math.ceil(1440.0 / min_round_minutes))
+    slot_bytes = ceil_div(SECTOR + lines * INDEX_LINE_BYTES, INDEX_SLOT_STEP) * INDEX_SLOT_STEP
+    return slots, min(slot_bytes, MAX_TEXT_BYTES), days
+
+
+def _log_mib_for(text_kinds):
+    """The smallest --log-mib that holds these text slots (with the file system and the 4 MiB
+    alignment of each kind's first slot)."""
+    need = sum(k.slots * k.slot_bytes for k in text_kinds)
+    return ceil_div(need + 8 * MIB + len(text_kinds) * ALIGN, ALIGN) * 4
+
+
+def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64, log_mib=None,
               text_specs=None, image_specs=None, img_free_mib=32, include_demo=True,
-              include_seed=True, stamp=None, old_card=None, zero_images=True):
+              include_seed=True, stamp=None, old_card=None, zero_images=True,
+              round_minutes=DEFAULT_ROUND_MINUTES, min_round_minutes=DEFAULT_MIN_ROUND_MINUTES,
+              rois_per_round=DEFAULT_ROIS_PER_ROUND):
+    """log_mib None: DEFAULT_LOG_MIB, or more when an automatically sized image index
+    (images=auto, the default) needs it."""
     stamp = time.time() if stamp is None else stamp
     card_bytes -= card_bytes % SECTOR
     text_kinds = [parse_text_kind(s) for s in (text_specs or DEFAULT_TEXT)]
@@ -545,38 +603,102 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     text_names = [k.name for k in text_kinds]
     if image_kinds and cardfmt.INDEX_KIND not in text_names:
         raise PrepError("--text needs an '%s' kind (the image index): without it the firmware "
-                        "saves no images; add e.g. --text %s=32x1MiB"
+                        "saves no images; add e.g. --text %s=auto"
                         % (cardfmt.INDEX_KIND, cardfmt.INDEX_KIND))
+    if not 0 < min_round_minutes <= round_minutes:
+        raise PrepError("--min-round-minutes must be above 0 and at most --round-minutes")
+    if not 1 <= rois_per_round <= 1000:
+        raise PrepError("--rois-per-round must be 1..1000")
+    auto_index = [k for k in text_kinds if k.auto]
+    auto_log = log_mib is None
+    if auto_log:
+        log_mib = DEFAULT_LOG_MIB
 
     for name, val in (("--ro-mib", ro_mib), ("--log-mib", log_mib)):
         if val <= 0 or val % 4:
             raise PrepError("%s must be a positive multiple of 4, not %d" % (name, val))
     if img_free_mib < 0:
         raise PrepError("--img-free-mib must not be negative")
+    warnings = []
     p1_size = ro_mib * MIB
     p2_start = P1_START + p1_size
-    p2_size = log_mib * MIB
-    p3_start = p2_start + p2_size
-    p3_size = (card_bytes - p3_start) // ALIGN * ALIGN
-    if p3_size < 64 * MIB:
-        max_log = (card_bytes - P1_START - p1_size - 64 * MIB) // ALIGN * 4
-        if max_log >= 4:
-            hint = "the largest --log-mib that fits with --ro-mib %d is %d" % (ro_mib, max_log)
-        else:
-            hint = "--ro-mib %d alone leaves no room; use a smaller --ro-mib or a bigger card" \
-                % ro_mib
-        raise PrepError("card of %s is too small for --ro-mib %d and --log-mib %d: partition 3 "
-                        "would be %s and needs at least 64 MiB (%s)"
-                        % (fmt_size(card_bytes), ro_mib, log_mib, fmt_size(max(p3_size, 0)),
-                           hint))
+    # Partition 3 is sized first (its image slots size an automatic index), then partition 2.
+    # With log_mib not given, partition 2 then takes the size the index needs (at least
+    # DEFAULT_LOG_MIB) and both are sized again, until that size holds; a bigger partition 2
+    # makes partition 3, and so the index, smaller, so this settles in two or three rounds.
+    for attempt in range(8):
+        p2_size = log_mib * MIB
+        p3_start = p2_start + p2_size
+        p3_size = (card_bytes - p3_start) // ALIGN * ALIGN
+        if p3_size < 64 * MIB:
+            max_log = (card_bytes - P1_START - p1_size - 64 * MIB) // ALIGN * 4
+            if max_log >= 4:
+                hint = "the largest --log-mib that fits with --ro-mib %d is %d" % (ro_mib,
+                                                                                  max_log)
+            else:
+                hint = "--ro-mib %d alone leaves no room; use a smaller --ro-mib or a bigger " \
+                    "card" % ro_mib
+            raise PrepError("card of %s is too small for --ro-mib %d and --log-mib %d: "
+                            "partition 3 would be %s and needs at least 64 MiB (%s)"
+                            % (fmt_size(card_bytes), ro_mib, log_mib,
+                               fmt_size(max(p3_size, 0)), hint))
+        fixed_text = [k for k in text_kinds if not k.auto]
+        if sum(k.slots * k.slot_bytes for k in fixed_text) + 8 * MIB > p2_size:
+            raise PrepError("the text slots need %s (plus a few MiB for the file system) but "
+                            "--log-mib %d gives %s; use --log-mib %d or more, or fewer/smaller "
+                            "--text slots"
+                            % (fmt_size(sum(k.slots * k.slot_bytes for k in fixed_text)),
+                               log_mib, fmt_size(p2_size), _log_mib_for(fixed_text)))
+        b3 = build_p3(p3_size // SECTOR, p3_start // SECTOR, image_kinds, img_free_mib * MIB,
+                      stamp, zero_images)
+        index_note = index_info = None
+        for k in auto_index:
+            k.slots, k.slot_bytes, days = size_index(image_kinds, round_minutes,
+                                                     min_round_minutes, rois_per_round)
+            index_info = ("image index (images=auto): the image slots hold about %.0f days at "
+                          "one round every %g min (%d roi images and 1 of each other kind per "
+                          "round); a slot holds a day of index lines at one round every %g min"
+                          % (days, round_minutes, rois_per_round, min_round_minutes))
+            if not auto_log:
+                # Fit the index into the given partition 2.
+                room = p2_size - 8 * MIB - len(text_kinds) * ALIGN - \
+                    sum(x.slots * x.slot_bytes for x in fixed_text)
+                fit = max(0, room // k.slot_bytes)
+                if fit < INDEX_MIN_SLOTS:
+                    raise PrepError("--log-mib %d leaves room for %d image index slots of %s, "
+                                    "fewer than %d; use --log-mib %d or more"
+                                    % (log_mib, fit, fmt_size(k.slot_bytes), INDEX_MIN_SLOTS,
+                                       _log_mib_for(text_kinds)))
+                if fit < k.slots:
+                    index_note = ("--log-mib %d holds %d days of the image index, but the "
+                                  "image slots hold about %.0f days (at one round every %g "
+                                  "min): older images stay on the card but cannot be found; "
+                                  "use --log-mib %d"
+                                  % (log_mib, fit - INDEX_SPARE_SLOTS, days, round_minutes,
+                                     _log_mib_for(text_kinds)))
+                    k.slots = int(fit)
+            elif k.slots >= MAX_TEXT_SLOTS and \
+                    days * INDEX_DAY_HEADROOM + INDEX_SPARE_SLOTS > MAX_TEXT_SLOTS:
+                index_note = ("the image index keeps at most %d days (the firmware's limit), "
+                              "but the image slots hold about %.0f days (at one round every "
+                              "%g min): older images stay on the card but cannot be found"
+                              % (MAX_TEXT_SLOTS - INDEX_SPARE_SLOTS, days, round_minutes))
+        if auto_log and auto_index:
+            target = max(DEFAULT_LOG_MIB, _log_mib_for(text_kinds))
+            # Grow while the index does not fit; shrink to the size it needs only in the
+            # first rounds, so this always ends.
+            if target > log_mib or (target < log_mib and attempt < 3):
+                log_mib = target
+                continue
+        break
     text_need = sum(k.slots * k.slot_bytes for k in text_kinds)
     if text_need + 8 * MIB > p2_size:
         raise PrepError("the text slots need %s (plus a few MiB for the file system) but "
                         "--log-mib %d gives %s; use --log-mib %d or more, or fewer/smaller "
                         "--text slots" % (fmt_size(text_need), log_mib, fmt_size(p2_size),
-                                          ceil_div(text_need + 8 * MIB + len(text_kinds) * ALIGN,
-                                                   ALIGN) * 4))
-    warnings = []
+                                          _log_mib_for(text_kinds)))
+    if index_note:
+        warnings.append(index_note)
     for want in ("message", "data"):
         if want not in text_names:
             warnings.append("no '%s' text kind: the firmware's %s log is not kept on the card"
@@ -596,8 +718,6 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     except FatError as e:
         raise PrepError("partition 2 (%s): %s; try a bigger --log-mib or fewer text slots"
                         % (fmt_size(p2_size), e))
-    b3 = build_p3(p3_size // SECTOR, p3_start // SECTOR, image_kinds, img_free_mib * MIB,
-                  stamp, zero_images)
     parts = [
         PartPlan(1, "AIOTE_RO", 16, PTYPE_FAT16_LBA, P1_START // SECTOR, p1_size // SECTOR, b1),
         PartPlan(2, "AIOTE_LOG", 32, PTYPE_FAT32_LBA, p2_start // SECTOR, p2_size // SECTOR, b2),
@@ -613,7 +733,9 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     for kinds, ext, where in ((text_kinds, "txt", "log/manifest.txt"),
                               (image_kinds, "jpg", "manifest.txt")):
         check_manifest("".join(k.manifest_line() for k in kinds).encode(), kinds, ext, where)
-    return CardPlan(card_bytes, parts, text_kinds, image_kinds, warnings, _vol_id())
+    plan = CardPlan(card_bytes, parts, text_kinds, image_kinds, warnings, _vol_id())
+    plan.index_info = index_info
+    return plan
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1049,10 +1171,22 @@ def main(argv=None):
     ap.add_argument("--no-seed", action="store_true", help="no config_seed/ on partition 1")
     ap.add_argument("--no-demo", action="store_true", help="leave out demo/")
     ap.add_argument("--ro-mib", type=int, default=64, help="partition 1 size (default 64)")
-    ap.add_argument("--log-mib", type=int, default=256, help="partition 2 size (default 256)")
-    ap.add_argument("--text", action="append", metavar="KIND=COUNTxSIZE",
-                    help="text slot kind; repeat; replaces the defaults %s"
-                    % " ".join(DEFAULT_TEXT))
+    ap.add_argument("--log-mib", type=int,
+                    help="partition 2 size (default %d, or more when the automatically sized "
+                         "image index needs it)" % DEFAULT_LOG_MIB)
+    ap.add_argument("--text", action="append", metavar="KIND=COUNTxSIZE|images=auto",
+                    help="text slot kind; repeat; replaces the defaults %s. images=auto sizes "
+                         "the image index from the image slots" % " ".join(DEFAULT_TEXT))
+    ap.add_argument("--round-minutes", type=float, default=DEFAULT_ROUND_MINUTES,
+                    help="images=auto: expected minutes between rounds; the index keeps the "
+                         "days the image slots hold at this rate (default %g)"
+                         % DEFAULT_ROUND_MINUTES)
+    ap.add_argument("--min-round-minutes", type=float, default=DEFAULT_MIN_ROUND_MINUTES,
+                    help="images=auto: shortest minutes between rounds; an index slot holds a "
+                         "day of lines at this rate (default %g)" % DEFAULT_MIN_ROUND_MINUTES)
+    ap.add_argument("--rois-per-round", type=int, default=DEFAULT_ROIS_PER_ROUND,
+                    help="images=auto: roi images saved per round (default %d); every other "
+                         "image kind counts 1 per round" % DEFAULT_ROIS_PER_ROUND)
     ap.add_argument("--image", action="append", dest="image_specs",
                     metavar="KIND=SIZE@PCT|KIND=SIZExCOUNT",
                     help="image slot kind; repeat; replaces the defaults %s"
@@ -1125,7 +1259,10 @@ def main(argv=None):
             plan = plan_card(card_bytes, args.sd_card_dir, args.html_dir, args.config_dir,
                              args.ro_mib, args.log_mib, args.text, image_specs,
                              args.img_free_mib, not args.no_demo, not args.no_seed,
-                             old_card=old_card, zero_images=zero_images)
+                             old_card=old_card, zero_images=zero_images,
+                             round_minutes=args.round_minutes,
+                             min_round_minutes=args.min_round_minutes,
+                             rois_per_round=args.rois_per_round)
         except BaseException:
             if target is not None:
                 os.close(target.fd)         # nothing written yet
