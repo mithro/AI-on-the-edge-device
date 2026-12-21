@@ -8,12 +8,15 @@
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <vector>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "basic_auth.h"
 #include "prealloc_image.h"
+#include "sd_partitions.h"
+#include "storage_paths.h"
 #include "storage_service.h"
 
 static const char *TAG = "API_IMAGES";
@@ -124,15 +127,77 @@ static std::string local_time_string(long long unix_time)
     return s;
 }
 
+// Day the list and the image search use when no day is given: today, or the day the index has
+// open for writing while the clock is not set. LONG_MIN if neither.
+static long default_day(void)
+{
+    long day = storage_day_today();
+    return day != LONG_MIN ? day : storage_text_current_day("images");
+}
+
+// The index of a day as a fixed list: lines up to the end found by storage_text_day_end() before
+// reading. Lines appended while the request runs are left out, so two passes see the same lines.
+enum scan_result_t { SCAN_DONE, SCAN_STOPPED, SCAN_READ_ERROR };
+
+// Calls on_line(line, len) (no '\n') for every complete line of the "images" index of day, up to
+// byte position end. on_line returns false to stop (SCAN_STOPPED). Lines longer than MAX_LINE
+// are skipped. buf holds LIST_CHUNK bytes.
+template <typename F>
+static scan_result_t scan_index_day(long day, uint64_t end, char *buf, F on_line)
+{
+    std::string line;
+    bool skipping = false;   // inside a line longer than MAX_LINE
+    uint64_t off = end > STORAGE_SECTOR_SIZE ? STORAGE_SECTOR_SIZE : end;   // after the slot header
+    while (off < end) {
+        uint64_t left = end - off;
+        size_t want = left < LIST_CHUNK ? (size_t)left : LIST_CHUNK;
+        size_t got = 0;
+        uint64_t next = off;
+        bool eof = false;
+        if (!storage_text_read_chunk("images", day, off, buf, want, &got, &next, &eof)) {
+            return SCAN_READ_ERROR;
+        }
+        if (next <= off && got == 0 && !eof) {
+            return SCAN_READ_ERROR;   // no progress (should not happen): never loop forever
+        }
+        for (size_t i = 0; i < got; i++) {
+            char c = buf[i];
+            if (c == '\n') {
+                if (!skipping && !on_line(line.data(), line.size())) {
+                    return SCAN_STOPPED;
+                }
+                line.clear();
+                skipping = false;
+            } else if (!skipping) {
+                if (line.size() >= MAX_LINE) {
+                    line.clear();
+                    skipping = true;
+                } else {
+                    line += c;
+                }
+            }
+        }
+        off = next;
+        if (eof) {
+            break;
+        }
+    }
+    // A trailing piece without '\n' is an unfinished line: ignored (end is after a full line).
+    return SCAN_DONE;
+}
+
 struct ListState {
-    const char *kind;       // filter, or nullptr for every kind
-    unsigned long offset;
-    unsigned long limit;
-    unsigned long total = 0;
+    const char *kind = nullptr;   // filter, or nullptr for every kind
+    unsigned long lo = 0;         // window of matching lines (oldest first index) to emit
+    unsigned long hi = 0;
+    unsigned long total = 0;      // matching lines seen so far
     unsigned long emitted = 0;
-    std::string out;        // JSON not yet sent
+    bool desc = false;
+    std::string out;              // asc: JSON not yet sent; desc: the objects, back to back
+    std::vector<size_t> starts;   // desc: start of each object in out
 };
 
+// Counts a matching index line and, inside the window, appends its JSON object.
 static void list_line(ListState &st, const char *line, size_t len)
 {
     while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == ' ')) {
@@ -151,7 +216,7 @@ static void list_line(ListState &st, const char *line, size_t len)
         return;
     }
     unsigned long index = st.total++;
-    if (index < st.offset || st.emitted >= st.limit) {
+    if (index < st.lo || index >= st.hi) {
         return;
     }
     // The name is everything after the fourth comma.
@@ -161,10 +226,12 @@ static void list_line(ListState &st, const char *line, size_t len)
             commas++;
         }
     }
-    char num[96];
-    if (st.emitted > 0) {
+    if (st.desc) {
+        st.starts.push_back(st.out.size());
+    } else if (st.emitted > 0) {
         st.out += ",";
     }
+    char num[96];
     snprintf(num, sizeof(num), "{\"time\":%lld,\"local\":\"", unix_time);
     st.out += num;
     st.out += local_time_string(unix_time);
@@ -177,10 +244,22 @@ static void list_line(ListState &st, const char *line, size_t len)
     st.emitted++;
 }
 
-static esp_err_t flush_json(httpd_req_t *req, std::string &out, bool force)
+static void set_json_headers(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+}
+
+// Sends out once it holds SEND_AT bytes (or always with force). The first send sets the headers.
+static esp_err_t flush_json(httpd_req_t *req, std::string &out, bool force, bool *sent)
 {
     if (out.empty() || (!force && out.size() < SEND_AT)) {
         return ESP_OK;
+    }
+    if (!*sent) {
+        set_json_headers(req);
+        *sent = true;
     }
     esp_err_t err = httpd_resp_send_chunk(req, out.data(), out.size());
     out.clear();
@@ -189,10 +268,11 @@ static esp_err_t flush_json(httpd_req_t *req, std::string &out, bool force)
 
 static esp_err_t images_list_handler(httpd_req_t *req)
 {
-    char kind[24], day_str[16], num[16];
-    bool has_kind = false, has_day = false, has;
+    char kind[24], day_str[16], num[16], order[8];
+    bool has_kind = false, has_day = false, has_order = false, has;
     if (!query_value(req, "kind", kind, sizeof(kind), &has_kind) ||
-        !query_value(req, "day", day_str, sizeof(day_str), &has_day)) {
+        !query_value(req, "day", day_str, sizeof(day_str), &has_day) ||
+        !query_value(req, "order", order, sizeof(order), &has_order)) {
         send_status(req, "400 Bad Request", "Bad query");
         return ESP_OK;
     }
@@ -200,22 +280,32 @@ static esp_err_t images_list_handler(httpd_req_t *req)
         send_status(req, "400 Bad Request", "Bad kind");
         return ESP_OK;
     }
+    bool desc = false;
+    if (has_order) {
+        if (strcmp(order, "desc") == 0) {
+            desc = true;
+        } else if (strcmp(order, "asc") != 0) {
+            send_status(req, "400 Bad Request", "Bad order (asc|desc)");
+            return ESP_OK;
+        }
+    }
 
-    ListState st;
-    st.kind = has_kind ? kind : nullptr;
-    st.offset = 0;
-    st.limit = DEFAULT_LIMIT;
+    unsigned long offset = 0, limit = DEFAULT_LIMIT;
     if (!query_value(req, "offset", num, sizeof(num), &has) ||
-        (has && !parse_ulong(num, ULONG_MAX / 2, &st.offset))) {
+        (has && !parse_ulong(num, ULONG_MAX / 2, &offset))) {
         send_status(req, "400 Bad Request", "Bad offset");
         return ESP_OK;
     }
     if (!query_value(req, "limit", num, sizeof(num), &has) ||
-        (has && !parse_ulong(num, MAX_LIMIT, &st.limit))) {
+        (has && !parse_ulong(num, MAX_LIMIT, &limit))) {
         send_status(req, "400 Bad Request", "Bad limit (0..1000)");
         return ESP_OK;
     }
 
+    if (!storage_text_available("images")) {
+        send_status(req, "503 Service Unavailable", "No image index (no card or no log partition)");
+        return ESP_OK;
+    }
     long day;
     if (has_day) {
         if (!storage_day_parse(day_str, &day)) {
@@ -223,19 +313,27 @@ static esp_err_t images_list_handler(httpd_req_t *req)
             return ESP_OK;
         }
     } else {
-        day = storage_day_today();
+        day = default_day();
         if (day == LONG_MIN) {
-            send_status(req, "400 Bad Request", "Clock not set: pass day=YYYY-MM-DD");
+            send_status(req, "404 Not Found", "No image index yet (clock not set): pass day=YYYY-MM-DD");
             return ESP_OK;
         }
     }
-
-    if (!storage_text_available("images")) {
-        send_status(req, "503 Service Unavailable", "No image index (no card or no log partition)");
-        return ESP_OK;
-    }
     if (has_kind && !storage_image_available(kind)) {
         send_status(req, "404 Not Found", "Unknown or unavailable image kind");
+        return ESP_OK;
+    }
+
+    // Not retained (404) and a read error (503) are told apart before anything is read.
+    uint64_t end = 0;
+    switch (storage_text_day_end("images", day, &end)) {
+    case STORAGE_DAY_FOUND:
+        break;
+    case STORAGE_DAY_NONE:
+        send_status(req, "404 Not Found", "No image index for that day (never written or no longer retained)");
+        return ESP_OK;
+    default:
+        send_status(req, "503 Service Unavailable", "Image index unreadable (card error or busy)");
         return ESP_OK;
     }
 
@@ -248,92 +346,132 @@ static esp_err_t images_list_handler(httpd_req_t *req)
         return ESP_OK;
     }
 
-    std::string line;
-    bool skipping = false;   // inside a line longer than MAX_LINE
-    bool started = false, complete = true;
+    ListState st;
+    st.kind = has_kind ? kind : nullptr;
+    st.desc = desc;
+    unsigned long total = 0;
+    if (desc) {
+        // Pass 1: count the matching lines (newest first needs the total to place the window).
+        st.lo = st.hi = 0;
+        if (scan_index_day(day, end, buf, [&](const char *l, size_t n) { list_line(st, l, n); return true; })
+            != SCAN_DONE) {
+            free(buf);
+            send_status(req, "503 Service Unavailable", "Image index read failed");
+            return ESP_OK;
+        }
+        total = st.total;
+        // offset counts from the newest line: window [total - offset - limit, total - offset).
+        st.hi = total > offset ? total - offset : 0;
+        st.lo = st.hi > limit ? st.hi - limit : 0;
+        st.total = 0;
+    } else {
+        st.lo = offset;
+        st.hi = offset + limit;   // no overflow: offset <= ULONG_MAX / 2, limit <= 1000
+    }
+
+    std::string head = "{\"day\":\"" + storage_day_format(day) + "\",\"kind\":";
+    if (has_kind) {
+        head += "\"";
+        json_escape_append(head, kind, strlen(kind));
+        head += "\"";
+    } else {
+        head += "null";
+    }
+    char tmp[128];
+    snprintf(tmp, sizeof(tmp), ",\"order\":\"%s\",\"offset\":%lu,\"limit\":%lu,\"images\":[",
+             desc ? "desc" : "asc", offset, limit);
+    head += tmp;
+
+    bool sent = false, complete = true;
     esp_err_t err = ESP_OK;
-    uint64_t off = 0;
-    bool eof = false;
-    do {
-        size_t got = 0;
-        uint64_t next = 0;
-        if (!storage_text_read_chunk("images", day, off, buf, LIST_CHUNK, &got, &next, &eof)) {
-            if (!started) {
-                free(buf);
-                send_status(req, "404 Not Found", "No image index for that day (not retained or unreadable)");
+    std::string pending = head;   // JSON not sent yet
+    if (desc) {
+        // Pass 2: collect the window (at most limit objects), stop once past it, send newest first.
+        scan_result_t r = scan_index_day(day, end, buf, [&](const char *l, size_t n) {
+            list_line(st, l, n);
+            return st.total < st.hi;
+        });
+        free(buf);
+        if (r == SCAN_READ_ERROR) {
+            send_status(req, "503 Service Unavailable", "Image index read failed");
+            return ESP_OK;
+        }
+        for (size_t i = st.starts.size(); i-- > 0 && err == ESP_OK;) {
+            size_t from = st.starts[i];
+            size_t to = (i + 1 < st.starts.size()) ? st.starts[i + 1] : st.out.size();
+            if (i + 1 < st.starts.size()) {
+                pending += ",";
+            }
+            pending.append(st.out, from, to - from);
+            err = flush_json(req, pending, false, &sent);
+        }
+    } else {
+        st.out.swap(pending);
+        scan_result_t r = scan_index_day(day, end, buf, [&](const char *l, size_t n) {
+            list_line(st, l, n);
+            err = flush_json(req, st.out, false, &sent);
+            return err == ESP_OK;
+        });
+        free(buf);
+        st.out.swap(pending);
+        if (r == SCAN_READ_ERROR) {
+            if (!sent) {
+                send_status(req, "503 Service Unavailable", "Image index read failed");
                 return ESP_OK;
             }
-            complete = false;
-            break;
+            complete = false;   // part of the list already went out with 200: say so in the JSON
         }
-        if (!started) {
-            started = true;
-            httpd_resp_set_type(req, "application/json");
-            httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-            httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
-            st.out = "{\"day\":\"" + storage_day_format(day) + "\",\"kind\":";
-            if (has_kind) {
-                st.out += "\"";
-                json_escape_append(st.out, kind, strlen(kind));
-                st.out += "\"";
-            } else {
-                st.out += "null";
-            }
-            char head[96];
-            snprintf(head, sizeof(head), ",\"offset\":%lu,\"limit\":%lu,\"images\":[", st.offset, st.limit);
-            st.out += head;
-        }
-        for (size_t i = 0; i < got; i++) {
-            char c = buf[i];
-            if (c == '\n') {
-                if (!skipping) {
-                    list_line(st, line.data(), line.size());
-                }
-                line.clear();
-                skipping = false;
-            } else if (!skipping) {
-                if (line.size() >= MAX_LINE) {
-                    line.clear();
-                    skipping = true;
-                } else {
-                    line += c;
-                }
-            }
-        }
-        err = flush_json(req, st.out, false);
-        if (err != ESP_OK) {
-            break;
-        }
-        if (next <= off && !eof) {
-            complete = false;   // no progress: stop instead of looping
-            break;
-        }
-        off = next;
-    } while (!eof);
-    free(buf);
-    // A trailing piece without '\n' is an unfinished line: ignored.
-
+        total = st.total;
+    }
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "Sending the image list failed");
         return ESP_FAIL;
     }
-    char tail[128];
-    snprintf(tail, sizeof(tail), "],\"total\":%lu,\"more\":%s,\"complete\":%s}", st.total,
-             (st.offset + st.emitted < st.total) ? "true" : "false", complete ? "true" : "false");
-    st.out += tail;
-    if (flush_json(req, st.out, true) != ESP_OK) {
+
+    snprintf(tmp, sizeof(tmp), "],\"total\":%lu,\"more\":%s,\"complete\":%s}", total,
+             (offset + st.emitted < total) ? "true" : "false", complete ? "true" : "false");
+    pending += tmp;
+    if (flush_json(req, pending, true, &sent) != ESP_OK) {
         return ESP_FAIL;
     }
     return httpd_resp_send_chunk(req, nullptr, 0);
 }
 
+// Decimal digits only (no sign), 1 .. 10^18 - 1: a unix time from the list.
+static bool parse_unix_time(const char *s, long long *out)
+{
+    if (s[0] < '1' || s[0] > '9' || strlen(s) > 18) {
+        return false;
+    }
+    char *end = nullptr;
+    long long v = strtoll(s, &end, 10);
+    if (*end != '\0' || v <= 0) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+// After a failed read or search: 503 if the card / image store has gone away meanwhile (the
+// failure was an I/O error), else 404 with msg.
+static void send_not_found_or_unavailable(httpd_req_t *req, const char *kind, const char *msg)
+{
+    if (sd_partitions_card_failed() || !storage_text_available("images") || !storage_image_available(kind)) {
+        send_status(req, "503 Service Unavailable", "Image store not available (card error)");
+    } else {
+        send_status(req, "404 Not Found", msg);
+    }
+}
+
 static esp_err_t image_get_handler(httpd_req_t *req)
 {
-    char kind[24], slot_str[16], day_str[16];
-    bool has_kind = false, has_slot = false, has_day = false;
+    char kind[24], slot_str[16], day_str[16], time_str[24], len_str[16];
+    bool has_kind = false, has_slot = false, has_day = false, has_time = false, has_len = false;
     if (!query_value(req, "kind", kind, sizeof(kind), &has_kind) ||
         !query_value(req, "slot", slot_str, sizeof(slot_str), &has_slot) ||
-        !query_value(req, "day", day_str, sizeof(day_str), &has_day)) {
+        !query_value(req, "day", day_str, sizeof(day_str), &has_day) ||
+        !query_value(req, "time", time_str, sizeof(time_str), &has_time) ||
+        !query_value(req, "length", len_str, sizeof(len_str), &has_len)) {
         send_status(req, "400 Bad Request", "Bad query");
         return ESP_OK;
     }
@@ -348,6 +486,10 @@ static esp_err_t image_get_handler(httpd_req_t *req)
         send_status(req, "400 Bad Request", "Bad day (YYYY-MM-DD)");
         return ESP_OK;
     }
+    if (has_time != has_len) {
+        send_status(req, "400 Bad Request", "Pass time and length together (from /api/v1/images)");
+        return ESP_OK;
+    }
     if (!storage_text_available("images")) {
         send_status(req, "503 Service Unavailable", "No image index (no card or no log partition)");
         return ESP_OK;
@@ -356,25 +498,72 @@ static esp_err_t image_get_handler(httpd_req_t *req)
         send_status(req, "404 Not Found", "Unknown or unavailable image kind");
         return ESP_OK;
     }
+    size_t max_len = storage_image_max_bytes(kind);
 
     storage_image_entry_t e;
-    if (!storage_image_find(kind, (uint32_t)slot, day, &e)) {
-        send_status(req, "404 Not Found", "No index line for that slot");
-        return ESP_OK;
+    bool have_name = false;
+    if (has_time) {
+        // From the list: read the slot directly, no index search. The slot's trailer (length,
+        // time, CRC-32) still proves it holds that image.
+        unsigned long length = 0;
+        long long unix_time = 0;
+        if (!parse_unix_time(time_str, &unix_time) || !parse_ulong(len_str, max_len, &length) || length == 0) {
+            send_status(req, "400 Bad Request", "Bad time or length");
+            return ESP_OK;
+        }
+        e.slot = (uint32_t)slot;
+        e.length = (uint32_t)length;
+        e.unix_time = unix_time;
+        e.day = day;
+    } else {
+        // Search the index: the given day only, or else today and yesterday (an older image
+        // needs day=, from /api/v1/images). Each day is one backwards scan of that day's index.
+        long first = day, last = day;
+        if (day == LONG_MIN) {
+            first = default_day();
+            if (first == LONG_MIN) {
+                send_status(req, "404 Not Found", "Clock not set: pass day=YYYY-MM-DD");
+                return ESP_OK;
+            }
+            last = first - 1;
+        } else {
+            uint64_t end = 0;
+            storage_day_status_t ds = storage_text_day_end("images", day, &end);
+            if (ds == STORAGE_DAY_NONE) {
+                send_status(req, "404 Not Found", "No image index for that day (not retained)");
+                return ESP_OK;
+            }
+            if (ds != STORAGE_DAY_FOUND) {
+                send_status(req, "503 Service Unavailable", "Image index unreadable (card error or busy)");
+                return ESP_OK;
+            }
+        }
+        bool found = false;
+        for (long d = first; d >= last && !found; d--) {
+            found = storage_image_find(kind, (uint32_t)slot, d, &e);
+        }
+        if (!found) {
+            send_not_found_or_unavailable(req, kind, day == LONG_MIN ?
+                "No index line for that slot today or yesterday (pass day= for older images)" :
+                "No index line for that slot on that day");
+            return ESP_OK;
+        }
+        have_name = true;
+        if (e.length == 0 || e.length > max_len) {
+            send_status(req, "404 Not Found", "Index line has a bad length");
+            return ESP_OK;
+        }
     }
-    size_t max_len = storage_image_max_bytes(kind);
-    if (e.length == 0 || e.length > max_len) {
-        send_status(req, "404 Not Found", "Index line has a bad length");
-        return ESP_OK;
-    }
+
     uint8_t *jpg = (uint8_t *)heap_caps_malloc(e.length, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (jpg == nullptr) {
         send_status(req, "503 Service Unavailable", "Out of memory");
         return ESP_OK;
     }
-    if (!storage_image_read(kind, (uint32_t)slot, e.length, e.unix_time, jpg, e.length)) {
+    if (!storage_image_read(kind, e.slot, e.length, e.unix_time, jpg, e.length)) {
         heap_caps_free(jpg);
-        send_status(req, "404 Not Found", "The slot no longer holds that image (overwritten or damaged)");
+        send_not_found_or_unavailable(req, kind,
+            "The slot no longer holds that image (overwritten or damaged)");
         return ESP_OK;
     }
 
@@ -387,9 +576,12 @@ static esp_err_t image_get_handler(httpd_req_t *req)
     }
     httpd_resp_set_type(req, "image/jpeg");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Access-Control-Expose-Headers", "X-Image-Time, X-Image-Name");
     httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     httpd_resp_set_hdr(req, "X-Image-Time", time_hdr);
-    httpd_resp_set_hdr(req, "X-Image-Name", name_hdr.c_str());
+    if (have_name) {
+        httpd_resp_set_hdr(req, "X-Image-Name", name_hdr.c_str());
+    }
     esp_err_t err = httpd_resp_send(req, (const char *)jpg, e.length);
     heap_caps_free(jpg);
     return err;

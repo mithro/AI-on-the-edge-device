@@ -24,33 +24,30 @@
              /api/v1/images (index of one day) and /api/v1/image (one JPEG). -->
         <div class="controls">
             <label>Kind
-                <select id="kind">
+                <select id="kind" onchange="load(0)">
                     <option value="roi">ROI (digit / analog)</option>
                     <option value="raw">Raw (source)</option>
                 </select>
             </label>
-            <label>Day <input type="date" id="day"></label>
+            <label>Day <input type="date" id="day" onchange="load(0)"></label>
             <label>Per page
                 <select id="limit">
                     <option>24</option><option selected>48</option><option>96</option>
                 </select>
             </label>
             <button class="button" onclick="load(0)">Show</button>
-            <button class="button" id="prev" onclick="load(offset - limit())" disabled>Previous</button>
-            <button class="button" id="next" onclick="load(offset + limit())" disabled>Next</button>
+            <button class="button" id="prev" onclick="load(offset - limit())" disabled>Newer</button>
+            <button class="button" id="next" onclick="load(offset + limit())" disabled>Older</button>
         </div>
         <div id="status"></div>
         <div class="grid" id="grid"></div>
 
         <script>
+            // Newest first (order=desc): offset 0 is the newest page, "Older" goes back in time.
             var offset = 0;
 
             function limit() {
                 return parseInt(document.getElementById("limit").value, 10);
-            }
-
-            function pad(n) {
-                return (n < 10 ? "0" : "") + n;
             }
 
             function setStatus(text) {
@@ -64,7 +61,9 @@
                 var kind = document.getElementById("kind").value;
                 var day = document.getElementById("day").value;
                 var url = getDomainname() + "/api/v1/images?kind=" + encodeURIComponent(kind) +
-                          "&offset=" + newOffset + "&limit=" + limit();
+                          "&order=desc&offset=" + newOffset + "&limit=" + limit();
+                // No day picked yet: the device chooses (its own today) and the answer's day
+                // fills the picker, so the browser's date and time zone do not matter.
                 if (day != "") {
                     url += "&day=" + encodeURIComponent(day);
                 }
@@ -76,6 +75,9 @@
                     return r.json();
                 }).then(function (data) {
                     offset = data.offset;
+                    if (document.getElementById("day").value == "" && data.day) {
+                        document.getElementById("day").value = data.day;
+                    }
                     show(data, kind);
                 }).catch(function (e) {
                     document.getElementById("grid").replaceChildren();
@@ -92,8 +94,10 @@
                     var div = document.createElement("div");
                     div.className = "item";
                     var a = document.createElement("a");
+                    // time + length from the list: the device reads the slot directly (no index
+                    // search per thumbnail); the slot's trailer still proves it is this image.
                     var src = getDomainname() + "/api/v1/image?kind=" + encodeURIComponent(im.kind) +
-                              "&slot=" + im.slot + "&day=" + encodeURIComponent(data.day);
+                              "&slot=" + im.slot + "&time=" + im.time + "&length=" + im.length;
                     a.href = src;
                     a.target = "_blank";
                     var img = document.createElement("img");
@@ -114,13 +118,12 @@
                 });
                 var last = data.offset + data.images.length;
                 setStatus(data.day + ": " + (data.images.length ? (data.offset + 1) + "-" + last : "none") +
-                          " of " + data.total + " images" + (data.complete ? "" : " (index read stopped early)"));
+                          " of " + data.total + " images, newest first" +
+                          (data.complete ? "" : " (index read stopped early)"));
                 document.getElementById("prev").disabled = data.offset <= 0;
                 document.getElementById("next").disabled = !data.more;
             }
 
-            var now = new Date();
-            document.getElementById("day").value = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
             load(0);
         </script>
     </body>

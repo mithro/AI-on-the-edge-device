@@ -291,6 +291,12 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
                                   "disabled>&#129145; Directory up</button><span style=\"padding-left:15px\" id=\"currentpath\">"
                                   "</span></td></tr>");
     httpd_resp_sendstr_chunk(req, "</table>");
+    if (readonly) {
+        httpd_resp_sendstr_chunk(req, "<p style=\"font-family: arial\">Read only here: card partition 1, or "
+                                      "preallocated log / image slots that the firmware writes directly "
+                                      "(deleting or replacing them would corrupt the card). Files can be "
+                                      "downloaded.</p>");
+    }
 
     httpd_resp_sendstr_chunk(req, "<script type=\"text/javascript\" src=\"/file_server.js\"></script>");
     httpd_resp_sendstr_chunk(req, "<script type=\"text/javascript\">initFileServer();</script>");
@@ -322,7 +328,7 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
     // Iterate over all files / folders and fetch their names and sizes
     while (pdir && (entry = readdir(pdir)) != NULL) {
-        // wlan.ini (and its copies) soll nicht angezeigt werden!
+        // wlan.ini (and its copies, any case, any folder) is never listed or served
         if (isWlanSecretFile(entry->d_name)) {
             continue;
         }
@@ -353,7 +359,10 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
         ESP_LOGD(TAG, "Found %s: %s (%s bytes)", entrytype, entry->d_name, entrysize);
 
-        send_dir_row(req, uripath, entry->d_name, entry->d_type == DT_DIR, entrytype, entrysize, !readonly);
+        // No delete button for protected entries (slot files, manifests, ALIGNPAD.SYS, ...): the
+        // delete handler refuses them anyway.
+        send_dir_row(req, uripath, entry->d_name, entry->d_type == DT_DIR, entrytype, entrysize,
+                     !readonly && !server_path_protected(entrypath));
     }
 
     if (pdir) {
@@ -437,7 +446,9 @@ static esp_err_t download_get_handler(httpd_req_t *req)
 
     /* If name has trailing '/', respond with directory contents */
     if (filename[strlen(filename) - 1] == '/') {
-        bool readonly = on_card && part == STORAGE_PART_RO;   // partition 1 is write protected
+        // Partition 1 is write protected; the slot folders must not be changed through FatFS
+        // (see server_path_protected): list them without delete buttons.
+        bool readonly = (on_card && part == STORAGE_PART_RO) || server_path_protected(filepath);
         size_t buf_len = httpd_req_get_url_query_len(req) + 1;
         if (buf_len > 1) {
             char buf[buf_len];
@@ -456,7 +467,10 @@ static esp_err_t download_get_handler(httpd_req_t *req)
         return http_resp_dir_html(req, filepath, filename, readonly);
     }
 
-    if ((stat(filepath, &file_stat) == -1) || isWlanSecretFile(filepath)) {  // wlan.ini (and its copies) soll nicht angezeigt werden!
+    // wlan.ini (and its copies) is never served: isWlanSecretFile() checks every component of the
+    // path case-insensitively (also "..", "//", FAT short names, trailing dots). The URI is not
+    // URL-decoded, so "%2F" or "%2E" stay literal characters of a file name.
+    if (isWlanSecretFile(filepath) || (stat(filepath, &file_stat) == -1)) {
 
         /* If file not present on SPIFFS check if URI
          * corresponds to one of the hardcoded paths */
@@ -539,10 +553,12 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    /* WiFi settings files can't be replaced through the file server (they hold the WiFi + HTTP passwords) */
-    if (isWlanSecretFile(filepath)) {
+    /* WiFi settings files (WiFi + HTTP passwords) and the preallocated storage (slot folders,
+     * manifests, ALIGNPAD.SYS, partition 1) can't be written through the file server */
+    if (server_path_protected(filepath)) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Not allowed to upload protected file: " + string(filename));
-        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to upload wlan.ini");
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, isWlanSecretFile(filepath) ? "Not allowed to upload wlan.ini" :
+                            "Protected path: preallocated storage or read only partition");
         return ESP_FAIL;
     }
 
@@ -742,10 +758,22 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
             return ESP_FAIL;
         }
         zw = std::string(filename);
+        if (zw.empty() || zw.back() != '/') {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Directory name must end with '/'");
+            return ESP_FAIL;
+        }
         zw = zw.substr(0, zw.length()-1);
         directory = "/fileserver" + zw + "/";
         zw = "/sdcard" + zw;
         ESP_LOGD(TAG, "Directory to delete: %s", zw.c_str());
+
+        /* The slot folders (and partition 1) are never emptied: their files are preallocated and
+         * written directly, so deleting them would corrupt the card. */
+        if (server_path_protected(filepath)) {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Not allowed to delete the content of protected folder: " + zw);
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Protected folder: preallocated storage or read only partition");
+            return ESP_FAIL;
+        }
 
         delete_all_in_directory(zw);
 //        directory = std::string(filepath);
@@ -777,9 +805,12 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
             return ESP_FAIL;
         }
 
-        if (isWlanSecretFile(filepath)) {
+        /* wlan.ini (any folder, any case) and the preallocated storage (slot files, manifests,
+         * ALIGNPAD.SYS, partition 1): unlinking a slot frees clusters the writers keep writing to */
+        if (server_path_protected(filepath)) {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete protected file : " + string(filename));
-            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to delete wlan.ini");
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, isWlanSecretFile(filepath) ? "Not allowed to delete wlan.ini" :
+                                "Protected path: preallocated storage or read only partition");
             return ESP_FAIL;
         }
 
@@ -839,9 +870,15 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
 void delete_all_in_directory(std::string _directory)
 {
     struct dirent *entry;
-    DIR *dir = opendir(_directory.c_str());
     std::string filename;
 
+    /* Never in the preallocated slot folders or partition 1 (see server_path_protected) */
+    if (server_path_protected((_directory + "/").c_str())) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Not deleting the content of protected folder: " + _directory);
+        return;
+    }
+
+    DIR *dir = opendir(_directory.c_str());
     if (!dir) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to stat dir: " + _directory);
         return;
@@ -850,11 +887,12 @@ void delete_all_in_directory(std::string _directory)
     /* Iterate over all files / folders and fetch their names and sizes */
     while ((entry = readdir(dir)) != NULL) {
         if (!(entry->d_type == DT_DIR)){
-            if (!isWlanSecretFile(entry->d_name)){                          // auf wlan.ini (und Kopien) soll nicht zugegriffen werden !!!
-                filename = _directory + "/" + std::string(entry->d_name);
+            filename = _directory + "/" + std::string(entry->d_name);
+            // wlan.ini (and copies), ALIGNPAD.SYS, manifests and slot files are kept
+            if (!isWlanSecretFile(entry->d_name) && !server_path_protected(filename.c_str())) {
                 LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Deleting file: " + filename);
                 /* Delete file */
-                unlink(filename.c_str());    
+                unlink(filename.c_str());
             }
         };
     }

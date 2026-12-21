@@ -132,12 +132,25 @@ esp_err_t log_api_send_day(httpd_req_t *req, const char *kind, long day, uint64_
                 // reused for a new day between the two calls (then it is 404 next time).
                 return send_unavailable(req);
             }
-            ESP_LOGW(TAG, "%s %s: read failed at offset %" PRIu64 ", response cut short", kind,
+            // Data already went out with 200: the status cannot change any more. End without
+            // the final (empty) chunk and let httpd close the connection, so the client sees an
+            // incomplete chunked body (an error), not a complete but silently cut log.
+            ESP_LOGW(TAG, "%s %s: read failed at offset %" PRIu64 ", connection closed", kind,
                      day_str.c_str(), off);
+            ret = ESP_FAIL;
             break;
         }
-        if (next <= off && got == 0) {
-            break;   // no progress (should not happen): never loop forever
+        if (next <= off && got == 0 && !eof) {
+            // No progress (should not happen): never loop forever, and never report the cut
+            // body as complete.
+            if (!sent_any) {
+                free(buf);
+                return send_unavailable(req);
+            }
+            ESP_LOGW(TAG, "%s %s: no progress at offset %" PRIu64 ", connection closed", kind,
+                     day_str.c_str(), off);
+            ret = ESP_FAIL;
+            break;
         }
         off = next;
         const char *p = buf;
@@ -164,9 +177,9 @@ esp_err_t log_api_send_day(httpd_req_t *req, const char *kind, long day, uint64_
     }
     free(buf);
     if (ret == ESP_OK) {
-        httpd_resp_send_chunk(req, NULL, 0);
+        ret = httpd_resp_send_chunk(req, NULL, 0);   // end of a complete body
     }
-    return ret;
+    return ret;   // ESP_FAIL: httpd closes the socket without the final chunk
 }
 
 static esp_err_t log_get_handler(httpd_req_t *req)
