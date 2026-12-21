@@ -76,14 +76,13 @@ void MarkPlannedReboot(void)
     s_planned_reboot_magic = PLANNED_REBOOT_MAGIC;
 }
 
+// Called first thing in app_main, before any init step that could crash or reboot: if the marker
+// were still set during a crash in card, camera or WiFi init, the crash reboot would look planned.
+// No logging here (LogFile and syslog are not up yet); app_main logs the result later.
 void CheckIsPlannedReboot(void)
 {
     isPlannedReboot = (s_planned_reboot_magic == PLANNED_REBOOT_MAGIC);
     s_planned_reboot_magic = 0; // consume it: a later crash reboot must not look planned
-
-    if (isPlannedReboot) {
-        LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Planned reboot");
-    }
 }
 
 bool getIsPlannedReboot(void)

@@ -1,6 +1,8 @@
 # Name,   Type, SubType,  Offset,   Size, Flags
 # Storage split layout (see STORAGE_DESIGN.md). 4 MB flash; changing this table needs a USB flash.
-# Settings (config.ini, reference images, certs, wlan.ini) live in the LittleFS "settings" partition.
+# Settings (config.ini, reference images, certs, uploaded models, wlan.ini = WiFi settings) live in the LittleFS
+# "settings" partition, mounted at /sdcard/config. The firmware reads WiFi settings from /sdcard/config/wlan.ini
+# and imports a card's /sdcard/wlan.ini (card partition 2) into it once it connected.
 nvs,      data, nvs,      0x9000,   0x4000,
 otadata,  data, ota,      0xD000,   0x2000,
 phy_init, data, phy,      0xF000,   0x1000,

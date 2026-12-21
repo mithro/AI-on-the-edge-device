@@ -157,8 +157,69 @@ static bool Init_Storage(void)
         StatusLED(SDCARD_INIT, 1, false); // same code upstream used for "failed to mount FAT filesystem"; finite, boot continues
     }
 
+    // Stock (unprepared) card: one FAT partition with the upstream config/ folder. Not usable for the flow or the
+    // web pages (partitions 2 and 3 missing), but its settings still give WiFi + API: seeded / imported from it
+    // read only (settings partition present), or, without the settings partition (stock partition table after an
+    // OTA from stock firmware), the card is mounted read only at /sdcard the upstream way.
+    if (settings_fs_legacy_card()) {
+        ESP_LOGE(TAG, "Stock (unprepared) SD card: WiFi + API only. Prepare the card with tools/sdcard (docs/FLASHING.md)");
+        settings_fs_mount_legacy_card();
+    }
+
     settings_fs_seed_from_card();
     return all_mounted;
+}
+
+// A wlan.ini that can only be read from the card's read-only partition 1: the seed of a card made by an older
+// tools/sdcard/prepare_sdcard.py (config_seed/wlan.ini, never seeded), or the top of a stock card. If flash has
+// no WiFi settings yet and the card has no wlan.ini on partition 2 (the normal import source, imported after a
+// successful connection), copy it into flash once, so the camera still joins WiFi. It cannot be deleted there
+// (read only), so its password stays on the card: re-prepare the card. Never written to or deleted from the card.
+static void ImportWlanFromReadOnlyCard(void)
+{
+    if (!WlanFlashCopyAvailable()) {
+        return; // no settings partition: a stock card's wlan.ini is read in place (settings_fs_mount_legacy_card)
+    }
+    if (FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE ".bak") || FileExists(WLAN_CONFIG_FILE_CARD)) {
+        return; // flash copy (or one LoadWlanConfig restores), or the normal card import source
+    }
+
+    const char *source = nullptr;
+    if (FileExists(STORAGE_SEED_WLAN_FILE)) {
+        source = STORAGE_SEED_WLAN_FILE;
+    }
+    else if (settings_fs_legacy_card() && FileExists(STORAGE_LEGACY_WLAN_FILE)) {
+        source = STORAGE_LEGACY_WLAN_FILE;
+    }
+    if (source == nullptr) {
+        return;
+    }
+
+    std::string content;
+    FILE *f = fopen(source, "r");
+    if (f == NULL) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("WiFi settings: unable to read ") + source);
+        return;
+    }
+    char buf[256];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && content.size() < 16384) {
+        content.append(buf, n);
+    }
+    bool readError = ferror(f) != 0;
+    fclose(f);
+    if (readError || content.empty() || content.size() >= 16384) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("WiFi settings: ") + source + " unreadable, empty or too large, not imported");
+        return;
+    }
+
+    if (!WriteWlanFileSafely(WLAN_CONFIG_FILE, content)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("WiFi settings: unable to import ") + source + " into flash (" WLAN_CONFIG_FILE ")");
+        return;
+    }
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("WiFi settings imported once from the read-only card partition (") + source +
+                                           ") into flash (" WLAN_CONFIG_FILE "). The copy on the card cannot be deleted there: "
+                                           "re-prepare the card with tools/sdcard to remove the password from it");
 }
 
 // Apply the [Syslog] section of config.ini (settings partition in flash) right after storage
@@ -214,6 +275,10 @@ static void Init_Syslog_From_Config(void)
 
 extern "C" void app_main(void)
 {
+    // Planned-reboot marker (RTC RAM): read and clear it before anything else, so that a crash in any
+    // later init step (card, camera, WiFi) cannot reboot with the marker still set and look planned.
+    CheckIsPlannedReboot();
+
     //#ifdef CONFIG_HEAP_TRACING_STANDALONE
     #if defined HEAP_TRACING_MAIN_WIFI || defined HEAP_TRACING_MAIN_START
         //register a buffer to record the memory trace
@@ -255,9 +320,10 @@ extern "C" void app_main(void)
     else if (!bStorageOK) {
         setSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD); // a card partition is missing or not mountable
     }
-    if (settings_fs_mounted()) {
+    if (settings_fs_mounted() || settings_fs_legacy_mounted()) {
         Init_Syslog_From_Config(); // remote syslog with or without a card
     }
+    ImportWlanFromReadOnlyCard(); // only if flash has no WiFi settings yet
 
     // fork (storage split): no log directories are created any more. The message log and the
     // data CSV are preallocated slot files on partition 2 (made by tools/sdcard/prepare_sdcard.py).
@@ -443,16 +509,12 @@ extern "C" void app_main(void)
     setCpuFrequency();
 
     // Start SoftAP for initial remote setup
-    // Note: Start AP if no wlan.ini and/or config.ini available, e.g. SD card empty; function does not exit anymore until reboot
-    // Without a usable SD card a missing config.ini is expected: only start the AP if there are no WiFi settings at all
-    // (no wlan.ini in flash or on the card, nothing stored by the WiFi driver). CheckStartAPMode then does not require
-    // config.ini either (see SYSTEM_STATUS_SDCARD_MISSING / SYSTEM_STATUS_SDCARD_CHECK_BAD there).
+    // Only if there are no WiFi settings at all (no wlan.ini in flash or on the card, nothing stored by the WiFi
+    // driver); then the function does not return until reboot. A missing config.ini alone does not start it, with or
+    // without a card: the device joins WiFi, the API runs and the flow is not started (see below).
     // ********************************************
     #ifdef ENABLE_SOFTAP
-        if (bSDCardUsable ||
-            !((WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || FileExists(WLAN_CONFIG_FILE_CARD) || WlanDriverStaConfigStored())) {
-            CheckStartAPMode();
-        }
+        CheckStartAPMode();
     #endif
 
     // SD card: Check presence of some mandatory folders / files
@@ -483,7 +545,10 @@ extern "C" void app_main(void)
 
     // Check reboot reason
     // ********************************************
-    CheckIsPlannedReboot();
+    // (marker read and cleared at the top of app_main)
+    if (getIsPlannedReboot()) {
+        LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Planned reboot");
+    }
     if (!getIsPlannedReboot() && (esp_reset_reason() == ESP_RST_PANIC)) {  // If system reboot was not triggered by user and reboot was caused by execption 
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Reset reason: " + getResetReason());
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Device was rebooted due to a software exception! Log level is set to DEBUG until the next reboot. "
@@ -610,8 +675,15 @@ extern "C" void app_main(void)
     //setSystemStatusFlag(SYSTEM_STATUS_PSRAM_BAD);
 
     // Check main init + start TFlite task
+    // Without config.ini (in flash) the flow is not started: WiFi and the API run, config.ini can be uploaded
+    // to /config/ (file server) and the device rebooted. No access point for this (see CheckStartAPMode).
     // ********************************************
-    if (getSystemStatus() == 0) { // No error flag is set
+    bool bConfigMissing = !FileExists(CONFIG_FILE);
+    if (bConfigMissing && ((getSystemStatus() & 0xFF) == 0)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "No " + std::string(CONFIG_FILE) + ": flow (scheduled capture + AI reading) not started. "
+                                                "WiFi and the API run; upload config.ini to /config/ and reboot");
+    }
+    else if (getSystemStatus() == 0) { // No error flag is set
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Initialization completed successfully");
         InitializeFlowTask();
     }

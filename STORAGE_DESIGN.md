@@ -43,6 +43,10 @@ Changing the partition table needs one USB flash per camera; OTA cannot change i
 USB flash must also write `ota_data_initial.bin` at 0xD000 (or erase 0xD000-0xEFFF), or the
 bootloader may follow stale otadata into ota_1, which now starts in the middle of the old ota_0.
 The settings partition is not written by the flash. Full commands: `docs/FLASHING.md`.
+Never OTA between stock firmware and this firmware, in either direction (both need USB); what
+each direction does is in `docs/FLASHING.md`. This firmware on the stock table (no `settings`
+partition, `settings_fs_partition_exists()` false) logs it at error level and keeps WiFi + API
+where it can: see "Upgrading from a stock card".
 
 ### Settings partition
 
@@ -58,9 +62,14 @@ The settings partition is not written by the flash. Full commands: `docs/FLASHIN
   sdkconfig.defaults pins the on-disk version (`CONFIG_LITTLEFS_MULTIVERSION`,
   `CONFIG_LITTLEFS_DISK_VERSION_2_1`) and turns LittleFS asserts off
   (`CONFIG_LITTLEFS_ASSERTS` unset), so corruption returns an error instead of a boot loop.
-- Holds: config.ini, ref*.jpg, reference.jpg, align.txt, certs/, wlan.ini (WiFi work: imported
-  from /sdcard/wlan.ini on card partition 2 only after a successful connection, then deleted
-  from the card; see docs-fork/wifi-in-flash.md).
+- Holds: config.ini, ref*.jpg, reference.jpg, align.txt, certs/, models uploaded through /ota,
+  wlan.ini (WiFi work: the firmware reads WiFi settings from `/sdcard/config/wlan.ini`; a card's
+  `/sdcard/wlan.ini` on partition 2 is imported only after a successful connection, then deleted
+  from the card; see docs-fork/wifi-in-flash.md). The setup access point writes wlan.ini here
+  directly. A wlan.ini that can only be read from the read-only partition 1 (`config_seed/wlan.ini`
+  from an older prep tool, or the top of a stock card) is copied into flash once at boot, only if
+  flash has no wlan.ini and partition 2 has none; it is never deleted from partition 1 (main.cpp
+  `ImportWlanFromReadOnlyCard`).
 - align.txt (fast alignment values) is written only with alignment algorithm 2 (the only reader)
   and only when its values differ from the stored ones; the values in RAM are not reloaded from
   the file after each round.
@@ -77,7 +86,10 @@ The settings partition is not written by the flash. Full commands: `docs/FLASHIN
   the attempt count; the same seed is tried at most twice, so a broken seed cannot rewrite the
   flash on every boot. A changed seed, or deleting the marker, allows a new attempt.
 - No config.ini and no seed: logged at error level, naming the likely cause (see "Upgrading from
-  a stock card"); the device runs unconfigured with WiFi, API and /capture.
+  a stock card"); the device runs unconfigured: it joins WiFi, the API and /capture work, the flow
+  is not started (main.cpp checks config.ini before InitializeFlowTask). A missing config.ini
+  never starts the setup access point; only missing WiFi settings do (no wlan.ini in flash or on
+  the card, none kept by the WiFi driver).
 - Model lookup fallback: if a configured model path does not exist and its basename exists in
   `/sdcard/ro/models/`, use that and log a warning (once per configured path).
 - prevalue: moves out of the file `/sdcard/config/prevalue.ini` into NVS namespace `prevalue`,
@@ -108,10 +120,23 @@ The settings partition is not written by the flash. Full commands: `docs/FLASHIN
 ### Upgrading from a stock card
 
 A card used with stock firmware has one FAT partition with the settings in `config/`. With this
-firmware `/sdcard/config` is the LittleFS mount, which hides a FAT `config/` folder, so an old
-card's settings are never read. `tools/sdcard/prepare_sdcard.py` builds the new three-partition
-card and copies a camera's old `config/` into `config_seed/` (its models into `models/`); the
-first boot then seeds the settings partition from it. Steps: `docs/FLASHING.md`.
+firmware `/sdcard/config` is the LittleFS mount, which hides a FAT `config/` folder at that path.
+`tools/sdcard/prepare_sdcard.py` builds the new three-partition card and copies a camera's old
+`config/` into `config_seed/` (its models into `models/`); the first boot then seeds the settings
+partition from it. Steps: `docs/FLASHING.md`.
+
+An unprepared stock card still gives WiFi + API (never the flow or the web pages: partitions 2
+and 3 are missing, so the card counts as failed the card check). `sd_partitions` mounts its one
+FAT partition as partition 1, read only, at `/sdcard/ro`; `settings_fs_legacy_card()` recognises
+it (no partitions 2 and 3 in the MBR, a `config/` folder). Then:
+- With the settings partition: the settings are seeded from `/sdcard/ro/config` (same rules as
+  `config_seed/`), and its top-level `wlan.ini` is copied into flash once (see "Holds" above).
+- Without it (stock partition table after an OTA, see above): `settings_fs_mount_legacy_card()`
+  mounts the same partition a second time, read only, at `/sdcard` (a small diskio driver over
+  `sd_partitions_raw_read`, writes refused), as upstream did. `/sdcard/wlan.ini` and
+  `/sdcard/config/config.ini` are then the card's files: the WiFi work uses that wlan.ini as is
+  (the flash copy is unavailable, so it is neither imported nor deleted), MQTT without the flow
+  and syslog read config.ini. Nothing is written.
 
 ## Card layout (MBR, made by tools/sdcard/prepare_sdcard.py)
 
@@ -436,3 +461,20 @@ firmware disables that manifest or kind):
 - Image slot files of a kind must be allocated back to back in slot order (see "Slot sectors");
   text slot files must each be contiguous.
 The headers in code/components/jomjol_storage/*.h are the contract between work packages.
+
+## Boot, settings and OTA without a card (summary; WiFi work in docs-fork/wifi-in-flash.md)
+
+- app_main reads and clears the planned-reboot marker (RTC RAM) first, before any init step, so a
+  crash during card, camera or WiFi init can never reboot with the marker still set.
+- Order: NVS, settings partition, card (`Init_Storage`: stock card handling, seeding), syslog
+  from config.ini, one-time wlan.ini import from the read-only partition, card check, storage
+  service (usable card only), camera, setup access point (only without any WiFi settings), WiFi,
+  web server, flow (only with config.ini and no critical status flag).
+- Firmware OTA without a card: `POST /ota_direct` writes the `.bin` straight into the inactive
+  OTA slot; it does not touch the card. `/ota` stages in `/sdcard/firmware` and writes
+  `/sdcard/update.txt` (card partition 2), so it needs a usable card and otherwise answers 503
+  pointing to `/ota_direct`. `.zip` updates are refused (web pages are on read-only partition 1).
+- Models uploaded through `/ota` are staged on the card (usable card needed) and installed into
+  the 448K settings partition (`/sdcard/config/<name>`), refused if less than 32 KiB would stay
+  free; larger models go on partition 1 (`/sdcard/ro/models`) with tools/sdcard.
+- Never OTA between stock and this firmware (see "Flash layout").
