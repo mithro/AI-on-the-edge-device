@@ -1,0 +1,90 @@
+// Paths the web must not write, truncate or delete (see server_path.h).
+// No ESP-IDF dependencies: also built by the host tests (test/host).
+#include "server_path.h"
+
+#include <ctype.h>
+#include <stddef.h>
+#include <string>
+#include <vector>
+
+#include "wlan_secret_path.h"   // isWlanSecretFile(): the WiFi / HTTP passwords
+#include "storage_service.h"    // storage_path_protected(): the slot / read-only rules
+
+
+// ---- Protected paths (see server_help.h) ----
+
+// Splits vfs_path into components as FAT / LittleFS resolve them: empty components (double
+// slashes) skipped, leading spaces and trailing dots / spaces of a name dropped, ASCII lower-cased.
+// False if the path is ambiguous (may resolve to another file than it reads): a component that
+// is "." or ".." (or only dots / spaces), a '~' (FAT 8.3 short name such as MANIFE~1.TXT), a
+// '\\' (a separator for FAT), a control character, or a byte >= 0x80 (FAT case-folds some of
+// those to ASCII letters).
+static bool path_components(const char *vfs_path, std::vector<std::string> &out)
+{
+    out.clear();
+    if (vfs_path == NULL) {
+        return false;
+    }
+    std::string comp;
+    bool raw_nonempty = false;
+    for (const char *p = vfs_path; ; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '/' || c == '\0') {
+            if (raw_nonempty) {
+                size_t b = comp.find_first_not_of(' ');
+                size_t e = comp.find_last_not_of(". ");
+                if (b == std::string::npos || e == std::string::npos || e < b) {
+                    return false;   // ".", "..", " . " and the like
+                }
+                out.push_back(comp.substr(b, e - b + 1));
+            }
+            comp.clear();
+            raw_nonempty = false;
+            if (c == '\0') {
+                return true;
+            }
+            continue;
+        }
+        if (c < 0x20 || c >= 0x80 || c == '\\' || c == '~') {
+            return false;
+        }
+        comp += (char)tolower(c);
+        raw_nonempty = true;
+    }
+}
+
+// /sdcard/img/tmp/... (at least one name below tmp)
+static bool is_img_tmp_file(const std::vector<std::string> &comps)
+{
+    return comps.size() >= 4 && comps[0] == "sdcard" && comps[1] == "img" && comps[2] == "tmp";
+}
+
+bool server_path_protected(const char *vfs_path)
+{
+    // HTTP-specific checks first: the WiFi / HTTP passwords, and names FAT may resolve to another
+    // file than they read (so the rules below cannot be dodged by "LOG.", "MANIFE~1.TXT", ...).
+    if (vfs_path == NULL || isWlanSecretFile(vfs_path)) {
+        return true;
+    }
+    std::vector<std::string> comps;
+    if (!path_components(vfs_path, comps)) {
+        return true;   // ambiguous: refuse
+    }
+    // The slot / read-only rules live in one place: storage_path_protected() (storage_service).
+    // It is given the path as the file systems resolve it (normalised components).
+    std::string normalised;
+    for (const auto &c : comps) {
+        normalised += '/';
+        normalised += c;
+    }
+    if (normalised.empty()) {
+        normalised = "/";
+    }
+    return storage_path_protected(normalised.c_str());
+}
+
+bool server_path_in_img_tmp(const char *vfs_path)
+{
+    std::vector<std::string> comps;
+    return !server_path_protected(vfs_path) && path_components(vfs_path, comps) && is_img_tmp_file(comps);
+}
