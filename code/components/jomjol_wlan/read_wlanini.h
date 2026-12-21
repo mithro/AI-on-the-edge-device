@@ -54,6 +54,7 @@ bool WlanFileConfigUsable(void);    // A wlan.ini (card or flash) that LoadWlanC
 bool WriteWlanSetupFile(const std::string &fn, std::string content);   // Setup access point form: keeps fn's HTTP credentials, marks the flash copy unconfirmed
 bool WlanFlashCopyUnconfirmed(void);    // Reads the flash copy: it has the unconfirmed marker (false without settings partition / flash copy)
 int ConfirmWlanFlashCopy(void);         // Remove the marker: 1 removed, 0 nothing to do, -1 write error
+int MarkWlanFlashCopyTried(void);       // Setup form settings got no IP in time: "setup" -> "setup-tried" (1 marked, 0 nothing, -1 error)
 int ImportWlanReadOnlyContent(const std::string &content, const std::string &source);  // 1 copied into flash (unconfirmed), 0 not allowed, -1 error
 bool ChangeHostName(std::string fn, std::string _newhostname);
 bool ChangeRSSIThreshold(std::string fn, int _newrssithreshold);

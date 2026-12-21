@@ -5,6 +5,7 @@
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <lwip/sockets.h>
+#include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -216,16 +217,60 @@ bool basic_auth_host_ok(httpd_req_t *req)
 }
 
 
+/* The Host header for a message: printable ASCII only (anything else becomes '?'), at most HOST_HEADER_MAX_LEN */
+static std::string host_header_for_message(httpd_req_t *req)
+{
+    size_t len = httpd_req_get_hdr_value_len(req, "Host");
+    if ((len == 0) || (len > HOST_HEADER_MAX_LEN)) {
+        return (len == 0) ? "" : "(too long)";
+    }
+    char value[HOST_HEADER_MAX_LEN + 1];
+    if (httpd_req_get_hdr_value_str(req, "Host", value, sizeof(value)) != ESP_OK) {
+        return "";
+    }
+    std::string out(value);
+    for (size_t i = 0; i < out.length(); ++i) {
+        if ((out[i] < 0x20) || (out[i] > 0x7e)) {
+            out[i] = '?';
+        }
+    }
+    return out;
+}
+
+
 static esp_err_t send_host_rejected(httpd_req_t *req)
 {
-    ESP_LOGW(TAG, "Request to %s refused: Host header is not this device's IP address or hostname", req->uri);
-    const char msg[] = "Forbidden: use the device's IP address or hostname in the URL (Host header check, DNS rebinding protection)\n";
+    std::string host = host_header_for_message(req);
+    ESP_LOGW(TAG, "Request to %s refused: Host \"%s\" is not this device's IP address, hostname or an AllowedHosts name",
+             req->uri, host.c_str());
+
+    std::string ip, name;
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    esp_netif_ip_info_t ip_info;
+    if ((sta != NULL) && (esp_netif_get_ip_info(sta, &ip_info) == ESP_OK) && (ip_info.ip.addr != 0)) {
+        char buf[16];
+        snprintf(buf, sizeof(buf), IPSTR, IP2STR(&ip_info.ip));
+        ip = buf;
+    }
+    const char *hostname = NULL;
+    if ((sta != NULL) && (esp_netif_get_hostname(sta, &hostname) == ESP_OK) && (hostname != NULL)) {
+        name = hostname;
+    }
+
+    // Plain text (and nosniff): the echoed Host value is never taken for markup
+    std::string msg = "Forbidden: the Host name \"" + host + "\" is not allowed for this request (Host header check, "
+                      "protection against DNS rebinding while basic auth is off).\n"
+                      "Use the camera's IP address" + (ip.empty() ? std::string("") : " (http://" + ip + "/)") +
+                      (name.empty() ? std::string(" or its hostname") : ", " + name + " or " + name + ".local") +
+                      " in the URL, or add this name to [System] AllowedHosts in config.ini (comma separated, e.g. "
+                      "AllowedHosts = cam.example.net,watermeter.lan) and reboot.\n";
     httpd_resp_set_status(req, "403 Forbidden");
     httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
     if (req->content_len > 0) {
         httpd_resp_set_hdr(req, "Connection", "close"); // Do not read (e.g. a firmware image): close the connection
     }
-    httpd_resp_send(req, msg, strlen(msg));
+    httpd_resp_send(req, msg.c_str(), msg.length());
     return (req->content_len > 0) ? ESP_FAIL : ESP_OK;  // ESP_FAIL: the server closes the socket
 }
 

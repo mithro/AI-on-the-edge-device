@@ -22,6 +22,10 @@ void CheckStartAPMode();
  * software reset) that the next boot starts the setup access point, and reboot. Does not return. */
 void RequestSetupAPAfterReboot(void);
 
+/* The previous boot asked for the setup access point (RequestSetupAPAfterReboot) and CheckStartAPMode() has not consumed
+ * the request yet */
+bool SetupAPRequestPending(void);
+
 #endif  //SOFTAP_H
 
 #endif //#ifdef ENABLE_SOFTAP

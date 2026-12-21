@@ -125,14 +125,45 @@ static void test_hash(void)
 static void test_readonly_import(void)
 {
     // No flash copy: always
-    CHECK(WlanReadOnlyImportAllowed(false, false, "", "11111111"));
+    CHECK(WlanReadOnlyImportAllowed(false, false, "", "", "11111111"));
     // Confirmed flash copy: never (a stock card in the slot never replaces proven settings)
-    CHECK(!WlanReadOnlyImportAllowed(true, false, "", "11111111"));
-    CHECK(!WlanReadOnlyImportAllowed(true, false, "22222222", "11111111"));
+    CHECK(!WlanReadOnlyImportAllowed(true, false, "", "", "11111111"));
+    CHECK(!WlanReadOnlyImportAllowed(true, false, "", "22222222", "11111111"));
     // Unconfirmed: once per read-only file
-    CHECK(WlanReadOnlyImportAllowed(true, true, "", "11111111"));
-    CHECK(WlanReadOnlyImportAllowed(true, true, "22222222", "11111111"));
-    CHECK(!WlanReadOnlyImportAllowed(true, true, "11111111", "11111111"));
+    CHECK(WlanReadOnlyImportAllowed(true, true, WLAN_UNCONFIRMED_CARD, "", "11111111"));
+    CHECK(WlanReadOnlyImportAllowed(true, true, WLAN_UNCONFIRMED_CARD, "22222222", "11111111"));
+    CHECK(!WlanReadOnlyImportAllowed(true, true, WLAN_UNCONFIRMED_CARD, "11111111", "11111111"));
+    CHECK(WlanReadOnlyImportAllowed(true, true, WLAN_UNCONFIRMED_SETUP_TRIED, "", "11111111"));
+    CHECK(!WlanReadOnlyImportAllowed(true, true, WLAN_UNCONFIRMED_SETUP_TRIED, "11111111", "11111111"));
+    CHECK(WlanReadOnlyImportAllowed(true, true, "1", "", "11111111"));     // Unknown origin (hand edited): as before
+    // Typed into the setup form and not tried yet: never, whatever the read-only file
+    CHECK(!WlanReadOnlyImportAllowed(true, true, WLAN_UNCONFIRMED_SETUP, "", "11111111"));
+    CHECK(!WlanReadOnlyImportAllowed(true, true, WLAN_UNCONFIRMED_SETUP, "22222222", "11111111"));
+}
+
+static void test_mark_tried(void)
+{
+    // Setup form settings: "setup" -> "setup-tried", settings and readonly_card_tried kept
+    std::string setup = WlanContentMarkUnconfirmed(kForm, WLAN_UNCONFIRMED_SETUP, "abcdef01");
+    std::string tried = WlanContentMarkTried(setup);
+    CHECK(tried != setup);
+    CHECK(WlanContentUnconfirmed(tried));
+    CHECK_STR(WlanContentValue(tried, WLAN_KEY_UNCONFIRMED), WLAN_UNCONFIRMED_SETUP_TRIED);
+    CHECK_STR(WlanContentValue(tried, WLAN_KEY_READONLY_TRIED), "abcdef01");
+    CHECK_STR(WlanContentStripMarkers(tried), kForm);
+    CHECK_STR(WlanContentHash(tried), WlanContentHash(kForm));
+    // Once only: already tried, a read-only card copy, confirmed settings: unchanged (nothing to write)
+    CHECK_STR(WlanContentMarkTried(tried), tried);
+    std::string card = WlanContentMarkUnconfirmed(kForm, WLAN_UNCONFIRMED_CARD, "abcdef01");
+    CHECK_STR(WlanContentMarkTried(card), card);
+    CHECK_STR(WlanContentMarkTried(kForm), kForm);
+    CHECK_STR(WlanContentMarkTried(""), "");
+    // Without readonly_card_tried
+    std::string t2 = WlanContentMarkTried(WlanContentMarkUnconfirmed(kForm, WLAN_UNCONFIRMED_SETUP, ""));
+    bool found = true;
+    WlanContentValue(t2, WLAN_KEY_READONLY_TRIED, &found);
+    CHECK(!found);
+    CHECK_STR(WlanContentValue(t2, WLAN_KEY_UNCONFIRMED), WLAN_UNCONFIRMED_SETUP_TRIED);
 }
 
 static void test_decide(void)
@@ -170,8 +201,13 @@ static void test_scenario(void)
     std::string flash = WlanContentMarkUnconfirmed(kForm, WLAN_UNCONFIRMED_SETUP, "");
     CHECK(WlanContentUnconfirmed(flash));
 
-    // 2. A stock card with a wlan.ini is put in: it replaces them once
-    CHECK(WlanReadOnlyImportAllowed(true, WlanContentUnconfirmed(flash), WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard));
+    // 2. A stock card with a wlan.ini is put in before they had their try: it does not replace them yet
+    CHECK(!WlanReadOnlyImportAllowed(true, WlanContentUnconfirmed(flash), WlanContentValue(flash, WLAN_KEY_UNCONFIRMED),
+                                     WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard));
+    // ... they get no IP within the limit: marked as tried, and from the next boot on the card replaces them once
+    flash = WlanContentMarkTried(flash);
+    CHECK(WlanReadOnlyImportAllowed(true, WlanContentUnconfirmed(flash), WlanContentValue(flash, WLAN_KEY_UNCONFIRMED),
+                                    WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard));
     flash = WlanContentMarkUnconfirmed(card, WLAN_UNCONFIRMED_CARD, hCard);
     CHECK(WlanContentUnconfirmed(flash));
 
@@ -180,15 +216,23 @@ static void test_scenario(void)
     flash = WlanContentMarkUnconfirmed(kForm, WLAN_UNCONFIRMED_SETUP, tried);
     CHECK_STR(WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard);
     // ... so the same card (still in the slot) does not overwrite them at the next boot
-    CHECK(!WlanReadOnlyImportAllowed(true, WlanContentUnconfirmed(flash), WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard));
-    // ... but another card file would
-    CHECK(WlanReadOnlyImportAllowed(true, true, WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), WlanContentHash(card + "\n")));
+    CHECK(!WlanReadOnlyImportAllowed(true, WlanContentUnconfirmed(flash), WlanContentValue(flash, WLAN_KEY_UNCONFIRMED),
+                                     WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard));
+    // ... another card file neither, until the new form settings had their try
+    const std::string hOther = WlanContentHash(card + "\n");
+    CHECK(!WlanReadOnlyImportAllowed(true, true, WlanContentValue(flash, WLAN_KEY_UNCONFIRMED),
+                                     WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hOther));
+    std::string triedFlash = WlanContentMarkTried(flash);
+    CHECK(WlanReadOnlyImportAllowed(true, true, WlanContentValue(triedFlash, WLAN_KEY_UNCONFIRMED),
+                                    WlanContentValue(triedFlash, WLAN_KEY_READONLY_TRIED), hOther));
+    CHECK(!WlanReadOnlyImportAllowed(true, true, WlanContentValue(triedFlash, WLAN_KEY_UNCONFIRMED),
+                                     WlanContentValue(triedFlash, WLAN_KEY_READONLY_TRIED), hCard));
 
     // 4. They get an IP: confirmed, and no read-only file replaces them any more
     flash = WlanContentStripMarkers(flash);
     CHECK_STR(flash, kForm);
     CHECK(!WlanContentUnconfirmed(flash));
-    CHECK(!WlanReadOnlyImportAllowed(true, false, WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard));
+    CHECK(!WlanReadOnlyImportAllowed(true, false, "", WlanContentValue(flash, WLAN_KEY_READONLY_TRIED), hCard));
     CHECK(WlanUnconfirmedDecide(WlanContentUnconfirmed(flash), false, false, 100 * 60 * 1000, 10 * 60 * 1000) == WLAN_UNCONFIRMED_DONE);
 
     // 5. A card copy on partition 2 that carries a marker (copied from an unconfirmed flash file) is imported confirmed
@@ -203,6 +247,7 @@ int main()
     test_mark_strip();
     test_hash();
     test_readonly_import();
+    test_mark_tried();
     test_decide();
     test_scenario();
 

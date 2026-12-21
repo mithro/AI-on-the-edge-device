@@ -83,7 +83,9 @@
     #define WLAN_CARD_CONNECT_TIMEOUT_MS 30000                      // Time the SD card WiFi settings get to connect (got IP) at boot before falling back
     #define WLAN_FALLBACK_CONNECT_TIMEOUT_MS (5 * 60 * 1000)        // Fallback (or retried SD card) WiFi settings without IP for this long: switch between them again
     #define WLAN_UNCONFIRMED_AP_TIMEOUT_MS (10 * 60 * 1000)         // Unconfirmed WiFi settings in flash (setup form, read-only card copy) without IP this long after boot: setup access point again (reboot into it)
-    #define WLAN_SETUP_AP_RETRY_WINDOW_MS (10 * 60 * 1000)          // That access point reboots to try the WiFi settings again after this long without a connected client
+    #define WLAN_SETUP_AP_RETRY_WINDOW_MS (10 * 60 * 1000)          // That access point reboots to try the WiFi settings again after this long without an HTTP request to its web server
+    #define WLAN_SETUP_AP_MAX_MS (30 * 60 * 1000)                   // ... and after this long in any case (a phone that keeps polling it cannot hold the camera there)
+    #define WLAN_SETUP_AP_SAVED_REBOOT_MS (2 * 60 * 1000)           // ... and this long after the last request once its form saved new WiFi settings (to try them)
 
 
     //main
