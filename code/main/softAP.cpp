@@ -498,6 +498,10 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         written = WriteWlanSetupFile(WLAN_CONFIG_FILE, content);
     }
     else if (WlanCardCopyWritable()) {
+        // Writing work on the card (temporary file + rename): this task's card reads, part of the FatFS write,
+        // may wait up to 30 s for a busy card instead of failing the write partway (sd_partitions.h). Only for
+        // this write; the flash copy above needs no card.
+        SdLongWaitScope long_wait;
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "config_ini_handler: settings partition (flash) not mounted, writing " WLAN_CONFIG_FILE_CARD);
         written = WriteWlanSetupFile(WLAN_CONFIG_FILE_CARD, content);
     }
@@ -525,13 +529,6 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     // No writes to a missing card or one that failed the card check (see docs-fork/wifi-in-flash.md):
     // then only the settings partition (flash) takes uploads.
     bool cardUsable = WlanCardCopyWritable();   // Card partition 2 mounted, card not failed and passed the card check (no write to a dying card)
-    // /sdcard/config is the settings partition's mount point (flash): never made as a folder on the card
-    if (cardUsable) {
-        MakeDir("/sdcard/firmware");
-        // html and demo are on the read-only card partition 1 now (STORAGE_HTML_DIR); not created here.
-        // Logs are preallocated slot files (tools/sdcard), no log folder is made.
-        MakeDir(STORAGE_IMG_TMP_DIR);   // setup work files: card partition 3
-    }
     printf("Nach Start des Post Handlers\n");
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "upload_post_handlerAP");
@@ -575,9 +572,21 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    /* Writing work (folders, OTA staging into /sdcard/firmware, setup files): this task's card reads, part of
+     * the FatFS write, may wait up to 30 s for a busy card instead of failing the write partway
+     * (sd_partitions.h), as in server_file.cpp's upload_post_handler. Only after the path checks, while this
+     * upload runs; httpd's readers keep the 1.5 s limit. */
+    SdLongWaitScope long_wait;
+
+    // /sdcard/config is the settings partition's mount point (flash): never made as a folder on the card
+    if (cardUsable) {
+        MakeDir("/sdcard/firmware");
+        // html and demo are on the read-only card partition 1 now (STORAGE_HTML_DIR); not created here.
+        // Logs are preallocated slot files (tools/sdcard), no log folder is made.
+        MakeDir(STORAGE_IMG_TMP_DIR);   // setup work files: card partition 3
+    }
+
     DeleteFile(std::string(filepath));
-
-
 
     fd = fopen(filepath, "w");
     if (!fd) {

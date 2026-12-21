@@ -447,8 +447,11 @@ work out of the tasks that log:
   `task_do_Update_ZIP` / `ota_update_task()`; in the confirm task the `update.txt` check
   `ota_staged_update_needs_reboot()`), and the boot-time recovery of the card's leftover
   `wlan.ini.tmp` / `.bak` (`RecoverWlanFile()` in `read_wlanini.cpp`, through `LoadWlanConfig()`
-  in `main.cpp` and `WlanFileConfigUsable()` in `CheckStartAPMode()`, `softAP.cpp`). Without the
-  tick task the logging task's own card work keeps the 1.5 s limit (it may be httpd). The setup
+  in `main.cpp` and `WlanFileConfigUsable()` in `CheckStartAPMode()`, `softAP.cpp`), the setup
+  access point's upload handler (`upload_post_handlerAP()`, after its path checks) and its
+  `/config` handler's card `wlan.ini` write (only without the settings partition), and, without
+  the tick task, the logging task's own card work in `storage_text_append()` (it may be httpd, but
+  that work writes and so waits up to 30 s anyway; the scope ends with the append). The setup
   access point's page (`SendHTTPResponse()`, httpd) calls `WlanFileConfigUsable()` unscoped, so
   its reads keep 1.5 s. FatFS's own volume lock (`CONFIG_FATFS_TIMEOUT_MS`, 10 s) still makes a
   FatFS call on partition 2 or 3 wait while another task's FatFS call on that volume runs.
@@ -468,7 +471,10 @@ brownout reset the next boot takes a valid copy and, once the clock is set, writ
 and the recovered lines into today's message log before anything else. The RTC copy stays valid
 until that replay is done (the RTC mirror is not updated while recovered lines wait), so further
 resets before the clock is set, crashes or planned reboots, replay it at the next boot; then the
-copy is dropped and the mirror takes this run's RAM text (with the replayed lines) at once. A
+copy is dropped and the mirror takes this run's RAM text (with the replayed lines) at once.
+Trade-off: while recovered lines wait (from boot until their replay after the time sync, longer
+if a busy or failing card keeps the replay waiting) the mirror covers none of this run's unflushed
+lines, so a reset then keeps the older run's lines but loses this run's. A
 reset in the middle of the replay may write some recovered lines twice but loses none. Before the replay it compares
 the copy with the card at the same day and position: lines already there (a reset between a
 block write and the RTC update) are skipped. A copy that does not start at a line start (a block

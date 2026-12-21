@@ -1229,7 +1229,11 @@ bool storage_text_append(const char *kind, const char *line, size_t len)
         return queue_push(kind, line, len, true, t_in);   // written with the first lines after sync
     }
     if (!s_tick_running) {
-        // Fallback without the tick task: the logging task does the card work itself.
+        // Fallback without the tick task: the logging task does the card work itself. That work
+        // writes (writes wait up to 30 s anyway), so its reads, part of those writes, take the
+        // long wait too (SdLongWaitScope): a busy card must not fail a block write partway. The
+        // caller may be httpd; the scope ends with this append, so its own reads keep 1.5 s.
+        SdLongWaitScope long_wait;
         Lock lock(LOCK_IO_TICKS);
         if (!lock.ok()) {
             return queue_push(kind, line, len, false, t_in);   // fed in by the next append
