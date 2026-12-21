@@ -21,7 +21,9 @@ protected:
 	const char* logTag;
 	const char* imagesKind;   // storage image kind: "roi" or "raw"
 
-	// Save one image of this round (JPEG encoded in PSRAM) to the image ring. name and the
+	// Save one image of this round to the image ring. The JPEG is encoded into a PSRAM buffer
+	// kept per kind (see ClassFlowImage.cpp); a JPEG larger than a slot is skipped, logged and
+	// counted (storage_image_note_too_big). name and the
 	// result give the upstream file name "<result>_<name>_<time>.jpg"; the index line carries
 	// "<folder label>/<file name>". Skipped when saving is off, time is empty (single step
 	// from the setup pages) or the card has no image partition.

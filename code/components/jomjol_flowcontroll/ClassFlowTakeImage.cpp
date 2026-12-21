@@ -15,8 +15,6 @@
 #include "esp_log.h"
 #include "../../include/defines.h"
 #include "psram.h"
-#include "img_tmp.h"
-#include "storage_paths.h"
 
 #include <time.h>
 
@@ -24,17 +22,6 @@
 // #define WIFITURNOFF
 
 static const char *TAG = "TAKEIMAGE";
-
-esp_err_t ClassFlowTakeImage::camera_capture(void)
-{
-    string nm = namerawimage;
-    storage_img_tmp_ensure_dir();
-    Camera.CaptureToFile(nm);
-    time(&TimeImageTaken);
-    localtime(&TimeImageTaken);
-
-    return ESP_OK;
-}
 
 void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
 {
@@ -49,11 +36,9 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
     time(&TimeImageTaken);
     localtime(&TimeImageTaken);
 
-    if (CCstatus.SaveAllFiles)
-    {
-        storage_img_tmp_ensure_dir();
-        rawImage->SaveToFile(namerawimage);
-    }
+    // SaveAllFiles no longer writes raw.jpg to the card: every round here is an automatic one
+    // (single steps from the setup pages do not run this step), and /img_tmp/raw.jpg is served
+    // from the camera, not from a file (STORAGE_DESIGN.md "img_tmp").
 }
 
 void ClassFlowTakeImage::SetInitialParameter(void)
@@ -61,7 +46,6 @@ void ClassFlowTakeImage::SetInitialParameter(void)
     TimeImageTaken = 0;
     rawImage = NULL;
     disabled = false;
-    namerawimage = STORAGE_IMG_TMP_DIR "/raw.jpg";   // written only with SaveAllFiles
 }
 
 // auslesen der Kameraeinstellungen aus der config.ini
