@@ -202,13 +202,17 @@ void ClassLogFile::WriteToFile(esp_log_level_t level, std::string tag, std::stri
     // failing card can block the caller (e.g. the single httpd task) for seconds. The syslog RAM ring
     // and remote syslog above still get the line.
     if (!cardWritesAllowed()) {
+        storage_service_discard_pending(); // card unusable: free lines queued before storage init
         return;
     }
 
     // fork (jomjol_storage): appended to today's preallocated "message" slot on card partition 2
-    // (RAM block, written in whole blocks, flushed every 60 s). No FatFS file is opened. With no
-    // card, a failed card or the clock not set yet the line is dropped there (and counted); the
-    // syslog RAM ring above still has it.
+    // (RAM block, written in whole blocks, flushed every 60 s). No FatFS file is opened and this
+    // task never waits for card I/O: a line that cannot go into the RAM block at once (clock not
+    // set yet, before storage init, card busy, day not opened yet) waits in an 8 KiB RAM queue
+    // and is written by the storage tick task. Lines logged before the time sync keep their
+    // uptime marker and 1970 time and are written right before the first lines after the sync.
+    // With no card or a failed card the line is not stored; the syslog RAM ring above has it.
     storage_text_append(LOG_KIND_MESSAGE, fullmessage.c_str(), fullmessage.size());
 }
 

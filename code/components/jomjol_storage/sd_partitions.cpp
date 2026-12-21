@@ -51,7 +51,9 @@ part_state_t s_parts[STORAGE_PART_COUNT];
 uint8_t s_pdrv_part[FF_VOLUMES];     // pdrv -> storage_part_t, 0xFF = not ours
 SemaphoreHandle_t s_card_mutex = nullptr;
 StaticSemaphore_t s_card_mutex_buf;
-uint8_t *s_bounce = nullptr;         // internal DMA buffer for PSRAM / unaligned buffers
+// Internal DMA buffer (4 KiB) for PSRAM, flash (const) and unaligned buffers: the writers keep
+// their blocks in PSRAM (storage_alloc.h) and clear from a const zero block in flash.
+uint8_t *s_bounce = nullptr;
 
 // Runtime card failure. A card that stops answering makes every sdmmc command run its full
 // timeout while holding s_card_mutex, which would stall the web server and the flow on each
@@ -67,12 +69,19 @@ bool part_ok(storage_part_t part)
     return (unsigned)part < (unsigned)STORAGE_PART_COUNT;
 }
 
+// A dying card makes every command run its full timeout while holding the mutex; without a
+// limit here the web server (FatFS readers) and the status page would wait behind it until
+// k_fail_limit errors latch s_card_failed. A take that times out fails the access with
+// ESP_ERR_TIMEOUT and is not counted as a card error (the card did not answer badly, it was
+// busy).
+constexpr TickType_t k_lock_ticks = pdMS_TO_TICKS(1500);
+
 bool lock_card()
 {
     if (!s_card_mutex) {
         return false;
     }
-    return xSemaphoreTake(s_card_mutex, portMAX_DELAY) == pdTRUE;
+    return xSemaphoreTake(s_card_mutex, k_lock_ticks) == pdTRUE;
 }
 
 void unlock_card()
@@ -112,7 +121,7 @@ esp_err_t card_io(bool write, uint32_t abs_lba, void *buf, uint32_t count)
         return ESP_ERR_INVALID_STATE;
     }
     if (!lock_card()) {
-        return ESP_ERR_INVALID_STATE;
+        return s_card_mutex ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;   // not counted
     }
     if (s_card_failed) {   // another task gave up while we waited for the mutex
         unlock_card();
@@ -554,7 +563,7 @@ esp_err_t sd_partitions_card_status(void)
         return ESP_ERR_INVALID_STATE;
     }
     if (!lock_card()) {
-        return ESP_ERR_INVALID_STATE;
+        return s_card_mutex ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;   // busy: not counted
     }
     esp_err_t err = s_card_failed ? ESP_ERR_INVALID_STATE : sdmmc_get_status(s_card);
     if (err != ESP_ERR_INVALID_STATE) {

@@ -1621,7 +1621,23 @@ static long test_header_day(const uint8_t *p)
     return PreallocTextLog::day_number(local_time(y, m, d, 12, 0));
 }
 
-static void test_multiday_random_crashes()
+struct VecStager : PreallocTextLog::LineStager {
+    std::vector<std::string> lines;
+    size_t room = 1000;
+    bool pending() override { return !lines.empty(); }
+    bool stage(const char *line, size_t len) override
+    {
+        if (lines.size() >= room) {
+            return false;
+        }
+        lines.push_back(std::string(line, len));
+        return true;
+    }
+};
+
+// deferred: the storage_service way (set_stager(), append_now(), open_step() with a small
+// random clear budget, lines fed back after each step), so power cuts also hit budgeted clears.
+static void run_multiday_random_crashes(bool deferred)
 {
     // Many days over few slots (each slot is reused many times), with flushes, ticks (some days
     // none, so the day change clears synchronously), orderly reboots, power cuts at random
@@ -1659,10 +1675,44 @@ static void test_multiday_random_crashes()
     std::set<long> holey;
     long epoch = 0;
     PreallocTextOptions o = opts(0, 8, 4 * 3600);
+    VecStager stager;
     auto make = [&]() {
         PreallocTextLog *l = new PreallocTextLog(&f.res, DIR_, "message", S, 4096, 60);
         l->set_options(o);
+        stager.lines.clear();   // staged lines are RAM: lost with a reboot or power cut
+        if (deferred) {
+            l->set_stager(&stager);
+        }
         return l;
+    };
+    unsigned budgeted_opens = 0;
+    auto record = [&](PreallocTextLog *l, const std::string &line) {
+        std::vector<Epoch> &ep = model[l->current_day()];
+        if (ep.empty() || ep.back().id != epoch) {
+            ep.push_back(Epoch{epoch, {}});
+        }
+        ep.back().lines.push_back(line);
+    };
+    // Feed staged lines back as the tick task does (at the current time).
+    auto feed = [&](PreallocTextLog *l, time_t now) {
+        while (!stager.lines.empty() && !f.dev.dead) {
+            const std::string line = stager.lines.front();
+            PreallocTextLog::AppendStatus st = l->append_now(now, line.data(), line.size());
+            if (st == PreallocTextLog::APPEND_NEED_OPEN) {
+                PreallocTextLog::OpenStatus os = l->open_step(now, 1 + next() % 64);
+                if (os == PreallocTextLog::OPEN_BUSY) {
+                    budgeted_opens++;
+                    return;
+                }
+                st = os == PreallocTextLog::OPEN_READY ? l->append_now(now, line.data(), line.size())
+                                                       : PreallocTextLog::APPEND_DROPPED;
+            }
+            if (st == PreallocTextLog::APPEND_OK) {
+                CHECK_EQ(l->current_day(), PreallocTextLog::day_number(now));
+                record(l, line);
+            }
+            stager.lines.erase(stager.lines.begin());
+        }
     };
     PreallocTextLog *log = make();
     unsigned crashes = 0, clear_crashes = 0, torn_zero = 0, holes = 0, reboots = 0;
@@ -1755,13 +1805,13 @@ static void test_multiday_random_crashes()
             long w0 = f.dev.write_calls;
             uint32_t c0 = f.dev.clear_sector_writes;
             long before_day = log->current_day();
-            if (log->append(t, l)) {
+            size_t staged = stager.lines.size();
+            if (log->append(t, l) && stager.lines.size() == staged) {
                 CHECK_EQ(log->current_day(), d);
-                std::vector<Epoch> &ep = model[d];
-                if (ep.empty() || ep.back().id != epoch) {
-                    ep.push_back(Epoch{epoch, {}});
-                }
-                ep.back().lines.push_back(l);
+                record(log, l);
+            }
+            if (deferred) {
+                feed(log, t);
             }
             if (before_day != d && f.dev.clear_sector_writes > c0 && f.dev.write_calls > w0) {
                 sync_clears++;
@@ -1769,6 +1819,9 @@ static void test_multiday_random_crashes()
         } else if (op < 85) {
             if (ticks_today) {
                 log->tick(t);
+            }
+            if (deferred) {
+                feed(log, t);
             }
         } else if (op < 90) {
             log->flush();
@@ -1883,15 +1936,25 @@ static void test_multiday_random_crashes()
     CHECK(f.guards_intact());
     CHECK(crashes > 50);
     CHECK(clear_crashes > 0);
-    CHECK(sync_clears > 0);
+    CHECK(deferred ? budgeted_opens > 0 : sync_clears > 0);
     CHECK(f.dev.clear_sector_writes > 0);
     CHECK(verified_days > 100);
-    printf("  multiday: %ld days, %u reboots, %u power cuts (%u inside a clear, %u tore text), "
-           "%u holes, %u sync clears, %u cleared sectors, %u garbage rewrites, %u days / %u "
-           "lines verified\n",
+    printf("  multiday%s: %ld days, %u reboots, %u power cuts (%u inside a clear, %u tore text), "
+           "%u holes, %u sync clears, %u budgeted open steps, %u cleared sectors, %u garbage "
+           "rewrites, %u days / %u lines verified\n", deferred ? " (deferred)" : "",
            now_day - PreallocTextLog::day_number(local_time(2026, 11, 1, 0, 30)) + 1, reboots,
-           crashes, clear_crashes, torn_zero, holes, sync_clears, f.dev.clear_sector_writes,
-           f.dev.garbage_rewrites, verified_days, lines_ok);
+           crashes, clear_crashes, torn_zero, holes, sync_clears, budgeted_opens,
+           f.dev.clear_sector_writes, f.dev.garbage_rewrites, verified_days, lines_ok);
+}
+
+static void test_multiday_random_crashes()
+{
+    run_multiday_random_crashes(false);
+}
+
+static void test_multiday_random_crashes_deferred()
+{
+    run_multiday_random_crashes(true);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1963,6 +2026,262 @@ static void test_manifest()
     CHECK(err.empty());
 }
 
+// ---- round 2 (r2-A) ------------------------------------------------------------------------
+
+static unsigned slot_of(long day, unsigned n)
+{
+    return (unsigned)(((day % (long)n) + (long)n) % (long)n);
+}
+
+static void test_deferred_open()
+{
+    // The stager gets every line that needs a scan/open/clear; open_step() clears with a budget.
+    TextFixture f(4, 256);
+    time_t t0 = local_time(2026, 12, 21, 23, 0);
+    long d0 = PreallocTextLog::day_number(t0);
+    {
+        PreallocTextLog seed(&f.res, DIR_, "message", 4);
+        PreallocTextOptions o;
+        o.jump_confirm_seconds = 0;
+        seed.set_options(o);
+        time_t old = local_time(2026, 12, 18, 12, 0);   // slot of the 22nd
+        for (int i = 0; i < 1500; i++) {
+            seed.append(old, make_line((unsigned)i));
+        }
+        seed.append(t0 - 60, "today");
+        seed.flush();
+    }
+    PreallocTextLog log(&f.res, DIR_, "message", 4);
+    VecStager st;
+    log.set_stager(&st);
+    long r = f.dev.read_calls, w = f.dev.write_calls, rc = f.res.calls;
+    CHECK(log.append(t0, "a"));
+    CHECK_EQ(st.lines.size(), (size_t)1);
+    CHECK(log.append(t0, "b"));   // pending lines keep the order
+    CHECK_EQ(st.lines.size(), (size_t)2);
+    CHECK_EQ(f.dev.read_calls, r);
+    CHECK_EQ(f.dev.write_calls, w);
+    CHECK_EQ(f.res.calls, rc);
+    CHECK_EQ(log.append_now(t0, "a", 1), PreallocTextLog::APPEND_NEED_OPEN);
+    CHECK_EQ(log.open_step(t0, 64), PreallocTextLog::OPEN_READY);   // today is in use: no clear
+    CHECK_EQ(log.current_day(), d0);
+    for (auto &l : st.lines) {
+        CHECK_EQ(log.append_now(t0, l.data(), l.size()), PreallocTextLog::APPEND_OK);
+    }
+    st.lines.clear();
+    CHECK(log.append(t0 + 1, "c"));   // RAM only now
+    CHECK(st.lines.empty());
+    // Day change onto the old, never pre-cleared slot: bounded steps.
+    time_t t1 = local_time(2026, 12, 22, 0, 0, 10);
+    unsigned s1 = slot_of(d0 + 1, 4);
+    f.dev.clear_ranges.push_back(std::make_pair(f.lba(s1), f.lba(s1) + 256));
+    CHECK(log.append(t1, "next day"));
+    CHECK_EQ(st.lines.size(), (size_t)1);
+    int steps = 0;
+    PreallocTextLog::OpenStatus os;
+    do {
+        long before = f.dev.write_calls;
+        os = log.open_step(t1, 64);
+        CHECK(f.dev.write_calls - before <= 64 / 8 + 2);
+        steps++;
+    } while (os == PreallocTextLog::OPEN_BUSY && steps < 1000);
+    CHECK_EQ(os, PreallocTextLog::OPEN_READY);
+    CHECK(steps > 3);
+    CHECK_EQ(log.current_day(), d0 + 1);
+    CHECK_EQ(log.append_now(t1, "next day", 8), PreallocTextLog::APPEND_OK);
+    // Midnight grace: a line twelve seconds before the open day goes into it.
+    CHECK_EQ(log.append_now(t1 - 12, "late", 4), PreallocTextLog::APPEND_OK);
+    CHECK_EQ(log.current_day(), d0 + 1);
+    // ...but not one from an hour before midnight (that needs yesterday's slot).
+    CHECK_EQ(log.append_now(t1 - 3600, "old", 3), PreallocTextLog::APPEND_NEED_OPEN);
+    CHECK(log.flush());
+    std::string today = f.slot_text(slot_of(d0 + 1, 4));
+    CHECK(today.find("next day\nlate\n") != std::string::npos);
+    CHECK(today.find("line 0") == std::string::npos);
+    std::string yday = f.slot_text(slot_of(d0, 4));
+    CHECK(yday.find("today\na\nb\nc\n") != std::string::npos);
+    CHECK_EQ(f.dev.violations, 0u);
+    // Unflushed view (RTC mirror) and dirty().
+    long day = 0;
+    uint64_t pos = 0;
+    const uint8_t *p = nullptr;
+    size_t n = 1;
+    CHECK(!log.dirty());
+    CHECK(log.unflushed(&day, &pos, &p, &n));
+    CHECK_EQ(n, (size_t)0);
+    CHECK_EQ(log.append_now(t1 + 5, "zz", 2), PreallocTextLog::APPEND_OK);
+    CHECK(log.dirty());
+    CHECK(log.unflushed(&day, &pos, &p, &n));
+    CHECK_EQ(day, d0 + 1);
+    CHECK_EQ(std::string((const char *)p, n), std::string("zz\n"));
+    // A full stager drops (counted).
+    uint32_t dropped = log.dropped();
+    st.room = 0;
+    CHECK(!log.append(t1 - 3600, "nowhere"));
+    CHECK_EQ(log.dropped(), dropped + 1);
+}
+
+static void test_live_read_stops_at_complete_line()
+{
+    // R7: a resume that keeps an unfinished line (hole in it) must not let a reader of the open
+    // day end with that fragment before the next append ends it with "#TRUNC".
+    TextFixture f(1, 128);
+    time_t t = local_time(2026, 12, 21, 12, 0);
+    long d = PreallocTextLog::day_number(t);
+    std::string hdr = header("2026-12-21");
+    std::string body = "line one\nline two\nunfinis";
+    uint8_t *base = &f.dev.data[(size_t)f.lba(0) * 512];
+    memcpy(base, hdr.data(), hdr.size());
+    memcpy(base + 512, body.data(), body.size());
+    base[512 + body.size()] = 0;   // hole inside the unfinished line
+    memcpy(base + 512 + body.size() + 1, "hed", 3);
+    PreallocTextLog log(&f.res, DIR_, "message", 1);
+    VecStager st;
+    log.set_stager(&st);
+    CHECK_EQ(log.open_step(t, 64), PreallocTextLog::OPEN_READY);
+    std::string all;
+    CHECK(read_all(log, d, all, 100));
+    CHECK(all.size() >= 2 && all.back() == '\n');
+    CHECK(all.find("unfinis") == std::string::npos);
+    CHECK(all.find("line two\n") != std::string::npos);
+    uint64_t end = 0;
+    CHECK_EQ(log.day_text_end(d, &end), PreallocTextLog::FIND_FOUND);
+    CHECK_EQ(end, (uint64_t)(512 + strlen("line one\nline two\n")));
+    CHECK_EQ(log.append_now(t, "next", 4), PreallocTextLog::APPEND_OK);
+    CHECK(read_all(log, d, all, 100));
+    CHECK(all.find("hed#TRUNC\nnext\n") != std::string::npos);
+    CHECK(all.back() == '\n');
+}
+
+static bool match_roi(const char *l, size_t n, void *)
+{
+    return n > 6 && memcmp(l, "1,roi,", 6) == 0;
+}
+
+static void test_chunked_reads()
+{
+    // find_last and the end searches read 16 sectors at a time.
+    TextFixture f(1, 2048);
+    time_t t = local_time(2026, 12, 21, 12, 0);
+    long d = PreallocTextLog::day_number(t);
+    {
+        PreallocTextLog log(&f.res, DIR_, "images", 1);
+        log.append(t, "1,roi,3,100,x.jpg");
+        for (int i = 0; i < 4000; i++) {
+            log.append(t, "1,raw,0,100,line-" + std::to_string(i) + std::string(150, 'x'));
+        }
+        log.flush();
+    }
+    PreallocTextLog log(&f.res, DIR_, "images", 1);
+    long r0 = f.dev.read_calls;
+    std::string out;
+    CHECK_EQ(log.find_last_status(d, match_roi, nullptr, out), PreallocTextLog::FIND_FOUND);
+    long reads = f.dev.read_calls - r0;
+    // About 1300 sectors of text: one sector per read would be more than 1300 reads.
+    CHECK(reads < 140);
+    CHECK(out == "1,roi,3,100,x.jpg");
+}
+
+static void test_image_begin_step_and_layout()
+{
+    ImageFixture f(30, 8);
+    PreallocTextLog idx(&f.text.res, "/sdcard/log/message", "images", 4);
+    time_t t0 = local_time(2026, 12, 21, 9, 0);
+    PreallocImageStore s(&f.res, "/sdcard/img", "roi", 30, 4096, &idx);
+    std::vector<uint8_t> j = fake_jpeg(1000, 3);
+    CHECK(!s.begin(t0));
+    for (int i = 0; i < 4; i++) {
+        CHECK(s.save(t0 + i, "a.jpg", j.data(), j.size()));
+    }
+    CHECK(idx.flush());
+    // A new store recovers one index day per begin_step(): the 21st has the lines.
+    PreallocImageStore s2(&f.res, "/sdcard/img", "roi", 30, 4096, &idx);
+    CHECK_EQ(s2.begin_step(t0 + 2 * 86400), PreallocImageStore::BEGIN_MORE);   // the 23rd: none
+    CHECK(!s2.started());
+    CHECK_EQ(s2.begin_step(t0 + 2 * 86400), PreallocImageStore::BEGIN_MORE);   // the 22nd: none
+    CHECK_EQ(s2.begin_step(t0 + 2 * 86400), PreallocImageStore::BEGIN_DONE);  // the 21st
+    CHECK(s2.started());
+    CHECK_EQ(s2.next_slot(), 4u);
+    // Layout: probe, then computed extents only inside the verified window.
+    PreallocImageStore::Layout l;
+    CHECK(s2.probe_layout(l));
+    CHECK_EQ(l.stride, 8u);
+    CHECK_EQ(l.first_lba, 1u);
+    s2.set_layout(l);
+    Extent e;
+    CHECK(!s2.slot_extent(4, e));   // nothing verified yet
+    uint32_t first = 0, count = 0;
+    CHECK(s2.verify_range(l, first, count, 10));
+    CHECK_EQ(first, 4u);
+    CHECK_EQ(count, 10u);
+    CHECK(s2.probe_range(l, first, count));
+    s2.verify_done(l, first, count, true);
+    CHECK(s2.slot_extent(4, e) && e.first_lba == f.lba(4) && e.sector_count == 8);
+    CHECK(s2.slot_extent(13, e) && e.first_lba == f.lba(13));
+    CHECK(!s2.slot_extent(14, e));
+    CHECK(!s2.slot_extent(3, e));
+    // Save through the steps with the computed extent: no resolve.
+    long rc = f.res.calls;
+    uint32_t slot = 0;
+    time_t t2 = t0 + 2 * 86400;
+    CHECK(s2.reserve(t2, j.data(), j.size(), &slot));
+    CHECK_EQ(slot, 4u);
+    CHECK(s2.slot_extent(slot, e));
+    CHECK(s2.write_reserved(t2, slot, e, "b.jpg", j.data(), j.size()));
+    CHECK_EQ(f.res.calls, rc);
+    std::vector<uint8_t> back(j.size());
+    CHECK(s2.read_extent(slot, e, j.size(), back.data(), back.size(), (long long)t2));
+    CHECK(back == j);
+    // Wrapping window.
+    while (s2.verify_range(l, first, count, 10)) {
+        s2.verify_done(l, first, count, s2.probe_range(l, first, count));
+    }
+    CHECK_EQ(s2.layout_verified(), 30u);
+    CHECK(s2.slot_extent(3, e) && e.first_lba == f.lba(3));
+    // A failed write drops the layout (probed again by the caller).
+    f.img.fail_write_at = f.img.write_calls + 1;
+    CHECK(s2.reserve(t2, j.data(), j.size(), &slot));
+    CHECK(s2.slot_extent(slot, e));
+    CHECK(!s2.write_reserved(t2, slot, e, "c.jpg", j.data(), j.size()));
+    CHECK(!s2.layout_known());
+    CHECK(!s2.layout_failed());
+    // A misplaced slot: the sample probe fails (middle slot), or the lazy check marks it.
+    f.res.add("/sdcard/img/roi/000/000015.jpg", &f.img, f.lba(29) + 1, 8);
+    CHECK(!s2.probe_layout(l));
+    f.res.add("/sdcard/img/roi/000/000015.jpg", &f.img, f.lba(15), 8);
+    f.res.add("/sdcard/img/roi/000/000020.jpg", &f.img, f.lba(29) + 1, 8);
+    CHECK(s2.probe_layout(l));
+    s2.set_layout(l);
+    bool bad = false;
+    while (s2.verify_range(l, first, count, 7)) {
+        bool ok = s2.probe_range(l, first, count);
+        bad = bad || !ok;
+        s2.verify_done(l, first, count, ok);
+    }
+    CHECK(bad);
+    CHECK(s2.layout_failed());
+    CHECK(!s2.slot_extent(20, e));
+    s2.set_layout(l);   // refused once a mismatch was seen
+    CHECK(!s2.layout_known());
+}
+
+static void test_manifest_default_ext()
+{
+    std::vector<ManifestEntry> m;
+    std::string err;
+    CHECK(parse_manifest("kind=data dir=log/data slots=32 bytes=1048576", m, &err, "txt"));
+    CHECK(m.size() == 1 && m[0].ext == "txt");
+    CHECK(!parse_manifest("kind=data dir=log/data slots=401 bytes=1048576", m, &err, "txt"));
+    CHECK(!parse_manifest("kind=data dir=log/data slots=1 bytes=512", m, &err, "txt"));
+    CHECK(parse_manifest("kind=roi dir=roi slots=65536 bytes=16384", m, &err, "jpg"));
+    CHECK(m.size() == 1 && m[0].ext == "jpg");
+    CHECK(!parse_manifest("kind=roi dir=roi slots=1 bytes=16777216", m, &err, "jpg"));
+    // An explicit ext wins (the service then ignores the line in the wrong manifest).
+    CHECK(parse_manifest("kind=roi dir=roi slots=1 bytes=16384 ext=jpg", m, &err, "txt"));
+    CHECK(m.size() == 1 && m[0].ext == "jpg");
+    CHECK(!parse_manifest("kind=a dir=a slots=1 bytes=4096", m, &err, "png"));
+}
+
 int main()
 {
     setenv("TZ", "ACST-9:30ACDT,M10.1.0,M4.1.0/3", 1);   // Adelaide, +10:30 in December
@@ -2003,6 +2322,12 @@ int main()
         {"concurrent_try_lock", test_concurrent_try_lock},
         {"multiday_random_crashes", test_multiday_random_crashes},
         {"manifest", test_manifest},
+        {"multiday_random_crashes_deferred", test_multiday_random_crashes_deferred},
+        {"deferred_open", test_deferred_open},
+        {"live_read_stops_at_complete_line", test_live_read_stops_at_complete_line},
+        {"chunked_reads", test_chunked_reads},
+        {"image_begin_step_and_layout", test_image_begin_step_and_layout},
+        {"manifest_default_ext", test_manifest_default_ext},
     };
     for (auto &t : tests) {
         int before = g_failures;

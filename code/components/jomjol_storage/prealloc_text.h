@@ -25,6 +25,20 @@
 //   once per day, never rewritten). Readers that match "...kind=<kind>\s*$" are unaffected.
 // - Card holes (zeroed sectors inside the text) are tolerated: the end search looks past them and
 //   nothing after them is overwritten.
+// - Round 2 (r2-A): deferred opening for the device. set_stager() makes append() never scan,
+//   resolve, open or clear: a line that needs any of that (or that arrives while earlier lines
+//   are still staged) goes to the LineStager, and the storage tick task feeds staged lines back
+//   with append_now() after open_step() has opened the day a bounded number of sectors at a
+//   time. Without a stager append() keeps the old synchronous behaviour (host tests, tools).
+// - A line whose day is the day before the open day, and that is at most MIDNIGHT_GRACE_SECONDS
+//   before the open day's midnight, goes into the open day (a clock a second behind, or a line
+//   that waited for the lock across midnight, no longer reopens yesterday's slot).
+// - Reads go through 16-sector chunks (end searches, find_last backwards); buffers are PSRAM
+//   (storage_alloc.h); the zero source for clearing is const (flash).
+// - read_day_chunk()/day_text_end() of the open day stop after the last complete line while an
+//   unfinished line found at resume is still open (it gets "#TRUNC" with the next append).
+// - unflushed() and dirty() let the service mirror RAM-only text (RTC memory, see
+//   STORAGE_DESIGN.md "Crash recovery").
 //
 // Thread-safety: callers must serialize all calls on one object with one external mutex. When
 // the object is also the index of a PreallocImageStore, the SAME mutex must also guard every
@@ -69,6 +83,35 @@ public:
 
     void set_options(const PreallocTextOptions &opts);
 
+    // ---- Deferred opening (storage_service) ----
+    static constexpr unsigned MIDNIGHT_GRACE_SECONDS = 120;
+    class LineStager {
+    public:
+        virtual ~LineStager() {}
+        // True while lines of this log are staged and not yet fed back (keeps their order).
+        virtual bool pending() = 0;
+        // Keep a line for later; false if there is no room (the line is then counted as dropped).
+        virtual bool stage(const char *line, size_t len) = 0;
+    };
+    // Non-null: deferred mode (see the top of this file). The stager must outlive the log.
+    void set_stager(LineStager *stager);
+    enum AppendStatus { APPEND_OK, APPEND_DROPPED, APPEND_NEED_OPEN };
+    // Append without opening, scanning, resolving or clearing anything: only RAM work and, when
+    // a block fills, one block write into the day that is already open. APPEND_NEED_OPEN: the
+    // line's day is not open (or the open slot must be re-checked after an error): call
+    // open_step() and try again. Never stages.
+    AppendStatus append_now(time_t now, const char *line, size_t len);
+    enum OpenStatus { OPEN_READY, OPEN_BUSY, OPEN_FAILED };
+    // Make the day a line at `now` goes to ready for append_now(): first-time scan of the slot
+    // headers, re-check after an error, flush of the previous day, opening, and clearing an
+    // expired slot at most clear_budget sectors per call (OPEN_BUSY: call again).
+    // OPEN_FAILED: card error / back-off or clock not set (drop the line).
+    OpenStatus open_step(time_t now, uint32_t clear_budget);
+    // RAM text of the open day that is not on the card yet: day, byte position in the slot and
+    // bytes. False when nothing is open. The pointer is valid until the next call on this log.
+    bool unflushed(long *day, uint64_t *pos, const uint8_t **data, size_t *len) const;
+    bool dirty() const;        // RAM lines not yet written
+
     // Append one line (a '\n' is added if missing; embedded '\0' and '\n' become spaces).
     // Switches slot on day change. Lines with a clock before 2020-01-01 (time not set yet)
     // are refused and counted as dropped.
@@ -109,6 +152,7 @@ public:
     // FIND_NONE: no such line, or the slot holds another day / cannot be resolved.
     // FIND_ERROR: a read failed or the object is busy.
     FindResult find_last_status(long day, LineMatch match, void *ctx, std::string &out);
+    // Chunked backward search (16 sectors per read) is used by both.
     bool find_last(long day, LineMatch match, void *ctx, std::string &out);
 
     // End of a day's text: the byte position in the slot just after its last complete line
