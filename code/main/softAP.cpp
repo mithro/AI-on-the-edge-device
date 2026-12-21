@@ -728,6 +728,13 @@ httpd_handle_t start_webserverAP(void)
  * Either way (also the access point for no usable WiFi settings at all, which has no time limit otherwise), once its form
  * saved new WiFi settings, it reboots to try them WLAN_SETUP_AP_SAVED_REBOOT_MS after the last request (or at the cap of
  * the one for unconfirmed settings, if that comes first). */
+/* Out of line: its string temporaries must not stay in CheckStartAPMode's frame (main task, never returns with the AP) */
+__attribute__((noinline)) static void LogMainTaskStack(void)
+{
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Main task stack: " + std::to_string(uxTaskGetStackHighWaterMark(NULL)) + " of " +
+                                           std::to_string(CONFIG_ESP_MAIN_TASK_STACK_SIZE) + " bytes never used");
+}
+
 void CheckStartAPMode()
 {
     // The setup page never offers the upstream "upload sd-card content" step (see SendHTTPResponse)
@@ -776,8 +783,13 @@ void CheckStartAPMode()
         start_webserverAP();
         const uint32_t startSec = (uint32_t)(esp_timer_get_time() / 1000000);
         lastRequestSec = startSec;
+        bool stackLogged = false;
         while(1) { // wait until reboot within task_do_Update_ZIP
             vTaskDelay(1000 / portTICK_PERIOD_MS);
+            if (!stackLogged) {     // Main task stack headroom with the access point up (this loop never returns), for the bench
+                stackLogged = true;
+                LogMainTaskStack();
+            }
             const uint32_t lastSec = lastRequestSec.load();     // Before the time: a request in between cannot make it later than nowSec
             const uint32_t nowSec = (uint32_t)(esp_timer_get_time() / 1000000);
             const uint32_t idleSec = nowSec - lastSec;

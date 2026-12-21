@@ -365,7 +365,7 @@ static void task_MQTTNoFlow(void *pvParameter)
 
         if (publishNoFlowState() && !stackLogged) {
             stackLogged = true;
-            LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "task_MQTTNoFlow: lowest free stack " +
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "task_MQTTNoFlow: lowest free stack " +
                     std::to_string(uxTaskGetStackHighWaterMark(NULL)) + " of " + std::to_string(MQTT_NO_FLOW_TASK_STACK_SIZE) + " bytes");
         }
     }

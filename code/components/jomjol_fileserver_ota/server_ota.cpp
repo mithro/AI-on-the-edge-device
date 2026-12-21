@@ -733,6 +733,9 @@ static void task_ota_confirm(void *pvParameter)
         vTaskDelay(pdMS_TO_TICKS(OTA_ROLLBACK_POLL_MS));
     }
 
+    // Once, the work done: stack headroom for the bench (bytes never used)
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Confirm task stack: " + std::to_string(uxTaskGetStackHighWaterMark(NULL)) + " of " +
+                                           std::to_string(OTA_ROLLBACK_TASK_STACK_SIZE) + " bytes never used");
     vTaskDelete(NULL);
 }
 

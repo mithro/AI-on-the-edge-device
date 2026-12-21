@@ -7,6 +7,7 @@
 #include <sstream>
 #include <iostream>
 #include <algorithm>
+#include <memory>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -758,7 +759,8 @@ static std::string wifi_source_name(WlanConfigSource source)
 static bool wifi_get_fallback(WlanConfigSource from, const struct wlan_config &active, bool requireDifferent,
 							  struct wlan_config &fallback, WlanConfigSource &fallbackSource)
 {
-	struct wlan_config cfg;	// Defaults (DHCP)
+	auto cfgHeap = std::make_unique<struct wlan_config>();	// Defaults (DHCP). Heap: runs on the main task (wifi_init_sta)
+	struct wlan_config &cfg = *cfgHeap;
 
 	if ((from == WLAN_CONFIG_SOURCE_CARD) && FileExists(WLAN_CONFIG_FILE) && (LoadWlanFromFile(WLAN_CONFIG_FILE, cfg) == 0)) {
 		fallbackSource = WLAN_CONFIG_SOURCE_FLASH;
@@ -944,6 +946,16 @@ void WlanSetUnconfirmedTimeoutHandler(void (*handler)(void))
 }
 
 
+#define WLAN_TASK_STACK_SIZE	(6 * 1024)	// task_wlan_unconfirmed, task_wlan_card_import
+
+/* Once, when the task's work is done: stack headroom for the bench (bytes never used) */
+__attribute__((noinline)) static void wlan_log_task_stack(const char *task)
+{
+	LogFile.WriteToFile(ESP_LOG_INFO, TAG, std::string(task) + " task stack: " + std::to_string(uxTaskGetStackHighWaterMark(NULL)) +
+										   " of " + std::to_string(WLAN_TASK_STACK_SIZE) + " bytes never used");
+}
+
+
 /* Runs while the flash copy holds unconfirmed WiFi settings (setup access point form, read-only card copy; marker in the
  * file, wlan_confirm.h). Once the flash settings get an IP address, the marker is removed: from then on they are never
  * given up for the setup access point (a router outage only delays the connection). If no settings get an IP address
@@ -986,6 +998,7 @@ static void task_wlan_unconfirmed(void *pvParameter)
 		break;
 	}
 
+	wlan_log_task_stack("wlan_unconfirmed");
 	vTaskDelete(NULL);
 }
 
@@ -1027,7 +1040,8 @@ static void wifi_apply_imported_settings(void)
  * no IP either (e.g. the router boots slower than the timeout after a power cut), until one of them gets an IP. */
 static void task_wlan_card_import(void *pvParameter)
 {
-	struct wlan_config card;
+	auto cardHeap = std::make_unique<struct wlan_config>();	// The wlan_config structs on the heap, not this task's stack
+	struct wlan_config &card = *cardHeap;
 	{
 		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
 		card = wlan_config;
@@ -1040,14 +1054,16 @@ static void task_wlan_card_import(void *pvParameter)
 			break;
 
 		WlanConfigSource source = wlanConfigSource;
-		struct wlan_config active;
+		auto activeHeap = std::make_unique<struct wlan_config>();
+		struct wlan_config &active = *activeHeap;
 		{
 			std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
 			active = wlan_config;
 		}
 
 		if (source == WLAN_CONFIG_SOURCE_CARD) {
-			struct wlan_config fallback;
+			auto fallbackHeap = std::make_unique<struct wlan_config>();
+			struct wlan_config &fallback = *fallbackHeap;
 			WlanConfigSource fallbackSource;
 			if (!wifi_get_fallback(WLAN_CONFIG_SOURCE_CARD, active, true, fallback, fallbackSource)) {
 				LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD ") did not connect yet "
@@ -1083,6 +1099,7 @@ static void task_wlan_card_import(void *pvParameter)
 												", the ones on the SD card get tried again at the next boot");
 	}
 
+	wlan_log_task_stack("wlan_card_import");
 	vTaskDelete(NULL);
 }
 
@@ -1110,11 +1127,11 @@ bool WlanDriverStaConfigStored(void)
 	if (esp_wifi_init(&cfg) != ESP_OK)
 		return false;
 
-	wifi_config_t stored = { };
+	auto stored = std::make_unique<wifi_config_t>();	// Zeroed. Heap: runs on the main task (CheckStartAPMode)
 	bool isStored = (esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK) &&	// The probe must not write the mode to NVS
 					(esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK) &&
-					(esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) &&
-					(stored.sta.ssid[0] != '\0');
+					(esp_wifi_get_config(WIFI_IF_STA, stored.get()) == ESP_OK) &&
+					(stored->sta.ssid[0] != '\0');
 
 	esp_wifi_set_storage(WIFI_STORAGE_FLASH);	// Default again: wifi_init_sta() must load (and store) the settings in NVS
 	esp_wifi_deinit();
@@ -1160,10 +1177,12 @@ esp_err_t wifi_init_sta(void)
 	}
 
 	/* STA settings the WiFi driver restored from NVS (default WIFI_STORAGE_FLASH), read before esp_wifi_set_config overwrites them */
-	wifi_config_t stored = { };
-	if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK) {
-		driverStoredSSID = std::string((const char*)stored.sta.ssid, strnlen((const char*)stored.sta.ssid, sizeof(stored.sta.ssid)));
-		driverStoredPassword = std::string((const char*)stored.sta.password, strnlen((const char*)stored.sta.password, sizeof(stored.sta.password)));
+	{
+		auto stored = std::make_unique<wifi_config_t>();	// Zeroed. Heap: wifi_init_sta runs on the main task
+		if (esp_wifi_get_config(WIFI_IF_STA, stored.get()) == ESP_OK) {
+			driverStoredSSID = std::string((const char*)stored->sta.ssid, strnlen((const char*)stored->sta.ssid, sizeof(stored->sta.ssid)));
+			driverStoredPassword = std::string((const char*)stored->sta.password, strnlen((const char*)stored->sta.password, sizeof(stored->sta.password)));
+		}
 	}
 
 	if (wlanConfigSource == WLAN_CONFIG_SOURCE_NONE) {	// No usable wlan.ini
@@ -1213,7 +1232,8 @@ esp_err_t wifi_init_sta(void)
 
 	/* Give the settings to the WiFi driver. If it refuses them (e.g. ESP_ERR_WIFI_PASSWORD) or the IP settings fail, fall back
 	 * (SD card -> flash copy -> settings stored by the WiFi driver) instead of stopping the boot */
-	struct wlan_config active;
+	auto activeHeap = std::make_unique<struct wlan_config>();	// Heap: wifi_init_sta runs on the main task
+	struct wlan_config &active = *activeHeap;
 	bool reconfigure = false;
 	for (;;) {
 		WlanConfigSource source = wlanConfigSource;
@@ -1233,7 +1253,8 @@ esp_err_t wifi_init_sta(void)
 		if (retval == ESP_OK)
 			break;
 
-		struct wlan_config fallback;
+		auto fallbackHeap = std::make_unique<struct wlan_config>();
+		struct wlan_config &fallback = *fallbackHeap;
 		WlanConfigSource fallbackSource;
 		if (wifi_get_fallback(source, active, false, fallback, fallbackSource)) {
 			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings from " + wifi_source_name(source) + " not usable (error " +
@@ -1271,13 +1292,13 @@ esp_err_t wifi_init_sta(void)
     wifi_apply_hostname(active.hostname);
 
 	if (wlanConfigSource == WLAN_CONFIG_SOURCE_CARD) {	// Import into flash after a successful connection, else fall back
-		if (xTaskCreate(&task_wlan_card_import, "wlan_card_import", 6 * 1024, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+		if (xTaskCreate(&task_wlan_card_import, "wlan_card_import", WLAN_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to create task for WiFi settings import from SD card");
 		}
 	}
 
 	if (wlanFlashCopyUnconfirmed) {	// Confirm them with the first IP address, else setup access point after the time limit
-		if (xTaskCreate(&task_wlan_unconfirmed, "wlan_unconfirmed", 6 * 1024, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+		if (xTaskCreate(&task_wlan_unconfirmed, "wlan_unconfirmed", WLAN_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to create task for unconfirmed WiFi settings");
 		}
 	}

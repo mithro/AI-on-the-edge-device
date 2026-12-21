@@ -260,6 +260,7 @@ void sender_task(void *arg)
     LogRing::Cursor cur = {0, 0};  /* next record to send, valid while live */
     uint32_t replay_end = 0;
     syslogfmt::TokenBucket bucket(SYSLOG_RATE_PER_S, SYSLOG_RATE_BURST);
+    bool stack_logged = false;
 
     for (;;) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
@@ -417,6 +418,13 @@ void sender_task(void *arg)
                     s_replayed++;
                 }
             }
+        }
+        if (!stack_logged && s_sent.load() > 0) {
+            /* Once, after the first burst that sent (resolve + socket + send done): stack headroom for the bench.
+             * ESP_LOG only (serial), never LogFile from this task (see the note at the top). */
+            stack_logged = true;
+            ESP_LOGI(TAG, "syslog task stack: %u of %u bytes never used", (unsigned)uxTaskGetStackHighWaterMark(NULL),
+                     (unsigned)kTaskStack);
         }
     }
 }

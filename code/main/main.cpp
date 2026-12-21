@@ -1,6 +1,7 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#include <memory>
 #include <regex>
 
 #include "esp_psram.h"
@@ -97,7 +98,19 @@ static const char *TAG = "MAIN";
 
 static esp_err_t nvsInitStatus = ESP_OK; // Logged to the log file later in app_main (the log file is not available yet here)
 
-static void Init_NVS(void)
+/* app_main runs on the main task (CONFIG_ESP_MAIN_TASK_STACK_SIZE). Its own frame stays on that stack for the whole boot,
+ * below every deep call it makes (wlan.ini parsing on LittleFS, WiFi init, the setup access point). Boot steps with large
+ * locals (line buffers, settings structs) are kept out of line, so their locals only use the stack while they run and do
+ * not add to app_main's frame (inlined, they made it 992 instead of 336 bytes and the main task overflowed). */
+#define BOOT_STEP __attribute__((noinline))
+
+// sdkconfig.defaults sets 8192. A code/sdkconfig made before that keeps the old value (3584, overflows at boot): delete
+// it (it is generated) or set Component config > ESP System Settings > Main task stack size in menuconfig.
+#if CONFIG_ESP_MAIN_TASK_STACK_SIZE < 8192
+#error "CONFIG_ESP_MAIN_TASK_STACK_SIZE must be at least 8192 (see sdkconfig.defaults): delete code/sdkconfig to regenerate it"
+#endif
+
+BOOT_STEP static void Init_NVS(void)
 {
     esp_err_t ret = nvs_flash_init();
 
@@ -125,7 +138,7 @@ static void Init_NVS(void)
 // Returns false if the card or any partition is unavailable (sd_partitions_card_present()
 // tells which). Boot continues either way. The card error LED codes blink a finite number of
 // times: boot goes on (WiFi + API), later codes (WiFi, access point) must still show.
-static bool Init_Storage(void)
+BOOT_STEP static bool Init_Storage(void)
 {
     if (!settings_fs_init()) {
         ESP_LOGE(TAG, "Settings partition (" STORAGE_SETTINGS_MOUNT ") not available");
@@ -184,7 +197,7 @@ static bool Init_Storage(void)
 //   point for them (its page shows the settings that failed). Confirmed flash settings are never replaced from here.
 // It cannot be deleted there (read only), so its password stays on the card: re-prepare the card. Never written to or
 // deleted from the card.
-static void ImportWlanFromReadOnlyCard(void)
+BOOT_STEP static void ImportWlanFromReadOnlyCard(void)
 {
     if (!WlanFlashCopyAvailable()) {
         return; // no settings partition: a stock card's wlan.ini is read in place (settings_fs_mount_legacy_card)
@@ -218,7 +231,7 @@ static void ImportWlanFromReadOnlyCard(void)
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("WiFi settings: unable to read ") + source);
         return;
     }
-    char buf[256];
+    char buf[64];   // Boot step on the main task: a small chunk, the content goes into the std::string
     size_t n;
     while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && content.size() < 16384) {
         content.append(buf, n);
@@ -234,7 +247,7 @@ static void ImportWlanFromReadOnlyCard(void)
 }
 
 // True if dir (a folder on the read-only card partition 1) holds a wlan.ini or a copy of it (isWlanSecretFile)
-static bool ReadOnlyDirHoldsWlanSecret(const char *dir)
+BOOT_STEP static bool ReadOnlyDirHoldsWlanSecret(const char *dir)
 {
     DIR *d = opendir(dir);
     if (d == NULL) {
@@ -252,7 +265,7 @@ static bool ReadOnlyDirHoldsWlanSecret(const char *dir)
 // A WiFi password that stays on the read-only card partition 1 (the firmware cannot delete it there): found
 // once at boot (the partition is never written while mounted) and shown in /api/v1/storage and /sysinfo as
 // "wlan_secret_on_readonly_card", so it is not only a log line.
-static void CheckWlanSecretOnReadOnlyCard(void)
+BOOT_STEP static void CheckWlanSecretOnReadOnlyCard(void)
 {
     bool found = false;
     if (sd_partitions_is_mounted(STORAGE_PART_RO) && !sd_partitions_card_failed()) {
@@ -271,7 +284,7 @@ static void CheckWlanSecretOnReadOnlyCard(void)
 // init, so remote syslog also works on a boot with no card, where InitFlow() never runs.
 // Same rules as ClassFlowControll::ReadParameter: a missing or commented-out ";[Syslog]"
 // section means off. InitFlow() applies the section again when the flow starts.
-static void Init_Syslog_From_Config(void)
+BOOT_STEP static void Init_Syslog_From_Config(void)
 {
     syslog_config_t cfg;
     syslog_config_defaults(&cfg);
@@ -282,10 +295,11 @@ static void Init_Syslog_From_Config(void)
         return;
     }
 
-    char buf[256];
+    const size_t bufSize = 256;
+    std::unique_ptr<char[]> buf(new char[bufSize]);     // Heap, not the main task stack
     bool inSection = false;
-    while (fgets(buf, sizeof(buf), f) != NULL) {
-        std::string line = trim(std::string(buf));
+    while (fgets(buf.get(), bufSize, f) != NULL) {
+        std::string line = trim(std::string(buf.get()));
         if (line.empty() || line[0] == ';' || line[0] == '#') {
             if (line.size() > 1 && line[0] == ';' && line[1] == '[') {
                 inSection = false; // commented-out section header
@@ -322,15 +336,16 @@ static void Init_Syslog_From_Config(void)
 // accepts (basic_auth_host_ok()), also on a boot with no card, where InitFlow() never runs. InitFlow() applies
 // it again when the flow starts (and after a reload). A missing key or a commented-out ";[System]" section
 // means no extra names.
-static void Init_AllowedHosts_From_Config(void)
+BOOT_STEP static void Init_AllowedHosts_From_Config(void)
 {
     std::string value;
     FILE *f = fopen(CONFIG_FILE, "r");
     if (f != NULL) {
-        char buf[512];
+        const size_t bufSize = 512;
+        std::unique_ptr<char[]> buf(new char[bufSize]);     // Heap, not the main task stack
         bool inSection = false;
-        while (fgets(buf, sizeof(buf), f) != NULL) {
-            std::string line = trim(std::string(buf));
+        while (fgets(buf.get(), bufSize, f) != NULL) {
+            std::string line = trim(std::string(buf.get()));
             if (line.empty() || line[0] == ';' || line[0] == '#') {
                 if (line.size() > 1 && line[0] == ';' && line[1] == '[') {
                     inSection = false; // commented-out section header
@@ -803,6 +818,10 @@ extern "C" void app_main(void)
         // which also allocates the raw image buffer and may switch to demo mode from card files. Applying them without the flow
         // (when config.ini is readable) needs that parsing split out of ClassFlowTakeImage. See docs-fork/wifi-in-flash.md.
     }
+
+    // Main task stack headroom after the boot steps (bytes never used of CONFIG_ESP_MAIN_TASK_STACK_SIZE), for the bench
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Main task stack: " + std::to_string(uxTaskGetStackHighWaterMark(NULL)) + " of " +
+                                           std::to_string(CONFIG_ESP_MAIN_TASK_STACK_SIZE) + " bytes never used");
 }
 
 void migrateConfiguration(void) {

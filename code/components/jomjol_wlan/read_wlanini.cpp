@@ -8,6 +8,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <memory>
 #include <sstream>
 #include <iostream>
 #include <string.h>
@@ -176,7 +177,7 @@ static std::string StripQuotes(std::string value)
  * truncated is set (the rest of the line is skipped). Returns false at the end of the file and on read errors. */
 static bool ReadWlanLine(FILE* pFile, std::string &line, bool &truncated)
 {
-    char zw[256];
+    char zw[64];    // Small: the line is collected in the std::string (on the main task at boot)
     line.clear();
     truncated = false;
 
@@ -210,7 +211,8 @@ static bool IsHexString(const std::string &value)
 static int ParseWlanFile(std::string fn, struct wlan_config &cfg, bool verbose)
 {
     std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
-    struct wlan_config parsed;     // Defaults
+    auto parsedHeap = std::make_unique<struct wlan_config>();  // Defaults. ~220 bytes: heap, not the caller's (main task) stack
+    struct wlan_config &parsed = *parsedHeap;
     std::string tmp = "";
     std::vector<string> splitted;
 
@@ -364,7 +366,8 @@ static int ParseWlanFile(std::string fn, struct wlan_config &cfg, bool verbose)
 /* Load a wlan.ini file into _cfg, only if it is usable (0). Returns 0, -1 (not readable / empty) or -2 (SSID empty) */
 int LoadWlanFromFile(std::string fn, struct wlan_config &_cfg, bool verbose)
 {
-    struct wlan_config cfg;
+    auto cfgHeap = std::make_unique<struct wlan_config>();  // ~220 bytes: heap, not the caller's (main task) stack
+    struct wlan_config &cfg = *cfgHeap;
     int status = ParseWlanFile(fn, cfg, verbose);
     if (status == 0)
         _cfg = cfg;
@@ -374,7 +377,8 @@ int LoadWlanFromFile(std::string fn, struct wlan_config &_cfg, bool verbose)
 
 int LoadWlanFromFile(std::string fn)
 {
-    struct wlan_config cfg;
+    auto cfgHeap = std::make_unique<struct wlan_config>();  // ~220 bytes: heap, not the caller's (main task) stack
+    struct wlan_config &cfg = *cfgHeap;
     int status = LoadWlanFromFile(fn, cfg);
     if (status == 0) {
         std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
@@ -591,7 +595,8 @@ int LoadWlanConfig(void)
 {
     std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
     int retval = -1;
-    struct wlan_config partial;     // Parsed part of a file with status -2
+    auto partialHeap = std::make_unique<struct wlan_config>();  // Parsed part of a file with status -2 (heap, not the main task stack)
+    struct wlan_config &partial = *partialHeap;
     bool partialFromFlash = false;
     wlanConfigSource = WLAN_CONFIG_SOURCE_NONE;
 
@@ -612,11 +617,13 @@ int LoadWlanConfig(void)
     }
 
     if (cardAccessible && FileExists(WLAN_CONFIG_FILE_CARD)) {
-        struct wlan_config cfg;
+        auto cfgHeap = std::make_unique<struct wlan_config>();  // ~220 bytes: heap, not the caller's (main task) stack
+        struct wlan_config &cfg = *cfgHeap;
         int status = ParseWlanFile(WLAN_CONFIG_FILE_CARD, cfg, true);
         if (status == 0) {
             /* The SD card file has no HTTP credentials: keep the ones of the flash copy (the import keeps them too) */
-            struct wlan_config flashcfg;
+            auto flashcfgHeap = std::make_unique<struct wlan_config>();  // ~220 bytes: heap, not the caller's (main task) stack
+            struct wlan_config &flashcfg = *flashcfgHeap;
             if (!cfg.http_keys_present && WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE) &&
                 (ParseWlanFile(WLAN_CONFIG_FILE, flashcfg, false) != -1) && flashcfg.http_keys_present) {
                 cfg.http_username = flashcfg.http_username;
@@ -642,7 +649,8 @@ int LoadWlanConfig(void)
     }
 
     if (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) {
-        struct wlan_config cfg;
+        auto cfgHeap = std::make_unique<struct wlan_config>();  // ~220 bytes: heap, not the caller's (main task) stack
+        struct wlan_config &cfg = *cfgHeap;
         int status = ParseWlanFile(WLAN_CONFIG_FILE, cfg, true);
         if (status == 0) {
             {
@@ -684,7 +692,8 @@ int LoadWlanConfig(void)
 bool WlanFileConfigUsable(void)
 {
     std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
-    struct wlan_config cfg;
+    auto cfgHeap = std::make_unique<struct wlan_config>();  // ~220 bytes: heap, not the caller's (main task) stack
+    struct wlan_config &cfg = *cfgHeap;
 
     if (WlanCardCopyAccessible()) {
         RecoverWlanFile(WLAN_CONFIG_FILE_CARD);

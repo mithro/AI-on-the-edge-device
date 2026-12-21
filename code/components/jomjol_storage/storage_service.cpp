@@ -1044,10 +1044,23 @@ bool tick_once(void)
     return more;
 }
 
+#ifndef STORAGE_HOST_TEST
+// Out of line: its string temporaries must not stay in tick_task's frame
+__attribute__((noinline)) void log_tick_task_stack(void)
+{
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "storage_tick task stack: " +
+                        std::to_string(uxTaskGetStackHighWaterMark(NULL)) + " of " +
+                        std::to_string(TICK_TASK_STACK) + " bytes never used");
+}
+#endif
+
 void tick_task(void *)
 {
     bool more = false;
     uint32_t waited = 0;
+#ifndef STORAGE_HOST_TEST
+    bool stack_logged = false;
+#endif
     for (;;) {
         // Wake every TICK_FAST_MS; run a round when lines wait, when an append asked for one
         // (a full block or a queued line waits), or every TICK_PERIOD_MS.
@@ -1058,6 +1071,14 @@ void tick_task(void *)
         }
         waited = 0;
         more = tick_once();
+#ifndef STORAGE_HOST_TEST
+        if (!stack_logged && PreallocTextLog::clock_valid(storage_now())) {
+            // Once, after the first round with the clock set (card writes done): stack headroom
+            // for the bench. From this task LogFile only appends to RAM (no card work here).
+            stack_logged = true;
+            log_tick_task_stack();
+        }
+#endif
     }
 }
 
