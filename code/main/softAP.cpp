@@ -19,6 +19,8 @@
 #include "freertos/task.h"
 #include "esp_mac.h"
 #include "esp_wifi.h"
+#include "esp_attr.h"
+#include "esp_timer.h"
 
 #include "esp_log.h"
 #include "nvs_flash.h"
@@ -47,8 +49,57 @@
 
 bool isConfigINI = false;
 bool isWlanINI = false;
+static bool apForUnconfirmed = false;   // Started again for unconfirmed WiFi settings in flash that got no IP in time
+static bool setupFormWritten = false;   // The WiFi settings form wrote new settings since this access point started
 
 static const char *TAG = "WIFI AP";
+
+
+/* Request for the setup access point at the next boot (RequestSetupAPAfterReboot). RTC memory survives the software reset
+ * (and panic / watchdog resets) but not a power cycle, where it holds random data: magic + its inverse make a false match
+ * unlikely. Consumed (cleared) by CheckStartAPMode() */
+#define SETUP_AP_REQUEST_MAGIC 0x53415052u      // "SAPR"
+static RTC_NOINIT_ATTR uint32_t setupAPRequest[2];
+
+
+static bool ConsumeSetupAPRequest(void)
+{
+    bool requested = (setupAPRequest[0] == SETUP_AP_REQUEST_MAGIC) && (setupAPRequest[1] == ~SETUP_AP_REQUEST_MAGIC);
+    setupAPRequest[0] = 0;
+    setupAPRequest[1] = 0;
+    return requested;
+}
+
+
+void RequestSetupAPAfterReboot(void)
+{
+    setupAPRequest[0] = SETUP_AP_REQUEST_MAGIC;
+    setupAPRequest[1] = ~SETUP_AP_REQUEST_MAGIC;
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Rebooting into the setup access point (SSID \"" EXAMPLE_ESP_WIFI_SSID "\") for new WiFi settings. "
+                                           "Without a client for " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
+                                           " minutes it reboots to try the WiFi settings in flash again");
+    doReboot();     // Stops the flow, restarts in a few seconds
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+}
+
+
+/* For the setup page: <, >, &, " of a value shown in it */
+static std::string HtmlEscape(const std::string &in)
+{
+    std::string out;
+    for (size_t i = 0; i < in.length(); ++i) {
+        switch (in[i]) {
+            case '<':  out += "&lt;"; break;
+            case '>':  out += "&gt;"; break;
+            case '&':  out += "&amp;"; break;
+            case '"':  out += "&quot;"; break;
+            default:   out += in[i]; break;
+        }
+    }
+    return out;
+}
 
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
@@ -113,7 +164,9 @@ void wifi_init_softAP(void)
 void SendHTTPResponse(httpd_req_t *req)
 {
     std::string message = "<h1>AI-on-the-edge - BASIC SETUP</h1><p>This is an access point with a minimal server to store the WiFi settings in the device's flash. ";
-    message += "This mode is only started if there are no usable WiFi settings at all (no usable /config/wlan.ini in flash, no usable /wlan.ini on the sd-card, none stored by the WiFi driver).<p>";
+    message += "This mode is only started if there are no usable WiFi settings at all (no usable /config/wlan.ini in flash, no usable /wlan.ini on the sd-card, none stored by the WiFi driver), ";
+    message += "or if WiFi settings that never connected (entered here, or copied from the sd-card's read-only partition) got no IP address within " +
+               std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) + " minutes of a boot.<p>";
     message += "The setup is done in 2 steps: 1. store WLAN access information, 2. reboot (and connect to WLANs)<p>";
     message += "The sd-card content (web pages, models, initial configuration in config_seed/) is prepared on a PC with tools/sdcard/prepare_sdcard.py, ";
     message += "not here. Without config.ini the device joins the WLAN with the API running; upload config.ini to /config/ and reboot.<p><p>";
@@ -146,14 +199,26 @@ void SendHTTPResponse(httpd_req_t *req)
         httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
         return;
     }
-    if (!isWlanINI)
+    if (apForUnconfirmed && !setupFormWritten) {
+        struct wlan_config flashcfg;
+        std::string ssid = (LoadWlanFromFile(WLAN_CONFIG_FILE, flashcfg, false) == 0) ? flashcfg.ssid : "";
+        message = "<h3>WiFi settings did not connect</h3><p>The WiFi settings in flash (SSID \"" + HtmlEscape(ssid) + "\") never connected and got no IP address within " +
+                  std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) + " minutes of the last boot. Enter corrected settings below, or reboot to try them again. ";
+        message += "Without a connected client this access point reboots after " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
+                   " minutes to try the WiFi settings in flash again.<p>";
+        httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
+    }
+
+    if (!isWlanINI || (apForUnconfirmed && !setupFormWritten))
     {
         message = "<h3>1. WLAN access credentials</h3><p>";
         message += "<table>";
         message += "<tr><td>WLAN-SSID</td><td><input type=\"text\" name=\"ssid\" id=\"ssid\"></td><td>SSID of the WLAN</td></tr>";
         message += "<tr><td>WLAN-Password</td><td><input type=\"text\" name=\"password\" id=\"password\"></td><td>8 to 63 characters, or 64 hex digits, or empty for an open WLAN. ATTENTION: the password will not be encrypted during the sending.</td><tr>";
         message += "</table><p>";
-        message += "<h4>ATTENTION:<h4>Be sure about the WLAN settings. They are stored in flash (/config/wlan.ini) and this access point does not start again. If ssid or password is wrong, put a corrected \"wlan.ini\" at the top of the sd-card's partition 2 (it is tried first), or erase the settings partition over USB (docs/FLASHING.md).<p>";
+        message += "<h4>ATTENTION:<h4>Be sure about the WLAN settings. They are stored in flash (/config/wlan.ini). Until they have connected once (got an IP address), this access point starts again if they get no IP address within " +
+                   std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) + " minutes of a boot. Once they have connected, it never starts again for them (a router outage only delays the connection): ";
+        message += "then put a corrected \"wlan.ini\" at the top of the sd-card's partition 2 (it is tried first), or erase the settings partition over USB (docs/FLASHING.md).<p>";
         httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
 
 //        message = "</tr><tr><td> Hostname</td><td><input type=\"text\" name=\"hostname\" id=\"hostname\"></td><td></td>";
@@ -378,9 +443,11 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         rssithreshold = "RSSIThreshold = 0\n";
     content += rssithreshold;
 
-    // The access point only runs when there are no usable WiFi settings at all, so no working settings can be replaced
-    // by mistake: write the flash copy (master, settings partition) directly, never a password onto the card. An existing
-    // flash copy that is not usable (e.g. empty SSID) is replaced, keeping its HTTP credentials (WriteWlanSetupFile).
+    // The access point only runs when there are no usable WiFi settings at all, or for unconfirmed ones that never connected
+    // (no IP within WLAN_UNCONFIRMED_AP_TIMEOUT_MS), so no proven settings can be replaced by mistake: write the flash copy
+    // (master, settings partition) directly, never a password onto the card. An existing flash copy that is not usable
+    // (e.g. empty SSID) or not confirmed is replaced, keeping its HTTP credentials (WriteWlanSetupFile). The new flash copy
+    // is marked unconfirmed until it gets an IP address (wlan_confirm.h).
     // Only without the settings partition (flash copy unavailable) fall back to the card copy on a usable card (partition 2
     // mounted, card not failed, card check passed: WlanCardCopyWritable), which is then used as is.
     // Both via temporary file + rename (no half written file).
@@ -398,6 +465,7 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    setupFormWritten = true;    // The page now offers the reboot
     std::string zw = "ota without parameter - should not be the case!";
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_send(req, zw.c_str(), zw.length()); 
@@ -599,12 +667,28 @@ httpd_handle_t start_webserverAP(void)
  * none stored by the WiFi driver. The same rule with and without a card. A missing config.ini alone (with or without a card) does not start it: the device joins
  * WiFi with the API running and the flow not started, so a camera with working WiFi settings never gets stuck in the
  * access point (it would be unreachable remotely). config.ini goes into flash from the card's config_seed/
- * (tools/sdcard) or by upload to /config/. */
+ * (tools/sdcard) or by upload to /config/.
+ * Also started when the previous boot asked for it (RequestSetupAPAfterReboot: unconfirmed WiFi settings in flash got no
+ * IP in time) and the flash settings are still unconfirmed. Confirmed settings never get here, whatever the router does.
+ * Then it reboots after WLAN_SETUP_AP_RETRY_WINDOW_MS without a connected client, to try the flash settings again. */
 void CheckStartAPMode()
 {
     // The setup page never offers the upstream "upload sd-card content" step (see SendHTTPResponse)
     isConfigINI = true;
+    bool retryRequested = ConsumeSetupAPRequest();
     isWlanINI = WlanFileConfigUsable();
+
+    if (retryRequested) {
+        if (WlanFlashCopyUnconfirmed()) {
+            apForUnconfirmed = true;
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Unconfirmed WiFi settings in flash got no IP address in time at the last boot: "
+                                                   "starting the setup access point for new ones");
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Setup access point asked for at the last boot, but the WiFi settings in flash are "
+                                                   "no longer unconfirmed: not started");
+        }
+    }
 
     if (!FileExists(CONFIG_FILE))
         ESP_LOGW(TAG, "config.ini not found: not a reason for the access point (flow is not started)");
@@ -622,14 +706,29 @@ void CheckStartAPMode()
         }
     }
 
-    if (!isWlanINI)
+    if (!isWlanINI || apForUnconfirmed)
     {
         ESP_LOGI(TAG, "Starting access point for remote configuration");
         StatusLED(AP_OR_OTA, 2, true);
         wifi_init_softAP();
         start_webserverAP();
+        int64_t lastClientUs = esp_timer_get_time();
         while(1) { // wait until reboot within task_do_Update_ZIP
             vTaskDelay(1000 / portTICK_PERIOD_MS);
+            if (!apForUnconfirmed)
+                continue;   // No usable WiFi settings at all: open until the form and a reboot (as upstream)
+
+            /* Started for unconfirmed settings: they may be right and the router was only down. Reboot to try them (or new
+             * ones from the form) again once no client has been connected for the window */
+            wifi_sta_list_t stations;
+            if ((esp_wifi_ap_get_sta_list(&stations) == ESP_OK) && (stations.num > 0)) {
+                lastClientUs = esp_timer_get_time();
+            }
+            else if ((esp_timer_get_time() - lastClientUs) >= (int64_t)WLAN_SETUP_AP_RETRY_WINDOW_MS * 1000) {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Setup access point: no client for " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
+                                                       " minutes, rebooting to try the WiFi settings in flash again");
+                doRebootOTA();
+            }
         }
     }
 }

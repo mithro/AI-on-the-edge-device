@@ -23,6 +23,7 @@
 #include "esp_netif_net_stack.h"
 #include <netdb.h>
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 
 #include "lwip/err.h"
@@ -34,6 +35,7 @@
 
 #include "ClassLogFile.h"
 #include "read_wlanini.h"
+#include "wlan_confirm.h"
 #include "basic_auth.h"
 #include "Helper.h"
 #include "statusled.h"
@@ -67,6 +69,7 @@ static std::string driverStoredSSID = "";		// STA settings stored by the WiFi dr
 static std::string driverStoredPassword = "";
 static bool wifiInitDone = false;				// wifi_init_sta() initialized the WiFi driver
 static int driverStaConfigStoredCache = -1;		// Result of WlanDriverStaConfigStored() before wifi_init_sta(): -1 unknown, 0 no, 1 yes
+static void (*unconfirmedTimeoutHandler)(void) = NULL;	// Called if unconfirmed flash settings get no IP in time (setup access point)
 
 static EventGroupHandle_t wifiEventGroup = NULL;
 #define WIFI_GOT_IP_BIT BIT0					// The active STA settings got an IP (never cleared: settings are only replaced while it is not set)
@@ -681,11 +684,13 @@ static esp_err_t wifi_apply_sta_config(const struct wlan_config &cfg)
 }
 
 
-/* Where esp_wifi_set_config() keeps the STA settings: settings from the SD card are on trial (not imported yet), keep them
- * in RAM so the settings the driver stored in NVS (last good ones, fallback of rule 3) are not overwritten */
+/* Where esp_wifi_set_config() keeps the STA settings: settings from the SD card are on trial (not imported yet), and
+ * unconfirmed flash settings (setup access point form, read-only card copy) never connected yet: keep them in RAM so the
+ * settings the driver stored in NVS (last good ones, fallback of rule 3) are not overwritten */
 static esp_err_t wifi_apply_storage(WlanConfigSource source)
 {
-	wifi_storage_t storage = (source == WLAN_CONFIG_SOURCE_CARD) ? WIFI_STORAGE_RAM : WIFI_STORAGE_FLASH;
+	bool onTrial = (source == WLAN_CONFIG_SOURCE_CARD) || ((source == WLAN_CONFIG_SOURCE_FLASH) && wlanFlashCopyUnconfirmed);
+	wifi_storage_t storage = onTrial ? WIFI_STORAGE_RAM : WIFI_STORAGE_FLASH;
 	esp_err_t retval = esp_wifi_set_storage(storage);
 	if (retval != ESP_OK) {
 		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_set_storage: Error: "  + std::to_string(retval));
@@ -905,10 +910,10 @@ static void wifi_announce_hostname(void)
 }
 
 
-/* After the import the settings are proven: let the WiFi driver store them in NVS too (they were kept in RAM while on
- * trial, see wifi_apply_storage), so its settings (rule 3 fallback, no usable wlan.ini) are the imported ones from now
- * on and not the old ones until the next boot. The same STA settings are given again: no reconnect is asked for; if the
- * driver drops the link anyway, the disconnect handler reconnects with these settings. */
+/* After the import (or the confirmation of unconfirmed flash settings) the settings are proven: let the WiFi driver store
+ * them in NVS too (they were kept in RAM while on trial, see wifi_apply_storage), so its settings (rule 3 fallback, no
+ * usable wlan.ini) are these from now on and not the old ones until the next boot. The same STA settings are given again:
+ * no reconnect is asked for; if the driver drops the link anyway, the disconnect handler reconnects with these settings. */
 static void wifi_store_imported_settings(void)
 {
 	esp_err_t retval = esp_wifi_set_storage(WIFI_STORAGE_FLASH);
@@ -928,7 +933,58 @@ static void wifi_store_imported_settings(void)
 		return;
 	}
 
-	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Imported WiFi settings stored by the WiFi driver too");
+	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Proven WiFi settings stored by the WiFi driver too");
+}
+
+
+void WlanSetUnconfirmedTimeoutHandler(void (*handler)(void))
+{
+	unconfirmedTimeoutHandler = handler;
+}
+
+
+/* Runs while the flash copy holds unconfirmed WiFi settings (setup access point form, read-only card copy; marker in the
+ * file, wlan_confirm.h). Once the flash settings get an IP address, the marker is removed: from then on they are never
+ * given up for the setup access point (a router outage only delays the connection). If no settings get an IP address
+ * within WLAN_UNCONFIRMED_AP_TIMEOUT_MS of boot, the handler set by WlanSetUnconfirmedTimeoutHandler() starts the setup
+ * access point (softAP.cpp: reboot into it). An IP address got with other settings (SD card copy, which the import then
+ * puts into flash confirmed, or the WiFi driver's) ends the task without either. */
+static void task_wlan_unconfirmed(void *pvParameter)
+{
+	for (;;) {
+		int64_t msSinceBoot = esp_timer_get_time() / 1000;
+		bool gotIP = wifiGotIP();
+		/* The source does not change once an IP address is there (settings are only switched without one) */
+		WlanConfigSource source = wlanConfigSource;
+		WlanUnconfirmedStep step = WlanUnconfirmedDecide(wlanFlashCopyUnconfirmed, gotIP, source == WLAN_CONFIG_SOURCE_FLASH,
+														 msSinceBoot, WLAN_UNCONFIRMED_AP_TIMEOUT_MS);
+		if (step == WLAN_UNCONFIRMED_WAIT) {
+			int64_t waitMs = WlanUnconfirmedWaitMs(msSinceBoot, WLAN_UNCONFIRMED_AP_TIMEOUT_MS);
+			xEventGroupWaitBits(wifiEventGroup, WIFI_GOT_IP_BIT, pdFALSE, pdTRUE, pdMS_TO_TICKS(waitMs) + 1);
+			continue;
+		}
+
+		if (step == WLAN_UNCONFIRMED_CONFIRM) {
+			if (ConfirmWlanFlashCopy() == 1)
+				wifi_store_imported_settings();
+		}
+		else if (step == WLAN_UNCONFIRMED_START_AP) {
+			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unconfirmed WiFi settings (" + wifi_source_name(source) + ") got no IP address within " +
+													std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) + " minutes of boot");
+			if (unconfirmedTimeoutHandler != NULL)
+				unconfirmedTimeoutHandler();	// Does not return if it reboots
+			else
+				LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No setup access point in this firmware: keep trying");
+		}
+		else if (gotIP && (source == WLAN_CONFIG_SOURCE_DRIVER) && wlanFlashCopyUnconfirmed) {
+			/* (With the SD card settings, task_wlan_card_import puts them into flash, confirmed) */
+			LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Connected with the WiFi settings from " + wifi_source_name(source) +
+												   ", the unconfirmed ones in flash stay unconfirmed");
+		}
+		break;
+	}
+
+	vTaskDelete(NULL);
 }
 
 
@@ -1212,6 +1268,12 @@ esp_err_t wifi_init_sta(void)
 	if (wlanConfigSource == WLAN_CONFIG_SOURCE_CARD) {	// Import into flash after a successful connection, else fall back
 		if (xTaskCreate(&task_wlan_card_import, "wlan_card_import", 6 * 1024, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to create task for WiFi settings import from SD card");
+		}
+	}
+
+	if (wlanFlashCopyUnconfirmed) {	// Confirm them with the first IP address, else setup access point after the time limit
+		if (xTaskCreate(&task_wlan_unconfirmed, "wlan_unconfirmed", 6 * 1024, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to create task for unconfirmed WiFi settings");
 		}
 	}
 

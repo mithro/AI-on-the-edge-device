@@ -171,18 +171,25 @@ static bool Init_Storage(void)
 }
 
 // A wlan.ini that can only be read from the card's read-only partition 1: the seed of a card made by an older
-// tools/sdcard/prepare_sdcard.py (config_seed/wlan.ini, never seeded), or the top of a stock card. If flash has
-// no WiFi settings yet and the card has no wlan.ini on partition 2 (the normal import source, imported after a
-// successful connection), copy it into flash once, so the camera still joins WiFi. It cannot be deleted there
-// (read only), so its password stays on the card: re-prepare the card. Never written to or deleted from the card.
+// tools/sdcard/prepare_sdcard.py (config_seed/wlan.ini, never seeded), or the top of a stock card. If the card has no
+// wlan.ini on partition 2 (the normal import source, tried first and imported after a successful connection), copy it
+// into flash, marked unconfirmed (it never connected; see wlan_confirm.h), so the camera still joins WiFi:
+// - if flash has no WiFi settings yet, or
+// - if the flash settings are unconfirmed (setup access point form, an earlier read-only copy that never connected) and
+//   this file was not copied over unconfirmed settings before (so settings entered in the setup access point after it
+//   failed are not overwritten again at every boot). Confirmed flash settings are never replaced from here.
+// It cannot be deleted there (read only), so its password stays on the card: re-prepare the card. Never written to or
+// deleted from the card.
 static void ImportWlanFromReadOnlyCard(void)
 {
     if (!WlanFlashCopyAvailable()) {
         return; // no settings partition: a stock card's wlan.ini is read in place (settings_fs_mount_legacy_card)
     }
-    if (FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE ".bak") ||
-        (WlanCardCopyAccessible() && FileExists(WLAN_CONFIG_FILE_CARD))) {
-        return; // flash copy (or one LoadWlanConfig restores), or the normal card import source (never read on a failed card)
+    if (WlanCardCopyAccessible() && FileExists(WLAN_CONFIG_FILE_CARD)) {
+        return; // the normal card import source goes first (never read on a failed card)
+    }
+    if ((FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE ".bak")) && !WlanFlashCopyUnconfirmed()) {
+        return; // confirmed flash settings (or ones LoadWlanConfig restores): the card is not read at all
     }
 
     const char *source = nullptr;
@@ -214,13 +221,7 @@ static void ImportWlanFromReadOnlyCard(void)
         return;
     }
 
-    if (!WriteWlanFileSafely(WLAN_CONFIG_FILE, content)) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("WiFi settings: unable to import ") + source + " into flash (" WLAN_CONFIG_FILE ")");
-        return;
-    }
-    LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("WiFi settings imported once from the read-only card partition (") + source +
-                                           ") into flash (" WLAN_CONFIG_FILE "). The copy on the card cannot be deleted there: "
-                                           "re-prepare the card with tools/sdcard to remove the password from it");
+    ImportWlanReadOnlyContent(content, source); // decides (flash copy missing or unconfirmed), writes and logs
 }
 
 // Apply the [Syslog] section of config.ini (settings partition in flash) right after storage
@@ -518,6 +519,8 @@ extern "C" void app_main(void)
     // ********************************************
     #ifdef ENABLE_SOFTAP
         CheckStartAPMode();
+        // Unconfirmed WiFi settings (setup form, read-only card copy) without IP in time: reboot into the setup access point
+        WlanSetUnconfirmedTimeoutHandler(RequestSetupAPAfterReboot);
     #endif
 
     // SD card: Check presence of some mandatory folders / files

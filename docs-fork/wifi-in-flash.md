@@ -90,7 +90,8 @@ giving them away. Flash (LittleFS) copies are only deleted, never scrubbed: they
    reconnect asked for), so NVS holds the imported settings at once, not only after the
    next boot. (Not checked on hardware: the closed WiFi driver is assumed to write NVS
    for an unchanged STA config in flash storage mode; if not, it does so at the next boot.)
-4. The open setup hotspot (ENABLE_SOFTAP) stays as it is today.
+4. The open setup hotspot (ENABLE_SOFTAP) stays as it is today (open, no password). It also
+   starts again for WiFi settings that never connected ("Unconfirmed WiFi settings" below).
 5. Web UI writes (ChangeHostName, ChangeRSSIThreshold) go to the flash copy.
    A hostname that changes with the import is applied at once: mDNS, and with DHCP a
    lease renewal (dhcp_renew in the lwIP task) whose DHCP REQUEST carries the new name,
@@ -98,6 +99,65 @@ giving them away. Flash (LittleFS) copies are only deleted, never scrubbed: they
    and every open connection. Most routers update the name on the renewal, some only on a
    new lease (next reconnect or reboot).
 6. Never log the WiFi password or HTTP password (keep __HIDE_PASSWORD behaviour).
+
+## Unconfirmed WiFi settings (setup form, read-only card copy)
+Settings that reach flash without a trial connection could be well formed but wrong (typo in the
+password, wrong SSID). They parse as usable, so the setup access point would never start again,
+and the camera would be lost. So they are "unconfirmed" until they connect once:
+- Marker: a block at the end of the flash wlan.ini (wlan_confirm.h/.cpp, pure, host tested):
+  a comment line starting "; [device]", `unconfirmed = "setup"` (setup form) or `"card"`
+  (read-only card copy), and for a read-only copy `readonly_card_tried = "<8 hex digits>"`
+  (FNV-1a of that card file). The wlan.ini parser ignores both keys. The marker lives in the file
+  it describes, not in NVS: it is written and removed atomically with the settings (temporary
+  file + rename), so a power cut, an NVS erase, an erased settings partition or settings replaced
+  by the card import can never leave it out of step with them.
+- Set by: the setup access point form (flash copy only; the card copy it writes without a settings
+  partition is always on trial anyway and can be edited on a PC), and the copy of a wlan.ini from
+  the card's read-only partition 1 (ImportWlanFromReadOnlyCard / ImportWlanReadOnlyContent).
+- Removed (confirmed) by: the first IP address with the flash settings (task_wlan_unconfirmed in
+  connect_wlan.cpp, ConfirmWlanFlashCopy), and by the import of a card copy from partition 2,
+  which only happens after that copy got an IP address (ImportWlanCardFile strips any marker the
+  card file carries). Hostname / RSSI threshold rewrites keep the marker.
+- While unconfirmed, the WiFi driver keeps the flash settings in RAM only (WIFI_STORAGE_RAM, like
+  the card copy on trial), so its NVS copy stays the last proven settings; on confirmation they are
+  stored in NVS too.
+- Timeout: if no settings get an IP address within WLAN_UNCONFIRMED_AP_TIMEOUT_MS (10 minutes)
+  of boot, counted per boot, and the flash copy is still unconfirmed, the device sets a request
+  in RTC memory (magic + inverse, survives the software reset, not a power cycle) and reboots
+  (doReboot). The next boot consumes the request in CheckStartAPMode() and, if the flash copy is
+  still unconfirmed, starts the open setup access point (AP only, the existing softAP code). Its
+  page says the stored SSID did not connect and offers the form again. The station is not tried
+  while it runs; after WLAN_SETUP_AP_RETRY_WINDOW_MS (10 minutes) without a connected client it
+  reboots to try the flash settings (or new ones from the form) again. So correct settings whose
+  router was only down are tried again every 20 minutes or so until they connect.
+- Like the first one, this access point is open and its form has no authentication (basic auth
+  starts only with the station): anyone in range can set the WiFi settings while it runs. It
+  only runs for settings that never connected.
+- An IP address got with other settings (the card copy on partition 2, the WiFi driver's) ends
+  the check for that boot without a confirmation and without the access point.
+- Confirmed settings never fall back to the access point, whatever the router does: an outage
+  only delays the connection (the driver keeps reconnecting).
+- Read-only card copy: copied into flash if partition 2 has no wlan.ini and flash has no wlan.ini,
+  or an unconfirmed one that this card file has not replaced before (readonly_card_tried differs).
+  The second rule keeps settings entered in the setup access point after a read-only card file
+  failed: the same card in the slot does not overwrite them at every boot. The form keeps the
+  readonly_card_tried value. A confirmed flash copy is never replaced from partition 1, and the
+  card is not read then. HTTP credentials of a replaced flash copy are kept if the card file has none.
+
+### Recovery paths for wrong WiFi settings
+1. Settings never connected (unconfirmed): wait 10 minutes after boot; the open setup access point
+   "AI-on-the-Edge" starts (http://192.168.4.1); enter corrected settings, then reboot.
+2. A card prepared with tools/sdcard with a corrected wlan.ini at the top of partition 2: tried
+   first at every boot (confirmed or not), imported into flash after it connects, then scrubbed
+   and deleted from the card. This also fixes confirmed settings that stopped working (e.g. a new
+   router password).
+3. A stock card (or a card from an older prep tool) with a wlan.ini on its read-only partition:
+   replaces unconfirmed flash settings once (see above), never confirmed ones.
+4. Fallback over USB (docs/FLASHING.md, "Wrong WiFi settings"): erase the settings partition and
+   NVS, then set up again (setup access point, or a card's wlan.ini). NVS must go too: the WiFi
+   driver keeps the last proven settings there and would use them, so the access point would not
+   start. This also removes config.ini (seeded again from the card's config_seed/) and the
+   prevalue. It is the only way back for confirmed settings without a prepared card.
 
 ## No-card boot (owner's rule)
 On SD card failure the device must still join WiFi and keep its API endpoints
@@ -133,6 +193,8 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   replacing an unusable flash copy but keeping its HTTP credentials. It refuses (400) an
   empty SSID and a password that is not empty, 8-63 characters or exactly 64 hex digits.
   Its page no longer offers the upstream "upload sd-card content" step.
+  It also starts when the previous boot asked for it because unconfirmed WiFi settings got
+  no IP address in time (see "Unconfirmed WiFi settings").
   Known gap: settings the parser accepts but the WiFi driver refuses at
   esp_wifi_set_config() (none known for STA today) still stop the boot when nothing else
   is there to fall back to.

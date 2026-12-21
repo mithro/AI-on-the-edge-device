@@ -93,9 +93,9 @@ This firmware mounts the settings partition in flash at `/sdcard/config`, which 
    To keep the WiFi settings, also copy the old card's top-level `wlan.ini` into that folder
    (or use `--from-old-card`, which takes it): it is put at the top of partition 2, never into
    `config_seed/`. (A `wlan.ini` that an older version of the tool put into `config_seed/` is
-   not seeded; if flash has no WiFi settings and partition 2 has no `wlan.ini`, the firmware
-   copies it into flash once, with a warning: its password stays on the read-only partition until
-   the card is prepared again.)
+   not seeded; if partition 2 has no `wlan.ini` and flash has no WiFi settings, or unconfirmed
+   ones (see "Wrong WiFi settings"), the firmware copies it into flash, with a warning: its
+   password stays on the read-only partition until the card is prepared again.)
 3. Flash the firmware as above and boot with the new card. The first boot formats the settings
    partition and copies `config_seed/` into it (models stay on the card; `Model = /config/...`
    lines are rewritten to `/ro/models/...`). It connects with the card's `wlan.ini`, copies it
@@ -104,20 +104,23 @@ This firmware mounts the settings partition in flash at `/sdcard/config`, which 
    copy of those sectors in its spare blocks, beyond the firmware's reach: treat a card that held a
    `wlan.ini` as holding the WiFi password, and wipe or destroy it before giving it away. The setup
    access point writes the WiFi settings straight to flash and never puts them on the card.
+   Settings from the setup access point are unconfirmed until they connect: see "Wrong WiFi
+   settings".
 
 If there is no `config.ini` in flash and no `config_seed/` on the card, the log says so at error
 level and the camera runs unconfigured: it joins WiFi (from the WiFi settings work), the API and
 `/capture` work, and the flow (scheduled capture + AI reading) is not started. A missing
 `config.ini` alone never starts the setup access point; that only happens when there are no usable
 WiFi settings at all (no usable `wlan.ini` in flash or on the card, none kept by the WiFi driver; a
-`wlan.ini` that is empty or has no SSID counts as none). Upload
+`wlan.ini` that is empty or has no SSID counts as none), or for unconfirmed WiFi settings that get no
+IP address within 10 minutes of boot (see "Wrong WiFi settings"). Upload
 `config.ini` to `/config/` (the settings partition) and reboot.
 
 An unprepared stock card in a camera flashed with this firmware (same partition table as above):
 the firmware seeds the settings partition from the card's `config/` folder (read only, models not
-copied) and imports its top-level `wlan.ini` into flash once (it cannot be deleted from the card,
-which is never written). WiFi, the API and MQTT work; the flow and the web pages need a prepared
-card.
+copied) and copies its top-level `wlan.ini` into flash, unconfirmed, if flash has no WiFi settings or
+unconfirmed ones (it cannot be deleted from the card, which is never written). WiFi, the API and MQTT
+work; the flow and the web pages need a prepared card.
 
 A seed that fails (for example not enough room in the 448K settings partition, or a copy error)
 leaves `/sdcard/config/seed_failed.txt` and is not retried on every boot: it is tried at most
@@ -129,6 +132,37 @@ that file to retry.
 An old `prevalue.ini` copied into the settings is imported into NVS once, on the first boot that
 finds no prevalue in NVS. After the import is committed the file is renamed to
 `prevalue.ini.imported`, so a later NVS erase does not bring back that stale value.
+
+## Wrong WiFi settings
+
+WiFi settings that reach flash without having connected (typed into the setup access point, or
+copied from a card's read-only partition: a stock card or `config_seed/wlan.ini`) are marked
+**unconfirmed** in `/config/wlan.ini` (lines `; [device] ...`, `unconfirmed = ...`; details in
+`docs-fork/wifi-in-flash.md`). The first IP address with them removes the mark. Ways back from wrong
+settings, in order:
+
+1. **Unconfirmed settings: wait.** If they get no IP address within 10 minutes of boot, the camera
+   reboots into the open setup access point `AI-on-the-Edge` (http://192.168.4.1), which says which
+   SSID failed and offers the WiFi form again. Enter the corrected settings and reboot. With no client
+   connected for 10 minutes it reboots by itself and tries the stored settings again (in case the
+   router was only down), and so on until they connect. Settings that have connected once are
+   confirmed and never fall back to the access point: a router outage only delays the connection.
+2. **A card prepared with `tools/sdcard/prepare_sdcard.py`** with a corrected `wlan.ini` at the top of
+   partition 2: tried first at every boot, confirmed or not; copied into flash once it connects, then
+   overwritten with zeros and deleted from the card. This also fixes confirmed settings that stopped
+   working (e.g. a new router password).
+3. **A stock card** (or one from an older prep tool) with a `wlan.ini` on the read-only partition:
+   replaces unconfirmed settings once per card file (it does not overwrite settings entered in the
+   setup access point after it failed), never confirmed ones.
+4. **USB**: erase the settings partition and NVS, then boot and set up again (setup access point, or
+   a card's `wlan.ini`). NVS must be erased too: the WiFi driver keeps a copy of the last working
+   settings there and would use it, so the setup access point would not start. This also removes
+   `config.ini` (seeded again from the card's `config_seed/`) and the prevalue:
+
+   ```sh
+   esptool.py --chip esp32 -p /dev/ttyUSB0 erase_region 0x9000 0x4000
+   esptool.py --chip esp32 -p /dev/ttyUSB0 erase_region 0x390000 0x70000
+   ```
 
 ## Updates over WiFi
 

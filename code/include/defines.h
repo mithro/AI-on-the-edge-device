@@ -82,6 +82,8 @@
                                                                     // Never on the read-only partition 1 (/sdcard/ro): a wlan.ini there (config_seed/, stock card) is only copied into flash once (main.cpp)
     #define WLAN_CARD_CONNECT_TIMEOUT_MS 30000                      // Time the SD card WiFi settings get to connect (got IP) at boot before falling back
     #define WLAN_FALLBACK_CONNECT_TIMEOUT_MS (5 * 60 * 1000)        // Fallback (or retried SD card) WiFi settings without IP for this long: switch between them again
+    #define WLAN_UNCONFIRMED_AP_TIMEOUT_MS (10 * 60 * 1000)         // Unconfirmed WiFi settings in flash (setup form, read-only card copy) without IP this long after boot: setup access point again (reboot into it)
+    #define WLAN_SETUP_AP_RETRY_WINDOW_MS (10 * 60 * 1000)          // That access point reboots to try the WiFi settings again after this long without a connected client
 
 
     //main

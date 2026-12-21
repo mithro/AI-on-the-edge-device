@@ -18,6 +18,10 @@
 
 void CheckStartAPMode();
 
+/* Unconfirmed WiFi settings in flash got no IP address in time (connect_wlan.cpp): remember (RTC memory, survives the
+ * software reset) that the next boot starts the setup access point, and reboot. Does not return. */
+void RequestSetupAPAfterReboot(void);
+
 #endif  //SOFTAP_H
 
 #endif //#ifdef ENABLE_SOFTAP

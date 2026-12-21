@@ -1,4 +1,5 @@
 #include "read_wlanini.h"
+#include "wlan_confirm.h"
 
 #include "Helper.h"
 
@@ -29,6 +30,7 @@ static const char *TAG = "WLANINI";
 struct wlan_config wlan_config = {};
 std::recursive_mutex wlanConfigMutex;
 std::atomic<WlanConfigSource> wlanConfigSource(WLAN_CONFIG_SOURCE_NONE);
+std::atomic<bool> wlanFlashCopyUnconfirmed(false);
 
 /* Serializes reading / writing of the WiFi settings files (flash copy, SD card copy) */
 static std::recursive_mutex wlanFileMutex;
@@ -598,6 +600,17 @@ int LoadWlanConfig(void)
         RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
     RecoverWlanFile(WLAN_CONFIG_FILE);
 
+    wlanFlashCopyUnconfirmed = WlanFlashCopyUnconfirmed();  // Also while the SD card copy is on trial (flash copy = its fallback)
+    if (wlanFlashCopyUnconfirmed) {
+#ifdef ENABLE_SOFTAP
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings in flash (" WLAN_CONFIG_FILE ") not confirmed yet (never connected): "
+                                               "without an IP address within " + std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) +
+                                               " minutes the setup access point starts again");
+#else
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings in flash (" WLAN_CONFIG_FILE ") not confirmed yet (never connected)");
+#endif
+    }
+
     if (cardAccessible && FileExists(WLAN_CONFIG_FILE_CARD)) {
         struct wlan_config cfg;
         int status = ParseWlanFile(WLAN_CONFIG_FILE_CARD, cfg, true);
@@ -696,8 +709,14 @@ bool WriteWlanSetupFile(const std::string &fn, std::string content)
 {
     std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
 
+    bool isFlashCopy = (FormatFileName(fn) == WLAN_CONFIG_FILE);
+    std::string readonlyTried;  // Kept, so a read-only card wlan.ini that failed before does not replace these settings again
+
     RecoverWlanFile(fn);
     if (FileExists(fn)) {
+        std::string old;
+        if (isFlashCopy && ReadFileToString(fn, old))
+            readonlyTried = WlanContentValue(old, WLAN_KEY_READONLY_TRIED);
         std::string httpLines = ReadHttpCredentialLines(fn);
         if (!httpLines.empty()) {
             if (!content.empty() && (content[content.length() - 1] != '\n'))
@@ -709,12 +728,122 @@ bool WriteWlanSetupFile(const std::string &fn, std::string content)
         }
     }
 
+    /* Not tried yet: if these settings get no IP address within WLAN_UNCONFIRMED_AP_TIMEOUT_MS of a boot, the setup access
+     * point starts again (softAP.cpp), until they connected once. The SD card copy (no settings partition) is always on
+     * trial anyway and can be edited on a PC: not marked */
+    if (isFlashCopy)
+        content = WlanContentMarkUnconfirmed(content, WLAN_UNCONFIRMED_SETUP, readonlyTried);
+
     std::string check;
     if (!WriteWlanFileSafely(fn, content) || !ReadFileToString(fn, check) || (check != content)) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings form: unable to write " + fn);
         return false;
     }
     return true;
+}
+
+
+/* The flash copy has the unconfirmed marker. Repairs an interrupted write first. Logs nothing of the content */
+bool WlanFlashCopyUnconfirmed(void)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    if (!WlanFlashCopyAvailable())
+        return false;
+    RecoverWlanFile(WLAN_CONFIG_FILE);
+    std::string content;
+    return FileExists(WLAN_CONFIG_FILE) && ReadFileToString(WLAN_CONFIG_FILE, content) && WlanContentUnconfirmed(content);
+}
+
+
+/* The flash settings got an IP address: remove the marker (rest of the file unchanged), so they never fall back to the
+ * setup access point again, e.g. because of a router outage. Returns 1 if removed, 0 if there was none, -1 on errors
+ * (marker kept: tried again at the next IP address, i.e. the next boot) */
+int ConfirmWlanFlashCopy(void)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    if (!WlanFlashCopyAvailable())
+        return 0;
+    RecoverWlanFile(WLAN_CONFIG_FILE);
+
+    std::string content;
+    if (!FileExists(WLAN_CONFIG_FILE) || !ReadFileToString(WLAN_CONFIG_FILE, content)) {
+        wlanFlashCopyUnconfirmed = false;   // Nothing there to confirm (or to fall back to the access point for)
+        return 0;
+    }
+    if (!WlanContentUnconfirmed(content)) {
+        wlanFlashCopyUnconfirmed = false;
+        return 0;
+    }
+
+    std::string confirmed = WlanContentStripMarkers(content);
+    std::string check;
+    if (!WriteWlanFileSafely(WLAN_CONFIG_FILE, confirmed) || !ReadFileToString(WLAN_CONFIG_FILE, check) || (check != confirmed)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to mark the WiFi settings in flash (" WLAN_CONFIG_FILE ") as confirmed");
+        return -1;
+    }
+    wlanFlashCopyUnconfirmed = false;
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings in flash (" WLAN_CONFIG_FILE ") confirmed (got an IP address): "
+                                           "no setup access point for them any more");
+    return 1;
+}
+
+
+/* A wlan.ini from the card's read-only partition 1 (content read by main.cpp; source: its path, for the log): copy it into
+ * flash, marked unconfirmed (it never connected), if there is no flash copy, or the flash copy is unconfirmed and this
+ * file was not copied over unconfirmed settings before (WlanReadOnlyImportAllowed). The HTTP credentials of a replaced
+ * flash copy are kept if the card file has none. Never touches the card. Returns 1 if copied, 0 if not allowed, -1 on errors */
+int ImportWlanReadOnlyContent(const std::string &content, const std::string &source)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    if (!WlanFlashCopyAvailable())
+        return 0;
+    RecoverWlanFile(WLAN_CONFIG_FILE);
+
+    std::string hash = WlanContentHash(content);
+    bool flashExists = FileExists(WLAN_CONFIG_FILE);
+    std::string flash;
+    if (flashExists && !ReadFileToString(WLAN_CONFIG_FILE, flash)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings: unable to read " WLAN_CONFIG_FILE ", " + source + " not copied");
+        return -1;
+    }
+    bool flashUnconfirmed = flashExists && WlanContentUnconfirmed(flash);
+    std::string tried = flashExists ? WlanContentValue(flash, WLAN_KEY_READONLY_TRIED) : "";
+    if (!WlanReadOnlyImportAllowed(flashExists, flashUnconfirmed, tried, hash)) {
+        if (flashUnconfirmed)
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings: " + source + " was already tried, it does not replace the "
+                                                   "unconfirmed WiFi settings in flash again");
+        return 0;
+    }
+
+    std::string newContent = WlanContentStripMarkers(content);
+    bool cardHasHttpKeys = false, found = false;
+    WlanContentValue(newContent, "http_username", &found);
+    cardHasHttpKeys = found;
+    WlanContentValue(newContent, "http_password", &found);
+    cardHasHttpKeys = cardHasHttpKeys || found;
+    if (flashExists && !cardHasHttpKeys) {
+        std::string httpLines = ReadHttpCredentialLines(WLAN_CONFIG_FILE);
+        if (!httpLines.empty()) {
+            if (!newContent.empty() && (newContent[newContent.length() - 1] != '\n'))
+                newContent += "\n";
+            newContent += "\n;++++++++++++++++++++++++++++++++++\n"
+                          "; HTTP credentials kept from the previous WiFi settings (the copied file had none)\n";
+            newContent += httpLines;
+        }
+    }
+    newContent = WlanContentMarkUnconfirmed(newContent, WLAN_UNCONFIRMED_CARD, hash);
+
+    std::string check;
+    if (!WriteWlanFileSafely(WLAN_CONFIG_FILE, newContent) || !ReadFileToString(WLAN_CONFIG_FILE, check) || (check != newContent)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings: unable to copy " + source + " into flash (" WLAN_CONFIG_FILE ")");
+        return -1;
+    }
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("WiFi settings copied from the read-only card partition (") + source +
+                                           ") into flash (" WLAN_CONFIG_FILE ")" +
+                                           (flashExists ? ", replacing unconfirmed WiFi settings" : "") +
+                                           ". Not confirmed until they connect. The copy on the card cannot be deleted there: "
+                                           "re-prepare the card with tools/sdcard to remove the password from it");
+    return 1;
 }
 
 
@@ -744,6 +873,13 @@ bool ImportWlanCardFile(void)
     std::string content;
     if (!ReadFileToString(WLAN_CONFIG_FILE_CARD, content) || content.empty()) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: Unable to read " WLAN_CONFIG_FILE_CARD);
+        return false;
+    }
+    /* These settings got an IP address: confirmed. Drop an unconfirmed marker the card file may carry (e.g. a copy of an
+     * unconfirmed flash wlan.ini), so the imported flash copy is confirmed */
+    content = WlanContentStripMarkers(content);
+    if (content.empty()) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: " WLAN_CONFIG_FILE_CARD " holds nothing but a device marker");
         return false;
     }
 
@@ -778,6 +914,7 @@ bool ImportWlanCardFile(void)
     }
 
     wlanConfigSource = WLAN_CONFIG_SOURCE_FLASH;    // The flash copy holds the active settings now
+    wlanFlashCopyUnconfirmed = false;               // ... and they are proven (no marker, see above)
 
     /* Verified copy in flash: remove the SD card copy, so no password stays on the removable card (owner's rule).
      * Overwritten with zeros first (RemoveWlanFile), like any leftover temporary file of it */
