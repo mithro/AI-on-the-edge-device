@@ -26,6 +26,11 @@ void GotConnected(std::string maintopic, bool SetRetainFlag);
 esp_err_t sendDiscovery_and_static_Topics(void);
 bool mqttServer_isDiscoveryScheduled(void);
 void mqttServer_scheduleDiscovery(void);
+/* MQTTWithoutFlow.cpp: called from the /mqtt_publish_discovery handler (web server task) after it set the flag;
+ * must not block. NULL: none */
+void mqttServer_setDiscoveryScheduledCallback(void (*callback)(void));
+/* MQTTWithoutFlow.cpp: no flow rounds run, so publishStaticData() leaves out <maintopic>/interval */
+void mqttServer_setNoFlowMode(bool enabled);
 
 std::string createNodeId(std::string &topic);
 

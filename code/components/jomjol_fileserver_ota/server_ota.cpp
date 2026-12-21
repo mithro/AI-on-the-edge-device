@@ -30,6 +30,8 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 #include "errno.h"
 
 #include <sys/stat.h>
+#include <atomic>
+#include "esp_netif.h"
 
 #include "MainFlowControl.h"
 #include "server_file.h"
@@ -118,9 +120,18 @@ void task_do_Update_ZIP(void *pvParameter)
 }
 
 
+static bool ota_running_app_pending_verify(void);
+
 void CheckUpdate()
 {
  	FILE *pfile;
+    if (ota_running_app_pending_verify()) {
+        // esp_ota_begin() refuses while this app is not confirmed: keep update.txt for the boot after the confirmation
+        if (FileExists("/sdcard/update.txt")) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Pending update.txt left for the next boot: this firmware is not confirmed yet");
+        }
+        return;
+    }
     if ((pfile = fopen("/sdcard/update.txt", "r")) == NULL)
     {
 		LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "No pending update");
@@ -299,9 +310,105 @@ static void print_sha256 (const uint8_t *image_hash, const char *label)
 }
 
 
-static bool diagnostic(void)
+#define OTA_DIRECT_BACKSTOP_UPDATE_MS   (5 * 60 * 1000) // Flow task suspended: hard reset if update + restart take longer
+#define OTA_DIRECT_BACKSTOP_RESTART_MS  (15 * 1000)     // Hard reset if a restart itself hangs (flow suspended, rollback)
+
+/* Arm (or re-arm) the RTC watchdog as a hard-reset backstop: it resets the chip after timeout_ms, whatever the
+ * tasks and locks do. Used by the rollback restart (task_ota_confirm) and by /ota_direct once the flow task was
+ * suspended at an unknown point: it may hold a lock (console / stdout, SD card, LogFile, WiFi) that the update
+ * (ESP_LOG in esp_ota_end, httpd) or esp_restart() (shutdown handlers, e.g. esp_wifi_stop) then waits on forever. Never disarmed: every such path restarts, and
+ * esp_restart() reprograms the RTC watchdog itself. A reset during the flash write keeps the old firmware
+ * (the boot partition is only changed after the image is verified). */
+static void ota_arm_reset_backstop(uint32_t timeout_ms)
 {
-    return true;
+    wdt_hal_context_t rtc_wdt_ctx;
+    wdt_hal_init(&rtc_wdt_ctx, WDT_RWDT, 0, false); // Disables the RTC WDT and all its stages first
+    uint32_t stage_timeout_ticks = (uint32_t)((uint64_t)timeout_ms * rtc_clk_slow_freq_get_hz() / 1000ULL);
+    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
+    wdt_hal_config_stage(&rtc_wdt_ctx, WDT_STAGE0, stage_timeout_ticks, WDT_STAGE_ACTION_RESET_SYSTEM);
+    wdt_hal_enable(&rtc_wdt_ctx);
+    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
+}
+
+
+/* App rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, needs the bootloader of this firmware, see docs/FLASHING.md)
+ * ==========================================================================================================
+ * After an OTA update (/ota_direct, or /ota via the card and update.txt) the bootloader starts the new app in state
+ * ESP_OTA_IMG_PENDING_VERIFY. task_ota_confirm() marks it valid only once WiFi has an IP address and the web server
+ * runs (register_server_ota_sdcard_uri() was called), on both the card and the no-card path. If that does not happen
+ * within OTA_ROLLBACK_CONFIRM_TIMEOUT_MS (e.g. the app panics in a loop, never joins WiFi or never starts httpd,
+ * or app_main returned early), the app is marked invalid and the device restarts: the bootloader then starts the
+ * previous app. A reset (panic, watchdog) while the state is still pending verify has the same effect, as the
+ * bootloader marks a pending app as aborted on the next boot.
+ * An app flashed over USB has state ESP_OTA_IMG_UNDEFINED (otadata erased or not changed): nothing to do. */
+#define OTA_ROLLBACK_CONFIRM_TIMEOUT_MS (5 * 60 * 1000)     // From CheckOTAUpdate() (early in app_main)
+#define OTA_ROLLBACK_POLL_MS            1000
+#define OTA_ROLLBACK_TASK_STACK_SIZE    4096
+
+static std::atomic<bool> ota_httpd_started(false);         // Set by register_server_ota_sdcard_uri()
+
+
+/* True if the running app waits to be confirmed (ESP_OTA_IMG_PENDING_VERIFY). esp_ota_begin() refuses an update
+ * then (ESP_ERR_OTA_ROLLBACK_INVALID_STATE) */
+static bool ota_running_app_pending_verify(void)
+{
+    esp_ota_img_states_t ota_state;
+    return (esp_ota_get_state_partition(esp_ota_get_running_partition(), &ota_state) == ESP_OK) &&
+           (ota_state == ESP_OTA_IMG_PENDING_VERIFY);
+}
+
+
+/* True once the WiFi station is connected and has an IP address (a static IP is set before the connection, so
+ * the interface must also be up, which it is from WIFI_EVENT_STA_CONNECTED on) */
+static bool ota_sta_has_ip(void)
+{
+    esp_netif_t *netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if ((netif == NULL) || !esp_netif_is_netif_up(netif)) {
+        return false;
+    }
+    esp_netif_ip_info_t ip_info;
+    return (esp_netif_get_ip_info(netif, &ip_info) == ESP_OK) && (ip_info.ip.addr != 0);
+}
+
+
+static void task_ota_confirm(void *pvParameter)
+{
+    const TickType_t start = xTaskGetTickCount();
+
+    while (true) {
+        if (ota_httpd_started && ota_sta_has_ip()) {
+            esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+            if (err == ESP_OK) {
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "New firmware confirmed (WiFi and web server are up), rollback cancelled");
+            }
+            else {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Confirming the new firmware failed (" + std::string(esp_err_to_name(err)) +
+                                                        "): the next restart goes back to the previous firmware");
+            }
+            break;
+        }
+
+        if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS)) {
+            if (!esp_ota_check_rollback_is_possible()) {
+                // No other valid app to go back to: restarting would not help, keep this one
+                ESP_LOGE(TAG, "New firmware not confirmed in time (no WiFi IP or web server), but no previous firmware "
+                              "to roll back to: keeping it");
+                esp_ota_mark_app_valid_cancel_rollback();
+                break;
+            }
+            // ESP_LOG only: no card or LogFile lock that could hang the restart
+            ESP_LOGE(TAG, "New firmware not confirmed within %d s (no WiFi IP or web server): rolling back to the "
+                          "previous firmware", OTA_ROLLBACK_CONFIRM_TIMEOUT_MS / 1000);
+            esp_rom_printf("%s: rollback to the previous firmware\n", TAG);
+            ota_arm_reset_backstop(OTA_DIRECT_BACKSTOP_RESTART_MS); // The restart may hang on a lock (WiFi, card)
+            esp_ota_mark_app_invalid_rollback_and_reboot(); // Only returns on failure
+            esp_restart();  // Still pending verify: the bootloader aborts this app and starts the previous one
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(OTA_ROLLBACK_POLL_MS));
+    }
+
+    vTaskDelete(NULL);
 }
 
 
@@ -330,49 +437,17 @@ void CheckOTAUpdate(void)
     esp_partition_get_sha256(esp_ota_get_running_partition(), sha_256);
     print_sha256(sha_256, "SHA-256 for current firmware: ");
 
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    esp_ota_img_states_t ota_state;
-    esp_err_t res_stat_partition = esp_ota_get_state_partition(running, &ota_state);
-    switch (res_stat_partition)
-    {
-        case ESP_OK:
-            ESP_LOGD(TAG, "CheckOTAUpdate Partition: ESP_OK");
-            if (esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
-                if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
-                    // run diagnostic function ...
-                    bool diagnostic_is_ok = diagnostic();
-                    if (diagnostic_is_ok) {
-                        ESP_LOGI(TAG, "Diagnostics completed successfully! Continuing execution...");
-                        esp_ota_mark_app_valid_cancel_rollback();
-                    } else {
-                        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Diagnostics failed! Start rollback to the previous version...");
-                        esp_ota_mark_app_invalid_rollback_and_reboot();
-                    }
-                }
-            }            
-            break;
-        case ESP_ERR_INVALID_ARG:
-            ESP_LOGD(TAG, "CheckOTAUpdate Partition: ESP_ERR_INVALID_ARG");
-            break;
-        case ESP_ERR_NOT_SUPPORTED:
-            ESP_LOGD(TAG, "CheckOTAUpdate Partition: ESP_ERR_NOT_SUPPORTED");
-            break;
-        case ESP_ERR_NOT_FOUND:
-            ESP_LOGD(TAG, "CheckOTAUpdate Partition: ESP_ERR_NOT_FOUND");
-            break;
+    if (!ota_running_app_pending_verify()) {
+        return; // Confirmed earlier, flashed over USB (ESP_OTA_IMG_UNDEFINED) or no otadata: nothing to do
     }
-    if (esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
-        if (ota_state == ESP_OTA_IMG_PENDING_VERIFY) {
-            // run diagnostic function ...
-            bool diagnostic_is_ok = diagnostic();
-            if (diagnostic_is_ok) {
-                ESP_LOGI(TAG, "Diagnostics completed successfully! Continuing execution...");
-                esp_ota_mark_app_valid_cancel_rollback();
-            } else {
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Diagnostics failed! Start rollback to the previous version...");
-                esp_ota_mark_app_invalid_rollback_and_reboot();
-            }
-        }
+
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New firmware: confirmed once WiFi has an IP address and the web server runs, "
+                                           "else back to the previous firmware in " +
+                                           std::to_string(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS / 1000) + " s");
+    if (xTaskCreate(&task_ota_confirm, "ota_confirm", OTA_ROLLBACK_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
+        // Without the task nothing confirms the app: the next restart would roll back. Keep the running app.
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cannot create the firmware confirm task: confirming the new firmware now");
+        esp_ota_mark_app_valid_cancel_rollback();
     }
 }
 
@@ -804,23 +879,25 @@ esp_err_t handler_reboot(httpd_req_t *req)
  *   preflight, which this server does not answer, so it cannot flash the device (basic auth is off by default).
  * - The image must be an app for this chip and of this project (same project_name as the running firmware);
  *   ?force=1 skips the project name check (e.g. to go back to the upstream firmware).
- *
- * TODO(fork): no app rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE is off), so an image that boots but never
- * gets WiFi or the web server up is not undone automatically. Enabling rollback needs the new app to be marked
- * valid only after WiFi and httpd are up (CheckOTAUpdate() marks it at boot, before WiFi), see
- * docs-fork/wifi-in-flash.md.
+ * - The Host header must be the device's IP address or hostname (basic_auth_host_ok(): no DNS rebinding).
+ * - The new app is confirmed only once WiFi has an IP address and the web server runs, else the bootloader goes
+ *   back to the previous app (see "App rollback" above). While the running app is not confirmed yet, an update
+ *   is refused (503).
  */
 #define OTA_DIRECT_BUFSIZE              SERVER_OTA_SCRATCH_BUFSIZE  // Chunk size; reuses ota_write_data (see handler)
 #define OTA_DIRECT_MAX_RECV_TIMEOUTS    6               // Consecutive recv timeouts (recv_wait_timeout each) before giving up
 #define OTA_DIRECT_FLOW_STOP_TIMEOUT_MS (60 * 1000)     // Max wait for a running flow round to finish (blocks the web server)
 #define OTA_DIRECT_MAX_DRAIN_LEN        (16 * 1024)     // A rejected body up to this size is read before replying
-#define OTA_DIRECT_BACKSTOP_UPDATE_MS   (5 * 60 * 1000) // Flow task suspended: hard reset if update + restart take longer
-#define OTA_DIRECT_BACKSTOP_RESTART_MS  (15 * 1000)     // Flow task suspended: hard reset if the restart itself hangs
 
 /* Set once the flow task was suspended at an unknown point (StopMainFlowTaskAtSafePoint timed out). It may hold
  * the SD card, LogFile or console (stdout) locks, so from then on only esp_rom_printf is used for logging and the
  * device restarts with esp_restart() directly. Never cleared: every such path restarts. */
 static bool ota_direct_flow_suspended = false;
+
+/* Set once the flow was stopped at a safe point for the update. Until then ota_direct_log() does not use LogFile:
+ * a running flow round may hold its lock on a hanging card, which would stall the web server task. Never cleared:
+ * every path after the stop restarts. */
+static bool ota_direct_flow_stopped = false;
 
 /* True while the OTA LED code (StatusLED(AP_OR_OTA, 1, true)) of /ota_direct blinks */
 static bool ota_direct_led_on = false;
@@ -835,27 +912,13 @@ static void ota_direct_led_off(void)
 }
 
 
-/* Arm (or re-arm) the RTC watchdog as a hard-reset backstop: it resets the chip after timeout_ms, whatever the
- * tasks and locks do. Used once the flow task was suspended at an unknown point: it may hold a lock (console /
- * stdout, SD card, LogFile, WiFi) that the update (ESP_LOG in esp_ota_end, httpd) or esp_restart() (shutdown
- * handlers, e.g. esp_wifi_stop) then waits on forever. Never disarmed: every such path restarts, and
- * esp_restart() reprograms the RTC watchdog itself. A reset during the flash write keeps the old firmware
- * (the boot partition is only changed after the image is verified). */
-static void ota_direct_arm_reset_backstop(uint32_t timeout_ms)
-{
-    wdt_hal_context_t rtc_wdt_ctx;
-    wdt_hal_init(&rtc_wdt_ctx, WDT_RWDT, 0, false); // Disables the RTC WDT and all its stages first
-    uint32_t stage_timeout_ticks = (uint32_t)((uint64_t)timeout_ms * rtc_clk_slow_freq_get_hz() / 1000ULL);
-    wdt_hal_write_protect_disable(&rtc_wdt_ctx);
-    wdt_hal_config_stage(&rtc_wdt_ctx, WDT_STAGE0, stage_timeout_ticks, WDT_STAGE_ACTION_RESET_SYSTEM);
-    wdt_hal_enable(&rtc_wdt_ctx);
-    wdt_hal_write_protect_enable(&rtc_wdt_ctx);
-}
-
 static void ota_direct_log(esp_log_level_t level, const std::string &msg)
 {
     if (ota_direct_flow_suspended) {
         esp_rom_printf("%s: %s\n", TAG, msg.c_str());   // No locks (console, SD card, LogFile)
+    }
+    else if (!ota_direct_flow_stopped) {
+        ESP_LOG_LEVEL(level, TAG, "%s", msg.c_str());   // Console and syslog only, no card (see ota_direct_flow_stopped)
     }
     else {
         LogFile.WriteToFile(level, TAG, msg);
@@ -879,7 +942,7 @@ static void ota_direct_send(httpd_req_t *req, const char *status, const std::str
 static void ota_direct_restart(void)
 {
     if (ota_direct_flow_suspended) {
-        ota_direct_arm_reset_backstop(OTA_DIRECT_BACKSTOP_RESTART_MS); // esp_restart() may hang on a lock
+        ota_arm_reset_backstop(OTA_DIRECT_BACKSTOP_RESTART_MS); // esp_restart() may hang on a lock
         MarkPlannedReboot(); // RTC RAM only, no lock. No storage_service_flush_all(): the suspended flow may hold its lock
         vTaskDelay(5000 / portTICK_PERIOD_MS); // Let the response go out
         esp_restart();
@@ -982,7 +1045,7 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
     static_assert(OTA_DIRECT_BUFSIZE >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t),
                   "first chunk must hold the image header and app descriptor");
 
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: firmware upload, " + std::to_string(req->content_len) + " bytes");
+    ota_direct_log(ESP_LOG_INFO, "ota_direct: firmware upload, " + std::to_string(req->content_len) + " bytes");
 
     if (!ota_direct_content_type_ok(req)) {
         return ota_direct_fail(req, "415 Unsupported Media Type", "Content-Type must be application/octet-stream, e.g. "
@@ -994,6 +1057,11 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
         return ota_direct_fail(req, "411 Length Required", "empty body or no Content-Length; POST the raw firmware .bin, e.g. "
                 "curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://<host>/ota_direct",
                 0, false);
+    }
+
+    if (ota_running_app_pending_verify()) { // esp_ota_begin() would refuse (ESP_ERR_OTA_ROLLBACK_INVALID_STATE)
+        return ota_direct_fail(req, "503 Service Unavailable", "the running firmware is not confirmed yet (it is once WiFi "
+                "and the web server are up, within a few seconds); try again in a minute", req->content_len, false);
     }
 
     const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
@@ -1049,10 +1117,10 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
                     std::string(running_desc->project_name, strnlen(running_desc->project_name, sizeof(running_desc->project_name))) +
                     "'); add ?force=1 to flash it anyway", remaining, false);
         }
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "ota_direct: flashing project '" + new_project + "' (force=1)");
+        ota_direct_log(ESP_LOG_WARN, "ota_direct: flashing project '" + new_project + "' (force=1)");
     }
 
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: new firmware version: " +
+    ota_direct_log(ESP_LOG_INFO, "ota_direct: new firmware version: " +
             std::string(app_desc.version, strnlen(app_desc.version, sizeof(app_desc.version))));
 
     // Stop the flow at a safe point, so no round / camera / SD card access runs during the flash write.
@@ -1060,11 +1128,14 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
     bool flow_was_running = false;
     if (!StopMainFlowTaskAtSafePoint(OTA_DIRECT_FLOW_STOP_TIMEOUT_MS, &flow_was_running)) {
         ota_direct_flow_suspended = true;
-        ota_direct_arm_reset_backstop(OTA_DIRECT_BACKSTOP_UPDATE_MS); // From here on any lock may never be released
+        ota_arm_reset_backstop(OTA_DIRECT_BACKSTOP_UPDATE_MS); // From here on any lock may never be released
         ota_direct_log(ESP_LOG_WARN, "ota_direct: flow round did not finish in time, flow task suspended for the update");
     }
-    else if (flow_was_running) {
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "ota_direct: flow stopped for the update");
+    else {
+        ota_direct_flow_stopped = true; // No flow round runs any more: LogFile can be used
+        if (flow_was_running) {
+            ota_direct_log(ESP_LOG_INFO, "ota_direct: flow stopped for the update");
+        }
     }
 
     StatusLED(AP_OR_OTA, 1, true);  // Signaling an OTA update
@@ -1137,22 +1208,28 @@ void register_server_ota_sdcard_uri(httpd_handle_t server)
     ESP_LOGI(TAG, "Registering URI handlers");
     
     httpd_uri_t camuri = { };
+    // State-changing GET endpoints: also check the Host header (DNS rebinding), see basic_auth_host_ok()
     camuri.method    = HTTP_GET;
     camuri.uri       = "/ota";
-    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_ota_update);
+    camuri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(handler_ota_update);
     camuri.user_ctx  = (void*) "Do OTA";    
     httpd_register_uri_handler(server, &camuri);
 
     camuri.method    = HTTP_GET;
     camuri.uri       = "/reboot";
-    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_reboot);
+    camuri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(handler_reboot);
     camuri.user_ctx  = (void*) "Reboot";    
     httpd_register_uri_handler(server, &camuri);
 
-    camuri.method    = HTTP_POST;
+    camuri.method    = HTTP_POST;   // POST: the Host header is always checked (basic_auth_request_filter)
     camuri.uri       = "/ota_direct";
     camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_ota_direct);
     camuri.user_ctx  = (void*) "Direct OTA";
-    httpd_register_uri_handler(server, &camuri);
+    if ((server != NULL) && (httpd_register_uri_handler(server, &camuri) == ESP_OK)) {
+        ota_httpd_started = true;   // The web server runs (with /ota_direct): task_ota_confirm may confirm the app
+    }
+    else {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cannot register /ota_direct (web server not running?)");
+    }
 
 }

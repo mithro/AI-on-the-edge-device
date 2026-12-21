@@ -22,7 +22,7 @@ the partition table. Later updates of this firmware can use OTA (see "Updates ov
 
 | Offset   | Size  | Content                    | Written by the USB flash?            |
 |----------|-------|----------------------------|--------------------------------------|
-| 0x1000   |       | bootloader                 | yes (`bootloader/bootloader.bin`)    |
+| 0x1000   |       | bootloader (app rollback)  | **yes** (`bootloader/bootloader.bin`)|
 | 0x8000   | 4K    | partition table            | yes (`partition_table/partition-table.bin`) |
 | 0x9000   | 16K   | nvs (WiFi driver, prevalue)| no (kept)                            |
 | 0xD000   | 8K    | otadata                    | **yes** (`ota_data_initial.bin`)     |
@@ -55,6 +55,12 @@ esptool.py --chip esp32 -p /dev/ttyUSB0 -b 460800 \
 ```
 
 `idf.py -p /dev/ttyUSB0 flash` writes the same four images.
+
+**Do not leave out `bootloader/bootloader.bin`.** This firmware enables app rollback
+(`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`, see "Updates over WiFi"), which lives in the bootloader.
+The bootloader can only be written over USB, so this one USB flash is the only chance to install
+it: with the old (stock) bootloader every later OTA image simply runs, and a bad one can only be
+recovered over USB.
 
 `tools/idf/build.sh` needs `IDF_PATH` set to an ESP-IDF 5.3.1 checkout, e.g.
 `IDF_PATH=$HOME/esp/esp-idf tools/idf/build.sh /path/to/build`; it stops with an error otherwise.
@@ -121,6 +127,20 @@ finds no prevalue in NVS. After the import is committed the file is renamed to
 `prevalue.ini.imported`, so a later NVS erase does not bring back that stale value.
 
 ## Updates over WiFi
+
+Every OTA update is checked by the camera itself (app rollback): the new firmware starts as
+"pending verify" and is confirmed only once WiFi has an IP address and the web server runs. If that
+does not happen within 5 minutes of boot (it crashes in a loop, never joins WiFi, never starts the
+web server), the camera restarts into the previous firmware by itself. The log says "New firmware
+confirmed" on success. Note: a WiFi network that is down for those 5 minutes after the update also
+makes it go back to the previous firmware; just update again. While a new firmware is not confirmed
+yet (the first seconds after boot), `/ota_direct` answers 503 and a staged card update waits for the
+next boot. This needs the bootloader of this firmware (flashed over USB, see above).
+
+The update endpoints (`/ota_direct`, `/ota`, `/reboot` and the other endpoints that change state)
+only accept requests whose `Host` is the camera's IP address or hostname (`hostname`,
+`hostname.local`, `hostname.<your domain>`); other names get 403 (protection against DNS rebinding
+from web pages, since basic auth is off by default). Use the IP or the hostname in the URL.
 
 - Firmware without a card, or with any card: `POST /ota_direct` streams the `.bin` straight into
   the inactive OTA slot (no card involved):

@@ -72,7 +72,7 @@
     #define CONFIG_FILE_BACKUP "/sdcard/config/config.bak"
 
 
-    //interface_mqtt + read_wlanini
+    //interface_mqtt + read_wlanini + ClassFlowInfluxDB(v2): never log passwords / tokens (the log leaves the device via syslog)
     #define __HIDE_PASSWORD
 
 

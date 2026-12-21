@@ -1956,23 +1956,23 @@ void register_server_main_flow_task_uri(httpd_handle_t server)
     camuri.method = HTTP_GET;
 
     camuri.uri = "/doinit";
-    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_init);
+    camuri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(handler_init);
     camuri.user_ctx = (void *)"Light On";
     httpd_register_uri_handler(server, &camuri);
 
     // Legacy API => New: "/setPreValue"
     camuri.uri = "/setPreValue.html";
-    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_prevalue);
+    camuri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(handler_prevalue);
     camuri.user_ctx = (void *)"Prevalue";
     httpd_register_uri_handler(server, &camuri);
 
     camuri.uri = "/setPreValue";
-    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_prevalue);
+    camuri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(handler_prevalue);
     camuri.user_ctx = (void *)"Prevalue";
     httpd_register_uri_handler(server, &camuri);
 
     camuri.uri = "/flow_start";
-    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_flow_start);
+    camuri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(handler_flow_start);
     camuri.user_ctx = (void *)"Flow Start";
     httpd_register_uri_handler(server, &camuri);
 
@@ -2019,7 +2019,7 @@ void register_server_main_flow_task_uri(httpd_handle_t server)
     httpd_register_uri_handler(server, &camuri);
 
     camuri.uri = "/editflow";
-    camuri.handler = APPLY_BASIC_AUTH_FILTER(handler_editflow);
+    camuri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(handler_editflow);
     camuri.user_ctx = (void *)"EditFlow";
     httpd_register_uri_handler(server, &camuri);
 

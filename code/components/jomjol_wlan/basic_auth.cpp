@@ -2,7 +2,10 @@
 #include "read_wlanini.h"
 #include <esp_tls_crypto.h>
 #include <esp_log.h>
+#include <esp_netif.h>
+#include <lwip/sockets.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <mutex>
 #include <string>
@@ -66,8 +69,114 @@ static char *http_auth_basic(const char *username, const char *password)
     return digest;
 }
 
+#define HOST_HEADER_MAX_LEN     255     // Longest DNS name is 253 characters, plus a port
+
+
+/* True if the request came in over the setup access point (softAP): the local address of the socket is the
+ * AP interface's IP address */
+static bool request_on_softap(httpd_req_t *req)
+{
+    esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    esp_netif_ip_info_t ap_ip;
+    if ((ap == NULL) || (esp_netif_get_ip_info(ap, &ap_ip) != ESP_OK) || (ap_ip.ip.addr == 0)) {
+        return false;
+    }
+
+    struct sockaddr_storage local;
+    socklen_t local_len = sizeof(local);
+    if (getsockname(httpd_req_to_sockfd(req), (struct sockaddr *)&local, &local_len) != 0) {
+        return false;
+    }
+    if (local.ss_family == AF_INET) {
+        return ((struct sockaddr_in *)&local)->sin_addr.s_addr == ap_ip.ip.addr;
+    }
+#if CONFIG_LWIP_IPV6
+    if (local.ss_family == AF_INET6) {   // IPv4 connection on an IPv6 socket: IPv4-mapped address ::ffff:a.b.c.d
+        const struct sockaddr_in6 *in6 = (const struct sockaddr_in6 *)&local;
+        static const uint8_t mapped_prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        uint32_t addr;
+        memcpy(&addr, &in6->sin6_addr.s6_addr[12], sizeof(addr));
+        return (memcmp(in6->sin6_addr.s6_addr, mapped_prefix, sizeof(mapped_prefix)) == 0) && (addr == ap_ip.ip.addr);
+    }
+#endif
+    return false;
+}
+
+
+bool basic_auth_host_ok(httpd_req_t *req)
+{
+    size_t len = httpd_req_get_hdr_value_len(req, "Host");
+    if (len == 0) {
+        return true;    // No Host header (HTTP/1.0 client): not a browser, so no DNS rebinding
+    }
+    if (len > HOST_HEADER_MAX_LEN) {
+        return false;
+    }
+    char value[HOST_HEADER_MAX_LEN + 1];
+    if (httpd_req_get_hdr_value_str(req, "Host", value, sizeof(value)) != ESP_OK) {
+        return false;
+    }
+    std::string host(value);
+
+    if (!host.empty() && (host[0] == '[')) {
+        return true;    // IPv6 address literal, e.g. [fe80::1]:80
+    }
+    size_t colon = host.find(':');
+    if (colon != std::string::npos) {
+        host.resize(colon);     // Port
+    }
+    if (!host.empty() && (host.back() == '.')) {
+        host.pop_back();        // Fully qualified form "name."
+    }
+
+    struct in_addr addr4;
+    if (inet_pton(AF_INET, host.c_str(), &addr4) == 1) {
+        return true;    // IPv4 address literal (dotted quad)
+    }
+
+    const char *hostname = NULL;
+    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if ((sta != NULL) && (esp_netif_get_hostname(sta, &hostname) == ESP_OK) && (hostname != NULL) && (hostname[0] != '\0')) {
+        size_t n = strlen(hostname);
+        if ((host.size() >= n) && (strncasecmp(host.c_str(), hostname, n) == 0) &&
+            ((host.size() == n) || (host[n] == '.'))) {
+            return true;    // hostname, hostname.local, hostname.<local domain>
+        }
+    }
+
+    return request_on_softap(req);
+}
+
+
+static esp_err_t send_host_rejected(httpd_req_t *req)
+{
+    ESP_LOGW(TAG, "Request to %s refused: Host header is not this device's IP address or hostname", req->uri);
+    const char msg[] = "Forbidden: use the device's IP address or hostname in the URL (Host header check, DNS rebinding protection)\n";
+    httpd_resp_set_status(req, "403 Forbidden");
+    httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+    if (req->content_len > 0) {
+        httpd_resp_set_hdr(req, "Connection", "close"); // Do not read (e.g. a firmware image): close the connection
+    }
+    httpd_resp_send(req, msg, strlen(msg));
+    return (req->content_len > 0) ? ESP_FAIL : ESP_OK;  // ESP_FAIL: the server closes the socket
+}
+
+
+esp_err_t host_check_and_basic_auth_request_filter(httpd_req_t *req, esp_err_t original_handler(httpd_req_t *))
+{
+    if (!basic_auth_host_ok(req)) {
+        return send_host_rejected(req);
+    }
+    return basic_auth_request_filter(req, original_handler);
+}
+
+
 esp_err_t basic_auth_request_filter(httpd_req_t *req, esp_err_t original_handler(httpd_req_t *))
 {
+    if ((req->method != HTTP_GET) && (req->method != HTTP_HEAD) && !basic_auth_host_ok(req)) {
+        return send_host_rejected(req);     // State-changing request from a page on another site (DNS rebinding)
+    }
+
     char *buf = NULL;
     size_t buf_len = 0;
     esp_err_t ret = ESP_OK;

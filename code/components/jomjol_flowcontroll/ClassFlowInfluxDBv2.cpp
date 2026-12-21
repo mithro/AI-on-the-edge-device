@@ -117,7 +117,11 @@ bool ClassFlowInfluxDBv2::ReadParameter(FILE* pfile, string& aktparamgraph)
 
     printf("uri:         %s\n", uri.c_str());
     printf("org:         %s\n", dborg.c_str());
-    printf("token:       %s\n", dbtoken.c_str());
+    #ifdef __HIDE_PASSWORD
+        printf("token:       XXXXXXXX\n");     // The console output can leave the device too: no token in it
+    #else
+        printf("token:       %s\n", dbtoken.c_str());
+    #endif
 
     if ((uri.length() > 0) && (bucket.length() > 0) && (dbtoken.length() > 0) && (dborg.length() > 0)) 
     { 

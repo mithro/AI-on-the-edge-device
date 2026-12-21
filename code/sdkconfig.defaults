@@ -42,6 +42,13 @@ CONFIG_BOOTLOADER_LOG_LEVEL_ERROR=y
 # CONFIG_BOOTLOADER_LOG_LEVEL_VERBOSE is not set
 CONFIG_BOOTLOADER_LOG_LEVEL=1
 
+# App rollback (docs/FLASHING.md, server_ota.cpp "App rollback"): an OTA image starts as "pending verify" and is
+# confirmed only once WiFi has an IP address and the web server runs, else the bootloader goes back to the previous
+# app. Lives in the bootloader, so it only works after the bootloader of this firmware was flashed over USB (0x1000).
+# Anti-rollback (eFuse secure version) stays off: it burns eFuses and would block going back to an older version.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# CONFIG_BOOTLOADER_APP_ANTI_ROLLBACK is not set
+
 #disable lookup function
 CONFIG_ESP_ERR_TO_NAME_LOOKUP=n
 # CONFIG_ESP_ERR_TO_NAME_LOOKUP is not set
