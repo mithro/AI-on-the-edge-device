@@ -610,6 +610,10 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    /* Writing work (OTA staging into /sdcard/firmware, setup files): this task's card reads, part of
+     * the FatFS write, may wait up to 30 s for a busy card instead of failing the write partway
+     * (sd_partitions.h). Only while this upload runs; httpd's readers keep the 1.5 s limit. */
+    SdLongWaitScope long_wait;
     storage_img_tmp_prepare_for(filepath);   // setup pages upload into /img/tmp (made on demand)
     fd = fopen(filepath, "w");
     if (!fd) {
@@ -751,6 +755,7 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
 static esp_err_t delete_post_handler(httpd_req_t *req)
 {
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "delete_post_handler");
+    SdLongWaitScope long_wait;   // writing work (FatFS unlink), see upload_post_handler
     char filepath[FILE_PATH_MAX];
     struct stat file_stat;
 
@@ -898,6 +903,7 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
 
 void delete_all_in_directory(std::string _directory)
 {
+    SdLongWaitScope long_wait;   // writing work (OTA staging folder), see upload_post_handler
     struct dirent *entry;
     std::string filename;
 
@@ -930,6 +936,7 @@ void delete_all_in_directory(std::string _directory)
 
 std::string unzip_new(std::string _in_zip_file, std::string _html_tmp, std::string _html_final, std::string _target_bin, std::string _main, bool _initial_setup)
 {
+    SdLongWaitScope long_wait;   // writing work (OTA update), see upload_post_handler
     int i, sort_iter;
     mz_bool status;
     size_t uncomp_size;
@@ -1096,6 +1103,7 @@ std::string unzip_new(std::string _in_zip_file, std::string _html_tmp, std::stri
 }
 
 void unzip(std::string _in_zip_file, std::string _target_directory){
+    SdLongWaitScope long_wait;   // writing work (OTA update), see upload_post_handler
     int i, sort_iter;
     mz_bool status;
     size_t uncomp_size;

@@ -49,11 +49,28 @@ esp_err_t sd_partitions_init_error(void);
 // STA_NOINIT and raw I/O fails at once with ESP_ERR_INVALID_STATE. Cheap: no card access.
 bool sd_partitions_card_failed(void);
 // Ask the card for its status (CMD13). ESP_OK if it answers. ESP_ERR_TIMEOUT if another card
-// access held the card for more than 1.5 s (not counted as a card error). Raw reads and FatFS
-// access to the read-only partition 1 fail the same way instead of waiting without limit;
-// raw writes and FatFS access to partitions 2 and 3 (which may be part of a FatFS write) wait
-// up to 30 s, so a slow card does not fail a write partway.
+// access held the card for more than 1.5 s (not counted as a card error). Reads (raw, and FatFS
+// on any partition) fail the same way instead of waiting without limit, unless the calling task
+// is inside an SdLongWaitScope; writes (raw and FatFS) always wait up to 30 s, so a slow card
+// does not fail a write partway.
 esp_err_t sd_partitions_card_status(void);
+
+// Long card-mutex wait (30 s instead of 1.5 s) for the reads of the calling task, while at least
+// one SdLongWaitScope is alive in it (per FreeRTOS task, nests). For writing work only: the
+// storage tick task's rounds, image saves, the pre-reboot flush, OTA staging and the wlan.ini
+// import / scrub, whose reads may be part of a FatFS write or a raw writer's read-back. Never in
+// httpd's readers: a busy or dying card must not stall the API for 30 s per access.
+void sd_partitions_long_wait_enter(void);
+void sd_partitions_long_wait_exit(void);
+bool sd_partitions_long_wait(void);
+
+class SdLongWaitScope {
+public:
+    SdLongWaitScope() { sd_partitions_long_wait_enter(); }
+    ~SdLongWaitScope() { sd_partitions_long_wait_exit(); }
+    SdLongWaitScope(const SdLongWaitScope &) = delete;
+    SdLongWaitScope &operator=(const SdLongWaitScope &) = delete;
+};
 // VFS mount point of a card partition (STORAGE_RO_MOUNT etc.).
 const char *sd_partitions_mount_point(storage_part_t part);
 // Which card partition a VFS path belongs to (longest matching mount point, the same rule

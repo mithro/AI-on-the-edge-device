@@ -53,6 +53,7 @@ struct FakeDev : BlockDevice {
     uint32_t violations = 0, clear_sector_writes = 0, garbage_rewrites = 0;
     std::vector<uint32_t> violation_lbas;
     std::function<void()> on_write;    // called inside write (re-entrancy tests)
+    std::function<void()> on_read;     // called inside read (card-mutex wait tests)
 
     bool in_clear_range(uint32_t lba) const
     {
@@ -67,6 +68,9 @@ struct FakeDev : BlockDevice {
     bool read(uint32_t lba, void *buf, uint32_t count) override
     {
         read_calls++;
+        if (on_read) {
+            on_read();
+        }
         if (dead || fail_all_reads || read_calls == fail_read_at) {
             return false;
         }
@@ -203,6 +207,7 @@ struct FakeResolver : ExtentResolver {
     long calls = 0;
     bool fail = false;
     long transient_fails = 0;   // the next N resolves fail with RESOLVE_ERROR (card busy, I/O)
+    std::function<void()> on_resolve;   // called inside resolve_status (card-mutex wait tests)
     bool resolve(const std::string &path, Extent &out) override
     {
         return resolve_status(path, out) == RESOLVE_OK;
@@ -210,6 +215,9 @@ struct FakeResolver : ExtentResolver {
     Status resolve_status(const std::string &path, Extent &out) override
     {
         calls++;
+        if (on_resolve) {
+            on_resolve();
+        }
         if (transient_fails > 0) {
             transient_fails--;
             return RESOLVE_ERROR;

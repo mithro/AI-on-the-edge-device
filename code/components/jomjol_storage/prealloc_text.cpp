@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <type_traits>
 
 namespace {
 
@@ -234,8 +235,8 @@ struct PreallocTextLog::Impl {
     uint32_t spb = 8;        // sectors per block
     unsigned flush_seconds = 60;
     PreallocTextOptions opt;
-    Extent *extents = nullptr;
-    uint8_t *extent_ok = nullptr;
+    Extent *extents = nullptr;     // slot tables, one storage_big_alloc block (PSRAM) ...
+    uint8_t *extent_ok = nullptr;  // ... right after extents[slot_count]; not freed on its own
     uint8_t *mem = nullptr;  // ram (two blocks), one scratch sector, the read chunk (PSRAM)
     uint8_t *ram = nullptr;  // RAM text: [full block if full_pending][current block]
     uint8_t *buf = nullptr;  // the current block: ram, or ram + bs while full_pending
@@ -1426,8 +1427,18 @@ PreallocTextLog::PreallocTextLog(ExtentResolver *resolver, const std::string &di
     // A bad manifest must not crash-loop the device: too many slots disables the log.
     unsigned n = slot_count <= MAX_SLOTS ? slot_count : 0;
     if (n) {
-        m.extents = new (std::nothrow) Extent[n];
-        m.extent_ok = new (std::nothrow) uint8_t[n];
+        // The slot tables (12 + 1 bytes a slot, ~5.2 KiB at 400 slots) in one PSRAM block
+        // (storage_alloc.h), extents first, then extent_ok; freed with the one pointer.
+        static_assert(std::is_trivially_destructible<Extent>::value, "freed without destructors");
+        const size_t ext_bytes = (size_t)n * sizeof(Extent);
+        void *tables = storage_big_alloc(ext_bytes + n);
+        if (tables) {
+            m.extents = static_cast<Extent *>(tables);
+            for (unsigned i = 0; i < n; i++) {
+                new (&m.extents[i]) Extent();
+            }
+            m.extent_ok = static_cast<uint8_t *>(tables) + ext_bytes;
+        }
         m.mem = static_cast<uint8_t *>(storage_big_alloc(2 * m.bs + (1 + READ_CHUNK_SECTORS) * SECTOR));
         if (!m.extents || !m.extent_ok || !m.mem) {
             n = 0;
@@ -1456,8 +1467,7 @@ PreallocTextLog::~PreallocTextLog()
             m.flush_block(true);
         }
     }
-    delete[] m.extents;
-    delete[] m.extent_ok;
+    storage_big_free(m.extents);   // extent_ok lives in the same block (trivially destructible)
     storage_big_free(m.mem);
     delete impl_;
 }

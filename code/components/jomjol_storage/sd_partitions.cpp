@@ -70,18 +70,25 @@ bool part_ok(storage_part_t part)
 }
 
 // A dying card makes every command run its full timeout while holding the mutex; without a
-// limit here the web server (FatFS readers of the web pages on partition 1) and the status page
-// would wait behind it until k_fail_limit errors latch s_card_failed. A take that times out
-// fails the access with ESP_ERR_TIMEOUT and is not counted as a card error (the card did not
-// answer badly, it was busy). Readers keep the short limit. Writers get a long one: a write
-// that fails only because the card was busy can leave a FatFS file half written (firmware
-// staging, the wlan.ini scrub on partition 2), and the raw writers would count it as an I/O
-// error. The long limit covers a few full sdmmc timeouts (about 10 s per write command on a
-// dying card) and still ends if a holder never comes back. FatFS reads on the writable
-// partitions 2 and 3 take the long limit too: FatFS reads FAT and directory sectors in the
-// middle of a write, and the diskio driver cannot tell those from a plain read.
+// limit here the web server (FatFS readers of the web pages, the log and image file server,
+// image reads) and the status page would wait behind it until k_fail_limit errors latch
+// s_card_failed. A take that times out fails the access with ESP_ERR_TIMEOUT and is not counted
+// as a card error (the card did not answer badly, it was busy). Reads keep the short limit.
+// Writes get a long one: a write that fails only because the card was busy can leave a FatFS
+// file half written (firmware staging, the wlan.ini scrub on partition 2), and the raw writers
+// would count it as an I/O error. The long limit covers a few full sdmmc timeouts (about 10 s
+// per write command on a dying card) and still ends if a holder never comes back.
+// Reads take the long limit only in a task inside an SdLongWaitScope (writing work: the storage
+// tick task, image saves, OTA staging, the wlan.ini import and scrub): FatFS reads FAT and
+// directory sectors in the middle of a write, and the raw text writers read back what they
+// append, and the diskio driver cannot tell those from a plain read. Every other task (httpd,
+// MQTT) never waits more than k_lock_ticks for one card access.
 constexpr TickType_t k_lock_ticks = pdMS_TO_TICKS(1500);
 constexpr TickType_t k_write_lock_ticks = pdMS_TO_TICKS(30000);
+
+// Per task (ESP-IDF gives every FreeRTOS task its own copy of a thread_local; constant
+// initialised, so no TLS init function): nesting depth of SdLongWaitScope in this task.
+thread_local uint16_t s_long_wait_depth = 0;
 
 bool lock_card(TickType_t ticks = k_lock_ticks)
 {
@@ -122,7 +129,7 @@ void note_card_result(esp_err_t err)
 }
 
 // Card access by absolute LBA. Caller has range-checked. Takes the card mutex, waiting up to
-// k_write_lock_ticks when long_wait (writes), else k_lock_ticks.
+// k_write_lock_ticks when long_wait (writes, and reads in an SdLongWaitScope), else k_lock_ticks.
 esp_err_t card_io(bool write, uint32_t abs_lba, void *buf, uint32_t count, bool long_wait)
 {
     if (!s_card || s_card_failed) {
@@ -202,8 +209,8 @@ DRESULT dio_read(BYTE pdrv, BYTE *buff, uint32_t sector, unsigned count)
         ESP_LOGE(TAG, "read out of range: drive %d lba %" PRIu32 " count %u", pdrv, sector, count);
         return RES_PARERR;
     }
-    // Partitions 2 and 3: this read may be part of a FatFS write (see k_write_lock_ticks).
-    esp_err_t err = card_io(false, p->info.first_lba + sector, buff, count, !p->read_only);
+    // Long wait only for writing work (SdLongWaitScope): this read may be part of a FatFS write.
+    esp_err_t err = card_io(false, p->info.first_lba + sector, buff, count, sd_partitions_long_wait());
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "card read failed (0x%x)", err);
         return RES_ERROR;
@@ -507,6 +514,25 @@ bool fatfs_path(const char *vfs_path, storage_part_t *part, char *out, size_t ou
 
 } // namespace
 
+void sd_partitions_long_wait_enter(void)
+{
+    if (s_long_wait_depth < UINT16_MAX) {
+        s_long_wait_depth++;
+    }
+}
+
+void sd_partitions_long_wait_exit(void)
+{
+    if (s_long_wait_depth > 0) {
+        s_long_wait_depth--;
+    }
+}
+
+bool sd_partitions_long_wait(void)
+{
+    return s_long_wait_depth != 0;
+}
+
 esp_err_t sd_partitions_init(void)
 {
     if (s_card) {
@@ -654,7 +680,7 @@ esp_err_t sd_partitions_raw_read(storage_part_t part, uint32_t lba, void *buf, u
     if (!range_ok(p, lba, count)) {
         return ESP_ERR_INVALID_SIZE;
     }
-    return card_io(false, p.info.first_lba + lba, buf, count, false);
+    return card_io(false, p.info.first_lba + lba, buf, count, sd_partitions_long_wait());
 }
 
 esp_err_t sd_partitions_raw_write(storage_part_t part, uint32_t lba, const void *buf, uint32_t count)

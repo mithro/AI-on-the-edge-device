@@ -25,6 +25,16 @@ bool sd_partitions_is_mounted(storage_part_t)
 {
     return false;
 }
+void sd_partitions_long_wait_enter(void)
+{
+}
+void sd_partitions_long_wait_exit(void)
+{
+}
+bool sd_partitions_long_wait(void)
+{
+    return false;
+}
 bool sd_partitions_card_present(void)
 {
     return false;

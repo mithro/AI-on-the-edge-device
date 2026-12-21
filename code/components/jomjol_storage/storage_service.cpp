@@ -46,6 +46,10 @@ const uint32_t OPEN_CLEAR_BUDGET = 512;         // sectors cleared per mutex hol
 const uint32_t FLUSH_CLEAR_BUDGET = 2048;       // per step in flush_all()
 const unsigned FLUSH_OPEN_STEPS = 4;           // per log: up to 8192 sectors (a 4 MiB slot) before a reboot
 const uint32_t VERIFY_SLOTS_PER_TICK = 16;      // image slot files resolved per tick (lazy check)
+// Back-off (in tick rounds of TICK_PERIOD_MS) after a failed layout probe or slot check: 1 min,
+// doubling up to about 1 h.
+const unsigned PROBE_BACKOFF_FIRST = 12;
+const unsigned PROBE_BACKOFF_MAX = 720;
 const unsigned BEGIN_MAX_STEPS = PreallocTextLog::MAX_SLOTS + 1;
 const long FIND_ANY_DAY_DAYS = 2;               // storage_image_find(LONG_MIN): today, yesterday
 const time_t REPORT_SECONDS = 3600;             // dropped / too-big reports at most hourly
@@ -598,7 +602,9 @@ void create_image_writers(void)
 // the unflushed start moved (block write, flush) or the text is longer than the copy.
 void rtc_sync(void)
 {
-    if (!s_message) {
+    if (!s_message || s_recovered.data) {
+        // While lines recovered at boot wait for their replay the RTC copy keeps them (a second
+        // reset before the clock is set must not lose them); recovered_done() takes it over.
         return;
     }
     long day = LONG_MIN;
@@ -648,19 +654,23 @@ void rtc_sync(void)
 }
 
 // At init: take a valid RTC copy left by the previous run (reset before the 60 s flush). Only
-// with a message log to put it in; otherwise it is dropped.
+// with a message log to put it in; otherwise it is dropped. The RTC copy itself stays valid
+// (rtc_sync() leaves it alone) until the replay is done (recovered_done()), so a second reset
+// before the clock is set replays it at the next boot. A reset in the middle of the replay may
+// write some recovered lines twice; none is lost.
 void rtc_take(void)
 {
     if (s_rtc.magic != RTC_MAGIC) {
         return;
     }
-    s_rtc.magic = 0;
     if (!s_message || s_rtc.len == 0 || s_rtc.len > sizeof(s_rtc.data) ||
         PreallocImageStore::crc32(s_rtc.data, s_rtc.len, rtc_header_crc(s_rtc)) != s_rtc.crc) {
+        s_rtc.magic = 0;
         return;
     }
     s_recovered.data = static_cast<uint8_t *>(storage_big_alloc(s_rtc.len));
     if (!s_recovered.data) {
+        s_rtc.magic = 0;   // nowhere to keep it; this run's lines take the RTC copy over
         return;
     }
     memcpy(s_recovered.data, s_rtc.data, s_rtc.len);
@@ -671,6 +681,17 @@ void rtc_take(void)
     s_recovered.line_start = (s_rtc.flags & RTC_LINE_START) != 0;
     s_recovered.checked = false;
     s_recovered.header_done = false;
+}
+
+// The replay is done (every recovered line went into this run's message log or was counted as
+// dropped): drop the boot copy and mirror this run's RAM text from now on. The old copy is
+// invalidated first: rtc_sync() would otherwise append to it if its day and position happened to
+// equal those of the RAM text. Mutex held.
+void recovered_done(void)
+{
+    recovered_free();
+    s_rtc.magic = 0;
+    rtc_sync();
 }
 
 // Before the replay: skip what is already on the card (a reset between a block write or flush
@@ -818,7 +839,7 @@ bool drain(time_t now, uint32_t budget, unsigned max_opens)
             }
             s_recovered.off += nl ? n + 1 : n;
         }
-        recovered_free();
+        recovered_done();
     }
     QueueEntry e;
     while (queue_peek(e)) {
@@ -941,12 +962,17 @@ void tick_images(time_t now)
                     ESP_LOGW(TAG, "image store %s: slot layout not confirmed, resolving each slot",
                              w->kind.c_str());
                 }
-                w->probe_backoff = w->probe_backoff ? std::min(w->probe_backoff * 2, 720u) : 12u;
+                w->probe_backoff = w->probe_backoff ? std::min(w->probe_backoff * 2, PROBE_BACKOFF_MAX)
+                                                    : PROBE_BACKOFF_FIRST;
                 w->probe_wait = w->probe_backoff;
             }
         } else if (more) {
+            if (w->probe_wait > 0) {   // the last slot check failed for a reason that may pass
+                w->probe_wait--;
+                continue;
+            }
             // No mutex. A transient failure (card mutex timeout, I/O error, no memory) keeps the
-            // verified window and the same range is checked again next tick.
+            // verified window and the same range is checked again after the back-off.
             PreallocImageStore::ProbeResult r = st->probe_range_status(l, first, count);
             bool dropped = false;
             {
@@ -961,8 +987,18 @@ void tick_images(time_t now)
                 LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Image store " + w->kind +
                                     ": slot files are not in prep-tool order; each slot is resolved");
             } else if (r == PreallocImageStore::PROBE_ERROR) {
-                ESP_LOGW(TAG, "image store %s: slot check from %u failed (card busy or I/O error), "
-                              "retried next tick", w->kind.c_str(), (unsigned)first);
+                // Warn on the first failure of a run, then about once an hour (at the cap).
+                const bool warn = w->probe_backoff == 0 || w->probe_backoff >= PROBE_BACKOFF_MAX;
+                w->probe_backoff = w->probe_backoff ? std::min(w->probe_backoff * 2, PROBE_BACKOFF_MAX)
+                                                    : PROBE_BACKOFF_FIRST;
+                w->probe_wait = w->probe_backoff;
+                if (warn) {
+                    ESP_LOGW(TAG, "image store %s: slot check from %u failed (card busy or I/O error), "
+                                  "retried in about %u min", w->kind.c_str(), (unsigned)first,
+                             w->probe_backoff / PROBE_BACKOFF_FIRST);
+                }
+            } else {
+                w->probe_backoff = 0;
             }
         }
     }
@@ -978,6 +1014,9 @@ bool tick_once(void)
     if (!s_ready || !part_ok(STORAGE_PART_LOG)) {
         return false;
     }
+    // Writing work: the writers' read-backs and FatFS resolves may wait up to 30 s for the card
+    // mutex (sd_partitions.h). Only this task's reads; httpd's keep the 1.5 s limit.
+    SdLongWaitScope long_wait;
     bool more;
     time_t now;
     {
@@ -1145,6 +1184,7 @@ void storage_service_flush_all(void)
         ESP_LOGW(TAG, "flush_all: storage busy, RAM log lines not written");
         return;
     }
+    SdLongWaitScope long_wait;   // writing work before a reboot: see tick_once()
     time_t now = storage_now();
     // Feed queued lines first (a day still being opened gets a few larger steps, per log).
     const unsigned steps = FLUSH_OPEN_STEPS * (unsigned)(s_text.size() + 1);
@@ -1155,9 +1195,11 @@ void storage_service_flush_all(void)
         w->log->flush();
         clean = clean && !w->log->dirty();
     }
-    if (clean) {
+    if (clean && !s_recovered.data) {
         s_rtc.magic = 0;   // everything is on the card: nothing to recover after this reboot
     } else {
+        // Not clean: mirror the RAM text. Lines recovered at boot not replayed yet (the clock
+        // was never set): rtc_sync() keeps their RTC copy for the next boot.
         rtc_sync();
     }
 }
@@ -1366,6 +1408,7 @@ bool storage_image_save(const char *kind, const std::string &name, const uint8_t
         w->too_big++;   // reported in the log at most hourly by the tick task
         return false;
     }
+    SdLongWaitScope long_wait;   // writing work (the flow task): see tick_once()
     // Ring recovery if the tick task has not finished it yet: one index day per mutex hold.
     for (unsigned i = 0; i < BEGIN_MAX_STEPS; i++) {
         Lock lock(LOCK_IO_TICKS);

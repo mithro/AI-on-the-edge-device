@@ -282,7 +282,8 @@ Each public call is also a try-lock on an atomic flag, so an overlapping call is
 append counted as dropped) instead of interleaving.
 
 RAM: each text log's two blocks, one scratch sector and a 16-sector read chunk (16.5 KiB) are in
-PSRAM (`storage_alloc.h`; internal RAM only as a fallback). The card driver copies such buffers
+PSRAM (`storage_alloc.h`; internal RAM only as a fallback), and so are its slot tables (cached
+extent and a valid flag, 13 bytes a slot: about 5.2 KiB for a 400-slot index), in one block. The card driver copies such buffers
 through its 4 KiB internal bounce buffer. The zero block used for clearing is `const` (flash).
 
 ### Partition 3: images (all preallocated)
@@ -303,7 +304,8 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
   (a slot file missing, empty, fragmented or not at its computed place) turns computed extents off
   until reboot (every save resolves its slot). A check that fails for a reason that may pass (the
   card mutex timed out, an I/O error, no memory; `ExtentResolver::resolve_status()` tells them
-  apart) keeps the verified window and checks the same slots again next tick. A sample probe that
+  apart) keeps the verified window and checks the same slots again after a back-off: 1 min,
+  doubling up to about 1 h (warned at the first failure, then about hourly), reset by a good check. A sample probe that
   fails is retried after 1 min, doubling up to about 1 h; a failed image write drops the layout and
   it is probed again (the card may have been swapped). The prep tool must keep this order; read_card.py
   and the tools' tests check it.
@@ -427,12 +429,24 @@ work out of the tasks that log:
   written, in order, to today's message log with the first lines after the time sync (followed
   by the "Start" block of `time_sntp.cpp`). With no card they are freed
   (`storage_service_discard_pending()`, called by ClassLogFile when the card is unusable).
-- The card mutex in `sd_partitions.cpp` (FatFS and raw I/O) is taken with a 1.5 s limit by
-  readers (raw reads, FatFS on the read-only partition 1, the card status): a dying card cannot
-  stall httpd for the ~15 s it takes to latch "card failed"; such a timeout fails that access with
-  ESP_ERR_TIMEOUT and does not count as a card error. Writers wait up to 30 s (raw writes, and
-  every FatFS access to partitions 2 and 3, whose reads may be part of a FatFS write: firmware
-  staging, the wlan.ini scrub), so a busy card does not fail a write partway.
+- The card mutex in `sd_partitions.cpp` (FatFS and raw I/O) is taken with a 1.5 s limit for every
+  read (raw reads, FatFS reads on any partition, the card status): a dying card cannot stall httpd
+  (the file server's `/sdcard/log` and `/sdcard/img`, image reads, web pages) for the ~15 s it
+  takes to latch "card failed"; such a timeout fails that access with ESP_ERR_TIMEOUT and does not
+  count as a card error. Writes (raw and FatFS) wait up to 30 s, so a busy card does not fail a
+  write partway. Reads wait up to 30 s too only in a task inside an `SdLongWaitScope`
+  (`sd_partitions.h`, a per-task depth in a `thread_local`), because they may be part of a write
+  (FatFS reads FAT and directory sectors in the middle of a write; the text writers read back
+  their end and block): the tick task's rounds (`tick_once()`), `storage_image_save()` (flow task),
+  `storage_service_flush_all()` (before a reboot), the file server's upload and delete handlers
+  (OTA staging into `/sdcard/firmware`, setup files), `delete_all_in_directory()`, `unzip()` /
+  `unzip_new()`, and the WiFi task's import of the card's `wlan.ini` with its scrub
+  (`connect_wlan.cpp`). Without the tick task the logging task's own card work keeps the 1.5 s
+  limit (it may be httpd). FatFS's own volume lock (`CONFIG_FATFS_TIMEOUT_MS`, 10 s) still makes a
+  FatFS call on partition 2 or 3 wait while another task's FatFS call on that volume runs.
+  Not yet scoped (files owned by other work): `server_ota.cpp`'s own FatFS writes (`update.txt`,
+  reading the staged model for `ota_install_model`) and `read_wlanini.cpp`'s boot-time recovery of
+  card `wlan.ini.tmp` / `.bak` files; their reads keep 1.5 s.
 
 ### Crash recovery (RTC memory)
 
@@ -446,7 +460,11 @@ or a flush), right after every write of the message log (in the tick task before
 is ticked), and cleared once everything is on the card, including by
 `storage_service_flush_all()` before planned reboots and OTA restarts. After a panic, watchdog or
 brownout reset the next boot takes a valid copy and, once the clock is set, writes a note line
-and the recovered lines into today's message log before anything else. Before that it compares
+and the recovered lines into today's message log before anything else. The RTC copy stays valid
+until that replay is done (the RTC mirror is not updated while recovered lines wait), so further
+resets before the clock is set, crashes or planned reboots, replay it at the next boot; then the
+copy is dropped and the mirror takes this run's RAM text (with the replayed lines) at once. A
+reset in the middle of the replay may write some recovered lines twice but loses none. Before the replay it compares
 the copy with the card at the same day and position: lines already there (a reset between a
 block write and the RTC update) are skipped. A copy that does not start at a line start (a block
 write cut a line, so its head is on the card or was in a block written since) drops the bytes up

@@ -39,6 +39,7 @@
 #include "basic_auth.h"
 #include "Helper.h"
 #include "statusled.h"
+#include "sd_partitions.h"
 
 #include "../../include/defines.h"
 
@@ -1068,6 +1069,9 @@ static void task_wlan_card_import(void *pvParameter)
 	}
 
 	if (wlanConfigSource == WLAN_CONFIG_SOURCE_CARD) {	// Got an IP with the SD card settings
+		/* Writing work in this task (the card copy is overwritten and deleted): its card reads, part of the
+		 * FatFS writes, may wait up to 30 s for a busy card instead of failing the scrub partway (sd_partitions.h) */
+		SdLongWaitScope long_wait;
 		if (ImportWlanCardFile()) {
 			wifi_store_imported_settings();
 			wifi_apply_imported_settings();

@@ -72,6 +72,20 @@ bool sd_partitions_card_present(void)
 {
     return true;
 }
+// Per thread, as the device's is per FreeRTOS task.
+static thread_local int g_long_wait_depth = 0;
+void sd_partitions_long_wait_enter(void)
+{
+    g_long_wait_depth++;
+}
+void sd_partitions_long_wait_exit(void)
+{
+    g_long_wait_depth--;
+}
+bool sd_partitions_long_wait(void)
+{
+    return g_long_wait_depth > 0;
+}
 bool SdExtentResolver::resolve(const std::string &path, Extent &out)
 {
     return g_res && g_res->resolve(path, out);
@@ -622,9 +636,150 @@ static void test_layout_probe_transient_error()
     CHECK(stats().find("\"layout\":\"computed\"") != std::string::npos);
     CHECK(stats().find("\"layout_verified\":0") != std::string::npos);
     CHECK(!log_has("not in prep-tool order"));
+    // r4: retried after a back-off of 12 rounds (1 min), not every round.
+    long calls = c.res.calls;
+    ticks(12);
+    CHECK(c.res.calls == calls);
+    CHECK(stats().find("\"layout_verified\":0") != std::string::npos);
     ticks(4);
     CHECK(stats().find("\"layout_verified\":40") != std::string::npos);
     CHECK(stats().find("\"layout\":\"computed\"") != std::string::npos);
+}
+
+static void test_slot_check_error_backs_off()
+{
+    // r4: a slot check that keeps failing (PROBE_ERROR) backs off 12, 24, 48 ... rounds up to
+    // 720 (about 1 h at 5 s), instead of resolving slot files every round forever.
+    reset_all();
+    Card c;
+    g_fake_now = local_time(2026, 12, 21, 12, 0);
+    CHECK(storage_service_init());
+    for (int i = 0; i < 10 && stats().find("\"layout\":\"computed\"") == std::string::npos; i++) {
+        ticks(1);
+    }
+    CHECK(stats().find("\"layout\":\"computed\"") != std::string::npos);
+    c.res.transient_fails = 1000000;
+    long before = c.res.calls;
+    // Nine failed checks: each takes a round, then waits 12, 24, ..., 384, 720, 720 rounds.
+    ticks(9 + 12 + 24 + 48 + 96 + 192 + 384 + 720 + 720);
+    CHECK_EQ(c.res.calls - before, 9);
+    CHECK(stats().find("\"layout\":\"computed\"") != std::string::npos);   // never dropped
+    c.res.transient_fails = 0;
+    ticks(720);   // still waiting after the ninth failure
+    CHECK(stats().find("\"layout_verified\":0") != std::string::npos);
+    ticks(3);     // three checks of 16 slots
+    CHECK(stats().find("\"layout_verified\":40") != std::string::npos);
+}
+
+static void test_long_wait_only_for_writers()
+{
+    // r4: card reads wait up to 30 s for the card mutex only in writing work (the tick task's
+    // rounds, image saves, flush_all); readers (httpd: text chunks, image lookups) keep 1.5 s.
+    reset_all();
+    Card c;
+    long short_io = 0, long_io = 0;
+    auto note = [&]() { (sd_partitions_long_wait() ? long_io : short_io)++; };
+    c.log.on_read = note;
+    c.img.on_read = note;
+    c.res.on_resolve = note;
+    g_fake_now = local_time(2026, 12, 21, 13, 0);
+    long day = PreallocTextLog::day_number(g_fake_now);
+    CHECK(storage_service_init());
+    short_io = long_io = 0;
+    for (int i = 0; i < 12; i++) {
+        append("message", "line " + std::to_string(i));
+        ticks(1);   // header scan, day open, end search, ring recovery, layout probe and check
+    }
+    CHECK(long_io > 0);
+    CHECK(short_io == 0);
+    CHECK(!sd_partitions_long_wait());
+    std::string j = jpeg(1000, 0x11);
+    short_io = long_io = 0;
+    CHECK(storage_image_save("roi", "a/x.jpg", reinterpret_cast<const uint8_t *>(j.data()), j.size(), nullptr));
+    CHECK(short_io == 0);
+    CHECK(!sd_partitions_long_wait());
+    storage_service_flush_all();
+    CHECK(short_io == 0);
+    // Readers (httpd), of yesterday (on the card, not in RAM).
+    g_fake_now += 86400;
+    for (int i = 0; i < 6; i++) {
+        append("message", "next day " + std::to_string(i));
+        ticks(1);
+    }
+    short_io = long_io = 0;
+    char buf[512];
+    size_t got = 0;
+    uint64_t next = 0;
+    bool eof = false;
+    CHECK(storage_text_read_chunk("message", day, 0, buf, sizeof(buf), &got, &next, &eof));
+    storage_image_entry_t e;
+    CHECK(storage_image_find("roi", 0, day, &e));
+    CHECK(short_io > 0);
+    CHECK(long_io == 0);
+    CHECK(!sd_partitions_long_wait());
+}
+
+static void test_rtc_kept_until_replayed()
+{
+    // r4: the RTC copy stays valid until its lines are replayed, so resets before the clock is
+    // set (a crash or a planned reboot) do not lose them; once replayed, the RTC copy mirrors
+    // this run's RAM text (with the replayed lines) again.
+    reset_all();
+    Card c;
+    g_fake_now = local_time(2026, 12, 21, 11, 0);
+    long day = PreallocTextLog::day_number(g_fake_now);
+    CHECK(storage_service_init());
+    append("message", "kept line A");
+    ticks(1);
+    storage_service_flush_all();
+    append("message", "unflushed line B");
+    ticks(1);
+    // Crash 1, then a boot without a clock.
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    g_fake_now = 100;
+    CHECK(storage_service_init());
+    CHECK(log_has("RTC memory"));
+    ticks(3);   // nothing can be replayed without a clock
+    // Crash 2, again no clock.
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    g_fake_now = 200;
+    CHECK(storage_service_init());
+    CHECK(log_has("RTC memory"));
+    ticks(2);
+    storage_service_flush_all();   // a planned reboot before the clock is set keeps it too
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    g_fake_now = 300;
+    CHECK(storage_service_init());
+    CHECK(log_has("RTC memory"));
+    std::string t0 = c.msg_text(slot_of(day, TSLOTS));
+    CHECK(t0.find("unflushed line B") == std::string::npos);
+    // The clock is set: the lines are replayed into RAM (not on the card yet) ...
+    g_fake_now = local_time(2026, 12, 21, 11, 10);
+    ticks(2);
+    CHECK(c.msg_text(slot_of(day, TSLOTS)).find("unflushed line B") == std::string::npos);
+    CHECK(stats().find("\"rtc_recovery_pending\":0") != std::string::npos);
+    // ... and a crash now still keeps them (the RTC copy mirrors the RAM text again).
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    CHECK(storage_service_init());
+    CHECK(log_has("RTC memory"));
+    ticks(2);
+    storage_service_flush_all();
+    std::string t = c.msg_text(slot_of(day, TSLOTS));
+    if (getenv("DUMP")) {
+        fprintf(stderr, "%s\n", t.c_str());
+    }
+    size_t a = t.find("kept line A"), b = t.find("unflushed line B");
+    CHECK(a != std::string::npos && b != std::string::npos && a < b);
+    CHECK(b == t.rfind("unflushed line B"));   // exactly once
+    // Everything is on the card: nothing to recover after the next reboot.
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    CHECK(storage_service_init());
+    CHECK(!log_has("RTC memory"));
 }
 
 static void test_append_never_writes_in_deferred_mode()
@@ -926,6 +1081,9 @@ int main()
         {"rtc_replay_skips_what_is_on_the_card", test_rtc_replay_skips_what_is_on_the_card},
         {"queued_line_keeps_its_day", test_queued_line_keeps_its_day},
         {"no_tick_task_feeds_queue_and_mirrors", test_no_tick_task_feeds_queue_and_mirrors},
+        {"slot_check_error_backs_off", test_slot_check_error_backs_off},
+        {"long_wait_only_for_writers", test_long_wait_only_for_writers},
+        {"rtc_kept_until_replayed", test_rtc_kept_until_replayed},
     };
     for (auto &t : tests) {
         int before = g_failures;
