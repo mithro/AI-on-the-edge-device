@@ -67,9 +67,14 @@ This firmware mounts the settings partition in flash at `/sdcard/config`, which 
 2. Prepare a new card (or the same card, which erases it) with `tools/sdcard/prepare_sdcard.py`,
    passing that folder with `--config-dir`: it becomes `config_seed/` on partition 1 and its
    `*.tflite` files go to `models/`. See `tools/sdcard/README.md`.
+   To keep the WiFi settings, also copy the old card's top-level `wlan.ini` into that folder
+   (or use `--from-old-card`, which takes it): it is put at the top of partition 2, never into
+   `config_seed/`.
 3. Flash the firmware as above and boot with the new card. The first boot formats the settings
    partition and copies `config_seed/` into it (models stay on the card; `Model = /config/...`
-   lines are rewritten to `/ro/models/...`).
+   lines are rewritten to `/ro/models/...`). It connects with the card's `wlan.ini`, copies it
+   into flash once the connection worked and then deletes it from the card
+   (`docs-fork/wifi-in-flash.md`).
 
 If there is no `config.ini` in flash and no `config_seed/` on the card, the log says so at error
 level and the camera runs unconfigured: WiFi (from the WiFi settings work), the API and
