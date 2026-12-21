@@ -2075,6 +2075,17 @@
             <td>$TOOLTIP_System_Hostname</td>
         </tr>
 
+        <tr class="expert" unused_id="System_AllowedHosts">
+            <td class="indent1">
+                <input type="checkbox" id="System_AllowedHosts_enabled" value="1"  onclick = 'InvertEnableItem("System", "AllowedHosts")' unchecked >
+                <label for=System_AllowedHosts_enabled><class id="System_AllowedHosts_text" style="color:black;">Allowed Host Names</class></label>
+            </td>
+            <td>
+                <input type="text" id="System_AllowedHosts_value1" maxlength="400" pattern="[A-Za-z0-9._,\-]*" placeholder="cam.example.net,watermeter.lan">
+            </td>
+            <td>$TOOLTIP_System_AllowedHosts</td>
+        </tr>
+
         <tr class="expert" unused_id="System_RSSIThreshold">
             <td class="indent1">
                 <input type="checkbox" id="System_RSSIThreshold_enabled" value="1"  onclick = 'InvertEnableItem("System", "RSSIThreshold")' unchecked >
@@ -2512,6 +2523,7 @@ function UpdateInput() {
     WriteParameter(param, category, "System", "Tooltip", false);
     WriteParameter(param, category, "System", "TimeZone", true);
     WriteParameter(param, category, "System", "Hostname", true);
+    WriteParameter(param, category, "System", "AllowedHosts", true);
     WriteParameter(param, category, "System", "TimeServer", true);
     WriteParameter(param, category, "System", "RSSIThreshold", true);
     WriteParameter(param, category, "System", "CPUFrequency", true);
@@ -2696,6 +2708,7 @@ function ReadParameterAll() {
     ReadParameter(param, "System", "Tooltip", false);
     ReadParameter(param, "System", "TimeZone", true);
     ReadParameter(param, "System", "Hostname", true);
+    ReadParameter(param, "System", "AllowedHosts", true);
     ReadParameter(param, "System", "TimeServer", true);
     ReadParameter(param, "System", "RSSIThreshold", true);
     ReadParameter(param, "System", "CPUFrequency", true);

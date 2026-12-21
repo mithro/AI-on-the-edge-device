@@ -34,6 +34,9 @@ extern "C" {
 // fork (jomjol_syslog): [Syslog] settings collected while InitFlow() reads config.ini and
 // applied at its end, so a reload (or a removed section) takes effect live.
 static syslog_config_t syslogPending;
+// fork: [System] AllowedHosts (Host header check, basic_auth_host_ok()), collected the same way: a removed
+// key or a commented-out [System] section clears the list at the next InitFlow().
+static std::string allowedHostsPending;
 
 static const char* TAG = "FLOWCTRL";
 
@@ -328,6 +331,7 @@ void ClassFlowControll::InitFlow(std::string config)
     string line;
     flowpostprocessing = NULL;
     syslog_config_defaults(&syslogPending); // fork (jomjol_syslog): no/commented section = off
+    allowedHostsPending.clear();            // fork: no/commented [System] AllowedHosts = no extra names
 
     ClassFlow* cfc;
     FILE* pFile;
@@ -365,6 +369,11 @@ void ClassFlowControll::InitFlow(std::string config)
     fclose(pFile);
 
     syslog_configure(&syslogPending); // fork (jomjol_syslog)
+
+    std::string rejected = basic_auth_set_allowed_hosts(allowedHostsPending); // fork: Host header check names
+    if (!rejected.empty()) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "[System] AllowedHosts: ignored invalid names: " + rejected);
+    }
 }
 
 std::string* ClassFlowControll::getActStatusWithTime()
@@ -668,6 +677,13 @@ bool ClassFlowControll::ReadParameter(FILE* pfile, string& aktparamgraph)
                 fclose(pfile);
                 LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Rebooting to activate new HOSTNAME...");             
                 doReboot();
+            }
+        }
+
+        if (toUpper(splitted[0]) == "ALLOWEDHOSTS") { // fork: names separated by commas and / or spaces
+            allowedHostsPending.clear();
+            for (size_t i = 1; i < splitted.size(); i++) {
+                allowedHostsPending += splitted[i] + " ";
             }
         }
 

@@ -206,7 +206,8 @@ esp_err_t reboot_handlerAP(httpd_req_t *req)
 
 
 /* WPA password of the WiFi settings form: empty (open WLAN), 8 to 63 characters (passphrase) or exactly 64 hex digits
- * (pre-shared key). Stricter than the wlan.ini parser (which takes any length up to 63 for older setups) */
+ * (pre-shared key). Stricter than the wlan.ini parser, which takes any length up to 63 characters (also 1 to 7, for
+ * older setups) or exactly 64 hex digits (read_wlanini.cpp, WLAN_MAX_PASSWORD_LENGTH) */
 static bool WlanSetupPasswordValid(const std::string &pwd)
 {
     if (pwd.empty())

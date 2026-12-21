@@ -40,6 +40,8 @@
 #include "statusled.h"
 #include "sdcard_check.h"
 #include "syslog.h"
+#include "wlan_secret_path.h"
+#include <dirent.h>
 
 #include "../../include/defines.h"
 
@@ -223,6 +225,40 @@ static void ImportWlanFromReadOnlyCard(void)
                                            "re-prepare the card with tools/sdcard to remove the password from it");
 }
 
+// True if dir (a folder on the read-only card partition 1) holds a wlan.ini or a copy of it (isWlanSecretFile)
+static bool ReadOnlyDirHoldsWlanSecret(const char *dir)
+{
+    DIR *d = opendir(dir);
+    if (d == NULL) {
+        return false;
+    }
+    bool found = false;
+    struct dirent *entry;
+    while (!found && ((entry = readdir(d)) != NULL)) {
+        found = (entry->d_type != DT_DIR) && isWlanSecretFile(entry->d_name);
+    }
+    closedir(d);
+    return found;
+}
+
+// A WiFi password that stays on the read-only card partition 1 (the firmware cannot delete it there): found
+// once at boot (the partition is never written while mounted) and shown in /api/v1/storage and /sysinfo as
+// "wlan_secret_on_readonly_card", so it is not only a log line.
+static void CheckWlanSecretOnReadOnlyCard(void)
+{
+    bool found = false;
+    if (sd_partitions_is_mounted(STORAGE_PART_RO) && !sd_partitions_card_failed()) {
+        found = ReadOnlyDirHoldsWlanSecret(STORAGE_SEED_DIR) ||          // older prep tool: config_seed/wlan.ini
+                ReadOnlyDirHoldsWlanSecret(STORAGE_RO_MOUNT) ||          // stock card: top-level wlan.ini
+                ReadOnlyDirHoldsWlanSecret(STORAGE_LEGACY_CONFIG_DIR);   // stock card: config/wlan.ini
+    }
+    set_wlan_secret_on_readonly_card(found);
+    if (found) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "A wlan.ini (WiFi password) is on the read-only card partition 1, where it "
+                                               "can never be deleted: re-prepare the card with tools/sdcard");
+    }
+}
+
 // Apply the [Syslog] section of config.ini (settings partition in flash) right after storage
 // init, so remote syslog also works on a boot with no card, where InitFlow() never runs.
 // Same rules as ClassFlowControll::ReadParameter: a missing or commented-out ";[Syslog]"
@@ -274,6 +310,46 @@ static void Init_Syslog_From_Config(void)
     syslog_configure(&cfg);
 }
 
+// Apply [System] AllowedHosts of config.ini (settings partition in flash): extra names the Host header check
+// accepts (basic_auth_host_ok()), also on a boot with no card, where InitFlow() never runs. InitFlow() applies
+// it again when the flow starts (and after a reload). A missing key or a commented-out ";[System]" section
+// means no extra names.
+static void Init_AllowedHosts_From_Config(void)
+{
+    std::string value;
+    FILE *f = fopen(CONFIG_FILE, "r");
+    if (f != NULL) {
+        char buf[512];
+        bool inSection = false;
+        while (fgets(buf, sizeof(buf), f) != NULL) {
+            std::string line = trim(std::string(buf));
+            if (line.empty() || line[0] == ';' || line[0] == '#') {
+                if (line.size() > 1 && line[0] == ';' && line[1] == '[') {
+                    inSection = false; // commented-out section header
+                }
+                continue;
+            }
+            if (line[0] == '[') {
+                inSection = (toUpper(line) == "[SYSTEM]");
+                continue;
+            }
+            size_t eq = line.find('=');
+            if (inSection && (eq != std::string::npos) && (toUpper(trim(line.substr(0, eq))) == "ALLOWEDHOSTS")) {
+                value = trim(line.substr(eq + 1));
+            }
+        }
+        fclose(f);
+    }
+
+    std::string rejected = basic_auth_set_allowed_hosts(value);
+    if (!rejected.empty()) {
+        ESP_LOGW(TAG, "[System] AllowedHosts: ignored invalid names: %s", rejected.c_str());
+    }
+    if (basic_auth_allowed_host_count() > 0) {
+        ESP_LOGI(TAG, "[System] AllowedHosts: %u extra host name(s) for the Host header check", (unsigned)basic_auth_allowed_host_count());
+    }
+}
+
 extern "C" void app_main(void)
 {
     // Planned-reboot marker (RTC RAM): read and clear it before anything else, so that a crash in any
@@ -323,8 +399,10 @@ extern "C" void app_main(void)
     }
     if (settings_fs_mounted() || settings_fs_legacy_mounted()) {
         Init_Syslog_From_Config(); // remote syslog with or without a card
+        Init_AllowedHosts_From_Config(); // Host header check names, with or without a card
     }
     ImportWlanFromReadOnlyCard(); // only if flash has no WiFi settings yet
+    CheckWlanSecretOnReadOnlyCard();
 
     // fork (storage split): no log directories are created any more. The message log and the
     // data CSV are preallocated slot files on partition 2 (made by tools/sdcard/prepare_sdcard.py).

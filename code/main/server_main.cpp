@@ -412,6 +412,19 @@ esp_err_t img_tmp_virtual_handler(httpd_req_t *req)
 }
 
 
+static volatile bool s_wlan_secret_on_ro_card = false;
+
+void set_wlan_secret_on_readonly_card(bool present)
+{
+    s_wlan_secret_on_ro_card = present;
+}
+
+bool wlan_secret_on_readonly_card(void)
+{
+    return s_wlan_secret_on_ro_card;
+}
+
+
 esp_err_t sysinfo_handler(httpd_req_t *req)
 {
     std::string zw;
@@ -435,7 +448,8 @@ esp_err_t sysinfo_handler(httpd_req_t *req)
         "\"cputemp\": \"" + cputemp + "\"," +
         "\"hostname\": \"" + getHostname() + "\"," +
         "\"IPv4\": \"" + getIPAddress() + "\"," +
-        "\"freeHeapMem\": \"" + freeheapmem + "\"" +
+        "\"freeHeapMem\": \"" + freeheapmem + "\"," +
+        "\"wlan_secret_on_readonly_card\": " + (wlan_secret_on_readonly_card() ? "true" : "false") +
         "}]";
 
     httpd_resp_set_type(req, "application/json");
@@ -493,6 +507,9 @@ esp_err_t storage_api_handler(httpd_req_t *req)
         json_str(out, "card_name", getSDCardName());
         out += ",\"card_capacity_mb\":" + getSDCardCapacity();
     }
+    out += ",";
+    // A wlan.ini (WiFi + HTTP passwords) on the read-only card partition 1 (checked at boot): re-prepare the card
+    json_bool(out, "wlan_secret_on_readonly_card", wlan_secret_on_readonly_card());
     out += ",\"settings\":{";
     json_bool(out, "mounted", settings_fs_mounted());
     out += ",";

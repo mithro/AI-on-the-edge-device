@@ -216,7 +216,7 @@ static bool is_sub_mount_name(const char *name)
  * a list of all files and folders under the requested path.
  * In case of SPIFFS this returns empty list when path is any
  * string other than '/', since SPIFFS doesn't support directories */
-static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const char *uripath, bool readonly)
+static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const char *uripath, bool readonly, bool sensitive)
 {
     char entrypath[FILE_PATH_MAX];
     char entrysize[16];
@@ -267,7 +267,9 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
         return ESP_FAIL;
     }
 
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    if (!sensitive) {   // never let a page on another site read a sensitive listing (server_path_read_sensitive)
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    }
 
     // Send HTML file header
     httpd_resp_sendstr_chunk(req, "<!DOCTYPE html><html lang=\"en\" xml:lang=\"en\"><head>");
@@ -339,6 +341,11 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
         strlcpy(entrypath + dirpath_len, entry->d_name, sizeof(entrypath) - dirpath_len);
         ESP_LOGD(TAG, "Entrypath: %s", entrypath);
+        // Never served, so not listed either: ro/config_seed/ (old passwords and keys that can never be
+        // deleted from the read-only partition), names that may resolve to another file (server_path_read_refused)
+        if (server_path_read_refused(entrypath)) {
+            continue;
+        }
 
         if (stat(entrypath, &entry_stat) == -1) {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to stat " + std::string(entrytype) + ": " + std::string(entry->d_name));
@@ -435,6 +442,26 @@ static esp_err_t download_get_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    /* config.ini (MQTT password, InfluxDB token), certificate keys and the paths below: only for a Host header
+     * that names this device or with valid basic auth credentials (DNS rebinding: a page on another site whose
+     * name resolves to the camera's IP must not read them), and never with "Access-Control-Allow-Origin: *". */
+    const bool sensitive = server_path_read_sensitive(filepath);
+    if (sensitive && !basic_auth_host_ok(req)) {
+        return basic_auth_send_host_rejected(req);
+    }
+    /* Never served or listed: wlan.ini (404 as if missing), the read-only partition's config_seed/ (it can hold an
+     * old config.ini and certificate keys that can never be deleted there), a stock card's config/ on partition 1,
+     * and names that may resolve to another file than they read */
+    if (server_path_read_refused(filepath)) {
+        if (isWlanSecretFile(filepath)) {
+            httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, get404());
+            return ESP_FAIL;
+        }
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Refused to serve " + std::string(filepath));
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not served: settings seed on the read-only card partition, or an ambiguous file name");
+        return ESP_FAIL;
+    }
+
     /* Card partition of this path not mounted (no card, missing partition): serve the
      * built-in page instead of a bare 404, so a human sees what is wrong. */
     storage_part_t part;
@@ -464,7 +491,7 @@ static esp_err_t download_get_handler(httpd_req_t *req)
         }
 
         ESP_LOGD(TAG, "uri: %s, filename: %s, filepath: %s", req->uri, filename, filepath);
-        return http_resp_dir_html(req, filepath, filename, readonly);
+        return http_resp_dir_html(req, filepath, filename, readonly, sensitive);
     }
 
     // wlan.ini (and its copies) is never served: isWlanSecretFile() checks every component of the
@@ -488,7 +515,9 @@ static esp_err_t download_get_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    if (!sensitive) {   // never let a page on another site read config.ini or a key (server_path_read_sensitive)
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    }
 
     ESP_LOGD(TAG, "Sending file: %s (%ld bytes)...", filename, file_stat.st_size);
     set_content_type_from_file(req, filename);

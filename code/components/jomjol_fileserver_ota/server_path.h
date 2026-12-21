@@ -31,4 +31,21 @@ bool server_path_protected(const char *vfs_path);
 // by the same matching rules, and is not protected (no wlan.ini, no ALIGNPAD.SYS).
 bool server_path_in_img_tmp(const char *vfs_path);
 
+// ---- Paths the web must not read or list (GET /fileserver/...) ----
+// True if vfs_path must never be served or listed:
+//   wlan.ini and its copies        (isWlanSecretFile, any folder)
+//   /sdcard/ro/config_seed/**      the seed of the settings partition on the read-only card partition 1:
+//                                  it may hold an old config.ini (MQTT password, InfluxDB token) and
+//                                  certificate keys that can never be deleted from there
+//   /sdcard/ro/config/**           the same for a stock (unprepared) card mounted as partition 1
+//   an ambiguous path              ("." / ".." names, '~' FAT short names such as CONFIG~1, '\\',
+//                                  control characters, bytes >= 0x80): it may resolve to one of the above
+// Same matching rules as server_path_protected() (case-insensitive, separators collapsed, trailing
+// dots / spaces ignored).
+bool server_path_read_refused(const char *vfs_path);
+// True if reading vfs_path needs the Host header check (basic_auth_host_ok(), DNS rebinding) and must
+// not be sent with "Access-Control-Allow-Origin: *": the settings partition /sdcard/config/** (config.ini
+// with MQTT / InfluxDB passwords, certificate keys) and every path server_path_read_refused() refuses.
+bool server_path_read_sensitive(const char *vfs_path);
+
 #endif //SERVER_PATH_H

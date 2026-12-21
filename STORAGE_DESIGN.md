@@ -69,7 +69,16 @@ where it can: see "Upgrading from a stock card".
   directly. A wlan.ini that can only be read from the read-only partition 1 (`config_seed/wlan.ini`
   from an older prep tool, or the top of a stock card) is copied into flash once at boot, only if
   flash has no wlan.ini and partition 2 has none; it is never deleted from partition 1 (main.cpp
-  `ImportWlanFromReadOnlyCard`).
+  `ImportWlanFromReadOnlyCard`). Any wlan.ini (or copy) found at boot in `config_seed/`, at the top
+  of partition 1 or in a stock card's `config/` sets `"wlan_secret_on_readonly_card": true` in
+  `/api/v1/storage` and `/sysinfo` (main.cpp `CheckWlanSecretOnReadOnlyCard`, logged as a warning).
+- Reading over HTTP (`server_path_read_refused` / `server_path_read_sensitive`, server_path.cpp):
+  the file server never lists or serves `/sdcard/ro/config_seed/**` or a stock card's
+  `/sdcard/ro/config/**` (an old config.ini with MQTT / InfluxDB passwords and certificate keys
+  that can never be deleted from the read-only partition), wlan.ini anywhere, or a name that may
+  resolve to another file (`.`/`..`, `~` short names, `\`, control bytes, bytes >= 0x80); `send_file`
+  refuses the same. `/sdcard/config/**` is served only with the Host header check
+  (basic_auth_host_ok(), DNS rebinding) and without `Access-Control-Allow-Origin: *`.
 - align.txt (fast alignment values) is written only with alignment algorithm 2 (the only reader)
   and only when its values differ from the stored ones; the values in RAM are not reloaded from
   the file after each round.
