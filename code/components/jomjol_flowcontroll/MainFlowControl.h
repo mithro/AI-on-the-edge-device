@@ -73,7 +73,7 @@ esp_err_t setCFstatusToCam(void);      // CFstatus >>> Kamera
 void register_server_main_flow_task_uri(httpd_handle_t server);
 
 void MarkPlannedReboot(void);     // call right before a software reboot (RTC RAM, no card)
-void CheckIsPlannedReboot(void);  // call once at boot: reads and clears the marker
+void CheckIsPlannedReboot(void);  // call once, at the very top of app_main: reads and clears the marker (no logging)
 bool getIsPlannedReboot(void);
 
 void InitializeFlowTask(void);

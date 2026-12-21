@@ -111,7 +111,9 @@ void task_do_Update_ZIP(void *pvParameter)
     }
     else
     {
-    	LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Only ZIP-Files support for update during startup!");
+    	LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Only .bin firmware files can be installed during startup, ignoring " + _file_name_update);
+        // CheckUpdate() waits for a reboot: without one the boot would hang here (update.txt is already removed)
+        doRebootOTA();
     }
 }
 
@@ -459,7 +461,9 @@ static esp_err_t ota_send_sdcard_missing(httpd_req_t *req)
     LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "/ota: SD card (/sdcard/firmware) not available, use /ota_direct");
     std::string msg = "Error: SD card not available (/sdcard/firmware is not accessible), so /ota cannot stage an update.\n"
                       "Upload the firmware .bin directly to flash instead: POST it to /ota_direct, e.g.\n"
-                      "curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://<host>/ota_direct\n";
+                      "curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://<host>/ota_direct\n"
+                      "Model files (.tflite) can only be installed through /ota with a usable card (staged there, then copied into "
+                      "the settings partition in flash).\n";
     httpd_resp_set_status(req, "503 Service Unavailable");
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");

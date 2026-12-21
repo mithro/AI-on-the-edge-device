@@ -106,14 +106,17 @@ void wifi_init_softAP(void)
 
 void SendHTTPResponse(httpd_req_t *req)
 {
-    std::string message = "<h1>AI-on-the-edge - BASIC SETUP</h1><p>This is an access point with a minimal server to setup the minimum required files and information on the device and the SD-card. ";
-    message += "This mode is always started if one of the following is missing: the WiFi settings (/wlan.ini on the sd-card or /config/wlan.ini in flash) or the /config/config.ini.<p>";
-    message += "The setup is done in 3 steps: 1. upload full inital configuration (sd-card content), 2. store WLAN access information, 3. reboot (and connect to WLANs)<p><p>";
-    message += "Please follow the below instructions.<p>";
+    std::string message = "<h1>AI-on-the-edge - BASIC SETUP</h1><p>This is an access point with a minimal server to store the WiFi settings in the device's flash. ";
+    message += "This mode is only started if there are no WiFi settings at all (no /config/wlan.ini in flash, no /wlan.ini on the sd-card, none stored by the WiFi driver).<p>";
+    message += "The setup is done in 2 steps: 1. store WLAN access information, 2. reboot (and connect to WLANs)<p>";
+    message += "The sd-card content (web pages, models, initial configuration in config_seed/) is prepared on a PC with tools/sdcard/prepare_sdcard.py, ";
+    message += "not here. Without config.ini the device joins the WLAN with the API running; upload config.ini to /config/ and reboot.<p><p>";
     httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
 
     isWlanINI = (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || FileExists(WLAN_CONFIG_FILE_CARD);
 
+    // Upstream step "upload remote-setup.zip" (sd-card content): not offered, the web pages are on the read-only card
+    // partition and ZIP updates are refused. Kept behind isConfigINI = false, which CheckStartAPMode() never leaves set.
     if (!isConfigINI)
     {
         message = "<h3>1. Upload initial configuration to sd-card</h3><p>";
@@ -139,12 +142,12 @@ void SendHTTPResponse(httpd_req_t *req)
     }
     if (!isWlanINI)
     {
-        message = "<h3>2. WLAN access credentials</h3><p>";
+        message = "<h3>1. WLAN access credentials</h3><p>";
         message += "<table>";
         message += "<tr><td>WLAN-SSID</td><td><input type=\"text\" name=\"ssid\" id=\"ssid\"></td><td>SSID of the WLAN</td></tr>";
         message += "<tr><td>WLAN-Password</td><td><input type=\"text\" name=\"password\" id=\"password\"></td><td>ATTENTION: the password will not be encrypted during the sending.</td><tr>";
         message += "</table><p>";
-        message += "<h4>ATTENTION:<h4>Be sure about the WLAN settings. They cannot be reset afterwards. If ssid or password is wrong, you need to take out the sd-card and manually change them in \"wlan.ini\"!<p>";
+        message += "<h4>ATTENTION:<h4>Be sure about the WLAN settings. They are stored in flash (/config/wlan.ini) and this access point does not start again. If ssid or password is wrong, put a corrected \"wlan.ini\" at the top of the sd-card's partition 2 (it is tried first), or erase the settings partition over USB (docs/FLASHING.md).<p>";
         httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
 
 //        message = "</tr><tr><td> Hostname</td><td><input type=\"text\" name=\"hostname\" id=\"hostname\"></td><td></td>";
@@ -165,8 +168,8 @@ void SendHTTPResponse(httpd_req_t *req)
         return;
     }
 
-    message = "<h3>3. Reboot</h3><p>";
-    message += "After triggering the reboot, the zip-files gets extracted and written to the sd-card.<br>The ESP32 will restart two times and then connect to your access point. Please find the IP in your router settings and access it with the new ip-address.<p>";
+    message = "<h3>2. Reboot</h3><p>";
+    message += "After triggering the reboot the ESP32 connects to your access point. Please find the IP in your router settings and access it with the new ip-address.<p>";
     message += "The first update and initialization process can take up to 3 minutes before you find it in the wlan. Error logs can be found on the console / serial logout.<p>Have fun!<p>";
     message += "<button class=\"button\" type=\"button\" onclick=\"rb()\")>Reboot to first setup.</button>";
     message += "<script language=\"JavaScript\">async function rb(){";
@@ -204,7 +207,6 @@ esp_err_t config_ini_handler(httpd_req_t *req)
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "config_ini_handler");
     std::vector<char> query(1024);      // Heap, not the small httpd stack: URL encoded values take up to 3 bytes per character
     std::vector<char> valuechar(256);
-    std::string fn = "/sdcard/firmware/";
     std::string _task = "";
     std::string ssid = "";
     std::string pwd = "";
@@ -337,13 +339,20 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         rssithreshold = "RSSIThreshold = 0\n";
     content += rssithreshold;
 
-    // With a usable SD card: write the SD card copy, imported into flash after a successful connection and then deleted
-    // from the card (see connect_wlan.cpp). Without (missing, or failed the read/write check): write the flash copy directly.
-    // Both via temporary file + rename (no half written file).
+    // The access point only runs when there are no WiFi settings at all, so nothing in flash can be replaced by
+    // mistake: write the flash copy (master, settings partition) directly, never a password onto the card.
+    // Only without the settings partition (flash copy unavailable) fall back to the card copy on a usable card,
+    // which is then used as is. Both via temporary file + rename (no half written file).
     bool cardUsable = !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
-    const char *firstFile = cardUsable ? WLAN_CONFIG_FILE_CARD : WLAN_CONFIG_FILE;
-    const char *secondFile = cardUsable ? WLAN_CONFIG_FILE : WLAN_CONFIG_FILE_CARD;
-    if (!WriteWlanFileSafely(firstFile, content) && !WriteWlanFileSafely(secondFile, content)) {
+    bool written = false;
+    if (WlanFlashCopyAvailable()) {
+        written = WriteWlanFileSafely(WLAN_CONFIG_FILE, content);
+    }
+    else if (cardUsable) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "config_ini_handler: settings partition (flash) not mounted, writing " WLAN_CONFIG_FILE_CARD);
+        written = WriteWlanFileSafely(WLAN_CONFIG_FILE_CARD, content);
+    }
+    if (!written) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: Unable to write wlan.ini");
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini");
         return ESP_FAIL;
@@ -365,12 +374,12 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     // No writes to a missing card or one that failed the card check (see docs-fork/wifi-in-flash.md):
     // then only the settings partition (flash) takes uploads.
     bool cardUsable = !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
-    MakeDir("/sdcard/config");
+    // /sdcard/config is the settings partition's mount point (flash): never made as a folder on the card
     if (cardUsable) {
         MakeDir("/sdcard/firmware");
         // html and demo are on the read-only card partition 1 now (STORAGE_HTML_DIR); not created here.
+        // Logs are preallocated slot files (tools/sdcard), no log folder is made.
         MakeDir(STORAGE_IMG_TMP_DIR);   // setup work files: card partition 3
-        MakeDir("/sdcard/log");
     }
     printf("Nach Start des Post Handlers\n");
 
@@ -394,7 +403,13 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    if (!cardUsable && !(settings_fs_mounted() && (strstr(filepath, "..") == NULL) &&
+    if (strstr(filepath, "..") != NULL) {
+        ESP_LOGE(TAG, "Not writing %s: \"..\" in the path", filepath);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid file name");
+        return ESP_FAIL;
+    }
+
+    if (!cardUsable && !(settings_fs_mounted() &&
                          (strncmp(filepath, STORAGE_SETTINGS_MOUNT "/", sizeof(STORAGE_SETTINGS_MOUNT "/") - 1) == 0))) {
         ESP_LOGE(TAG, "No usable SD card: not writing %s", filepath);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No usable SD card: only files in /config (flash) can be uploaded");
@@ -453,10 +468,23 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     fclose(fd);
     isConfigINI = true;
 
-    FILE* pfile = fopen("/sdcard/update.txt", "w");
-    std::string _s_zw= "/sdcard" + std::string(filename);
-    fwrite(_s_zw.c_str(), strlen(_s_zw.c_str()), 1, pfile);
-    fclose(pfile);
+    // Only a firmware .bin is installed at the next boot (CheckUpdate, update.txt on card partition 2, usable card only).
+    // Any other upload (e.g. config.ini into /config) is just stored.
+    if (cardUsable && (toUpper(getFileType(std::string(filepath))) == "BIN")) {
+        FILE* pfile = fopen("/sdcard/update.txt", "w");
+        if (pfile != NULL) {
+            std::string _s_zw= "/sdcard" + std::string(filename);
+            bool ok = (fwrite(_s_zw.c_str(), 1, _s_zw.length(), pfile) == _s_zw.length());
+            ok = (fclose(pfile) == 0) && ok;
+            if (!ok) {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to write /sdcard/update.txt: firmware not installed at reboot");
+                DeleteFile("/sdcard/update.txt");
+            }
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to create /sdcard/update.txt: firmware not installed at reboot");
+        }
+    }
 
 
     ESP_LOGI(TAG, "File reception complete");
@@ -517,33 +545,31 @@ httpd_handle_t start_webserverAP(void)
 }
 
 
+/* Start the setup access point only if there are no WiFi settings at all: no wlan.ini in flash or on the card, none
+ * stored by the WiFi driver. A missing config.ini alone (with or without a card) does not start it: the device joins
+ * WiFi with the API running and the flow not started, so a camera with working WiFi settings never gets stuck in the
+ * access point (it would be unreachable remotely). config.ini goes into flash from the card's config_seed/
+ * (tools/sdcard) or by upload to /config/. */
 void CheckStartAPMode()
 {
-    isConfigINI = FileExists(CONFIG_FILE);
+    // The setup page never offers the upstream "upload sd-card content" step (see SendHTTPResponse)
+    isConfigINI = true;
     isWlanINI = (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || FileExists(WLAN_CONFIG_FILE_CARD);
 
-    if (!isConfigINI)
-        ESP_LOGW(TAG, "config.ini not found!");
-
-    // Without a usable SD card config.ini is expected to be missing: then only the WiFi settings decide.
-    // isConfigINI = true also makes the setup page skip step 1 (uploading the SD card content), which needs a card.
-    if (!isConfigINI && (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD))) {
-        ESP_LOGW(TAG, "No usable SD card: config.ini not required");
-        isConfigINI = true;
-    }
+    if (!FileExists(CONFIG_FILE))
+        ESP_LOGW(TAG, "config.ini not found: not a reason for the access point (flow is not started)");
 
     if (!isWlanINI) {
-        // Only checked if config.ini exists (else the access point starts anyway): needs WiFi driver init + deinit
-        if (isConfigINI && WlanDriverStaConfigStored()) {
+        if (WlanDriverStaConfigStored()) {  // needs WiFi driver init + deinit
             ESP_LOGW(TAG, "wlan.ini not found, WiFi settings stored by the WiFi driver available");
             isWlanINI = true;
         }
         else {
-            ESP_LOGW(TAG, "wlan.ini not found!");
+            ESP_LOGW(TAG, "wlan.ini not found and no WiFi settings stored by the WiFi driver!");
         }
     }
 
-    if (!isConfigINI || !isWlanINI)
+    if (!isWlanINI)
     {
         ESP_LOGI(TAG, "Starting access point for remote configuration");
         StatusLED(AP_OR_OTA, 2, true);

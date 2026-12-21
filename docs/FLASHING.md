@@ -2,7 +2,21 @@
 
 This fork (storage split, see `STORAGE_DESIGN.md`) uses a new flash partition table. A camera
 running stock AI-on-the-Edge-Device firmware must be flashed **once over USB**; OTA cannot change
-the partition table. Later updates can use OTA as usual.
+the partition table. Later updates of this firmware can use OTA (see "Updates over WiFi" below).
+
+**Never OTA between stock firmware and this firmware, in either direction: both need USB.**
+
+- Stock to this firmware by OTA: the stock partition table stays, so there is no settings
+  partition. The firmware logs this at error level and keeps WiFi + API only as far as it can:
+  an unprepared stock card (one FAT partition with `config/`) is mounted read only at `/sdcard`
+  the upstream way, so its `wlan.ini` and `config/config.ini` are used as they are (nothing is
+  written to the card); without such a card it joins WiFi only with the settings the WiFi driver
+  kept in NVS. The flow and the web pages do not run. Flash over USB to finish the upgrade.
+- This firmware to stock by OTA: the new partition table stays. Stock firmware mounts card
+  partition 1 (the read-only web pages and models) at `/sdcard`, finds no `wlan.ini` and no
+  `config/config.ini` there (they are in this firmware's settings partition, which stock firmware
+  does not know) and starts its setup access point: the camera is no longer reachable on your
+  WiFi. Going back to stock needs a USB flash of the stock images (and the stock card layout).
 
 ## Flash layout (code/partitions.csv)
 
@@ -42,6 +56,9 @@ esptool.py --chip esp32 -p /dev/ttyUSB0 -b 460800 \
 
 `idf.py -p /dev/ttyUSB0 flash` writes the same four images.
 
+`tools/idf/build.sh` needs `IDF_PATH` set to an ESP-IDF 5.3.1 checkout, e.g.
+`IDF_PATH=$HOME/esp/esp-idf tools/idf/build.sh /path/to/build`; it stops with an error otherwise.
+
 Leave the settings partition (0x390000) out of the command. On the first boot the firmware finds
 no LittleFS there (erased flash, or old firmware bytes from the stock ota_1), formats it, and
 seeds it from the card's `config_seed/` (partition 1). It formats **only** when there is no
@@ -69,7 +86,10 @@ This firmware mounts the settings partition in flash at `/sdcard/config`, which 
    `*.tflite` files go to `models/`. See `tools/sdcard/README.md`.
    To keep the WiFi settings, also copy the old card's top-level `wlan.ini` into that folder
    (or use `--from-old-card`, which takes it): it is put at the top of partition 2, never into
-   `config_seed/`.
+   `config_seed/`. (A `wlan.ini` that an older version of the tool put into `config_seed/` is
+   not seeded; if flash has no WiFi settings and partition 2 has no `wlan.ini`, the firmware
+   copies it into flash once, with a warning: its password stays on the read-only partition until
+   the card is prepared again.)
 3. Flash the firmware as above and boot with the new card. The first boot formats the settings
    partition and copies `config_seed/` into it (models stay on the card; `Model = /config/...`
    lines are rewritten to `/ro/models/...`). It connects with the card's `wlan.ini`, copies it
@@ -77,8 +97,17 @@ This firmware mounts the settings partition in flash at `/sdcard/config`, which 
    (`docs-fork/wifi-in-flash.md`).
 
 If there is no `config.ini` in flash and no `config_seed/` on the card, the log says so at error
-level and the camera runs unconfigured: WiFi (from the WiFi settings work), the API and
-`/capture` still work, so `config.ini` can also be uploaded by hand.
+level and the camera runs unconfigured: it joins WiFi (from the WiFi settings work), the API and
+`/capture` work, and the flow (scheduled capture + AI reading) is not started. A missing
+`config.ini` alone never starts the setup access point; that only happens when there are no WiFi
+settings at all (no `wlan.ini` in flash or on the card, none kept by the WiFi driver). Upload
+`config.ini` to `/config/` (the settings partition) and reboot.
+
+An unprepared stock card in a camera flashed with this firmware (same partition table as above):
+the firmware seeds the settings partition from the card's `config/` folder (read only, models not
+copied) and imports its top-level `wlan.ini` into flash once (it cannot be deleted from the card,
+which is never written). WiFi, the API and MQTT work; the flow and the web pages need a prepared
+card.
 
 A seed that fails (for example not enough room in the 448K settings partition, or a copy error)
 leaves `/sdcard/config/seed_failed.txt` and is not retried on every boot: it is tried at most
@@ -90,3 +119,20 @@ that file to retry.
 An old `prevalue.ini` copied into the settings is imported into NVS once, on the first boot that
 finds no prevalue in NVS. After the import is committed the file is renamed to
 `prevalue.ini.imported`, so a later NVS erase does not bring back that stale value.
+
+## Updates over WiFi
+
+- Firmware without a card, or with any card: `POST /ota_direct` streams the `.bin` straight into
+  the inactive OTA slot (no card involved):
+  `curl -H "Content-Type: application/octet-stream" --data-binary @AI-on-the-edge.bin http://<host>/ota_direct`
+  (add `-u user:pass` with basic auth). Only between builds of this firmware (see above).
+- `/ota` (the web page's update) stages every upload in `/sdcard/firmware` and writes
+  `/sdcard/update.txt`, both on card partition 2, so it needs a usable card; without one it answers
+  503 and points to `/ota_direct`. `.zip` (web page) updates are refused: the web pages are on the
+  read-only card partition 1, which only `tools/sdcard` writes.
+- Models uploaded through `/ota` (`.tflite` / `.tfl`) are installed into the **448K settings
+  partition** in flash (`/sdcard/config/<name>`, copied to a temporary file and renamed, old model
+  kept until then), next to config.ini, the reference images and the certificates. The upload is
+  refused if it would leave less than 32 KiB free. Larger or several models belong on the
+  card's read-only partition (`/sdcard/ro/models`, written by `tools/sdcard`). Model uploads need a
+  usable card for the staging file.

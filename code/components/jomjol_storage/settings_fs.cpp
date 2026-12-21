@@ -14,11 +14,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "diskio_impl.h"
 #include "esp_littlefs.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_vfs_fat.h"
+#include "ff.h"
 
 #include "ClassLogFile.h"
+#include "sd_partitions.h"
 
 // jomjol_helper (Helper.h, not included here: it has "using namespace std"). True for wlan.ini
 // and its copies (wlan.ini.bak, short names, ...) in any folder: they hold the WiFi + HTTP passwords.
@@ -75,10 +79,26 @@ static int settings_superblock_state(void)
     return 0;
 }
 
+bool settings_fs_partition_exists(void)
+{
+    return esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY,
+                                    STORAGE_SETTINGS_LABEL) != nullptr;
+}
+
 bool settings_fs_init(void)
 {
     if (s_mounted) {
         return true;
+    }
+    if (!settings_fs_partition_exists()) {
+        // Stock partition table: this firmware got here by OTA from stock firmware. OTA cannot
+        // change the partition table; settings in flash need one USB flash (docs/FLASHING.md).
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG,
+                            "No '" STORAGE_SETTINGS_LABEL "' partition in the partition table (stock "
+                            "partition table: firmware installed by OTA?). Settings in flash are "
+                            "unavailable; a stock card is read the upstream way, read only. Flash this "
+                            "firmware once over USB, see docs/FLASHING.md.");
+        return false;
     }
 
     // First try without formatting, so that a format can be reported loudly.
@@ -467,7 +487,7 @@ static int read_seed_marker(const std::string &signature)
     return attempts;
 }
 
-static void write_seed_marker(const std::string &signature, int attempts)
+static void write_seed_marker(const std::string &signature, int attempts, const std::string &seed_dir)
 {
     FILE *f = fopen(SEED_MARKER, "w");
     if (!f) {
@@ -475,7 +495,7 @@ static void write_seed_marker(const std::string &signature, int attempts)
         return;
     }
     fprintf(f, "sig=%s attempts=%d\n", signature.c_str(), attempts);
-    fprintf(f, "# Settings seeding from " STORAGE_SEED_DIR " failed. Delete this file to retry.\n");
+    fprintf(f, "# Settings seeding from %s failed. Delete this file to retry.\n", seed_dir.c_str());
     fclose(f);
 }
 
@@ -492,20 +512,32 @@ void settings_fs_seed_from_card(void)
         }
         return;   // already seeded (or configured by the user)
     }
-    if (!is_dir(STORAGE_SEED_DIR)) {
+    // Prepared card: config_seed/ on partition 1. Stock (unprepared) card: its config/ folder,
+    // read through partition 1 (read only), so that an old card still gives WiFi + API + MQTT.
+    std::string seed_dir;
+    if (is_dir(STORAGE_SEED_DIR)) {
+        seed_dir = STORAGE_SEED_DIR;
+    } else if (settings_fs_legacy_card() && path_exists(STORAGE_LEGACY_CONFIG_DIR "/config.ini")) {
+        seed_dir = STORAGE_LEGACY_CONFIG_DIR;
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG,
+                            "Stock (unprepared) card: seeding the settings from its " STORAGE_LEGACY_CONFIG_DIR
+                            " (read only). Re-prepare the card with tools/sdcard/prepare_sdcard.py for the "
+                            "flow and the web pages (docs/FLASHING.md).");
+    } else {
         LogFile.WriteToFile(
             ESP_LOG_ERROR, TAG,
             "No " + config_ini + " in flash and no seed directory " STORAGE_SEED_DIR
-            " on the card: the device runs UNCONFIGURED (API and camera still work). A card "
-            "used with stock firmware keeps its settings in a FAT config/ folder, which this "
-            "firmware does not read: re-prepare the card with tools/sdcard/prepare_sdcard.py "
-            "(it copies an old card's config/ into config_seed/), or upload config.ini. See "
+            " on the card: the device runs UNCONFIGURED. WiFi (wlan.ini), the API and /capture "
+            "still work and no setup access point is started while WiFi settings exist; the flow "
+            "(scheduled capture + AI reading) does not start until config.ini is in flash. "
+            "Re-prepare the card with tools/sdcard/prepare_sdcard.py (it copies an old card's "
+            "config/ into config_seed/), or upload config.ini to /config/ and reboot. See "
             "docs/FLASHING.md.");
         return;
     }
 
     SeedPlan plan;
-    plan_tree(STORAGE_SEED_DIR, &plan);
+    plan_tree(seed_dir, &plan);
     const std::string signature =
         std::to_string(plan.files) + "/" + std::to_string(plan.bytes);
 
@@ -513,7 +545,7 @@ void settings_fs_seed_from_card(void)
     if (attempts >= SEED_MAX_ATTEMPTS) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG,
                             "Seed: skipped, " + std::to_string(attempts) +
-                                " earlier attempt(s) with this seed failed. Fix the card's " STORAGE_SEED_DIR
+                                " earlier attempt(s) with this seed failed. Fix the card's " + seed_dir +
                                 " or delete " + std::string(SEED_MARKER) + " to retry.");
         return;
     }
@@ -527,24 +559,25 @@ void settings_fs_seed_from_card(void)
     const size_t reserve = 4 * LFS_BLOCK;   // room for config.ini edits and LittleFS itself
     if (plan.flash_needed + reserve > free_bytes) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG,
-                            "Seed: " STORAGE_SEED_DIR " needs about " +
+                            "Seed: " + seed_dir + " needs about " +
                                 std::to_string((plan.flash_needed + reserve) / 1024) + " KiB, only " +
                                 std::to_string(free_bytes / 1024) +
                                 " KiB free in the settings partition: nothing copied. Remove "
                                 "files from the seed (e.g. old reference images) and retry.");
-        write_seed_marker(signature, SEED_MAX_ATTEMPTS);
+        write_seed_marker(signature, SEED_MAX_ATTEMPTS, seed_dir);
         return;
     }
 
     LogFile.WriteToFile(ESP_LOG_WARN, TAG,
-                        "No " + config_ini + ": seeding settings from " STORAGE_SEED_DIR " (" +
+                        "No " + config_ini + ": seeding settings from " + seed_dir + " (" +
                             std::to_string(plan.files) + " file(s), " +
                             std::to_string(plan.bytes / 1024) + " KiB)");
     if (plan.wlan_skipped > 0) {
         LogFile.WriteToFile(ESP_LOG_WARN, TAG,
-                            "Seed: wlan.ini in " STORAGE_SEED_DIR " ignored (the WiFi password stays on the "
-                            "read-only card partition: re-prepare the card with tools/sdcard, which puts "
-                            "wlan.ini on partition 2, from where it is imported into flash and deleted)");
+                            "Seed: wlan.ini in " + seed_dir + " not seeded (it is on the read-only card "
+                            "partition, where its password can never be deleted). Re-prepare the card "
+                            "with tools/sdcard, which puts wlan.ini on partition 2 (imported into flash "
+                            "after a successful connection, then deleted there)");
     }
     if (plan.models_skipped > 0) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG,
@@ -552,12 +585,12 @@ void settings_fs_seed_from_card(void)
                                 " model file(s) not copied; models are read from " STORAGE_MODELS_DIR);
     }
     // Written before copying, so that a crash or power cut mid-copy counts as an attempt.
-    write_seed_marker(signature, attempts + 1);
+    write_seed_marker(signature, attempts + 1, seed_dir);
 
     bool all_ok = true;
-    int files = copy_tree(STORAGE_SEED_DIR, STORAGE_SETTINGS_MOUNT, true, &all_ok);
+    int files = copy_tree(seed_dir, STORAGE_SETTINGS_MOUNT, true, &all_ok);
 
-    const std::string seed_ini = std::string(STORAGE_SEED_DIR) + "/config.ini";
+    const std::string seed_ini = seed_dir + "/config.ini";
     if (path_exists(seed_ini)) {
         if (copy_config_ini(seed_ini, config_ini)) {
             ++files;
@@ -613,4 +646,166 @@ std::string settings_fs_resolve_model(const std::string &configured_path)
         }
     }
     return full;   // missing: the caller reports the error
+}
+
+// ---------------------------------------------------------------------------
+// Stock (unprepared) card
+
+bool settings_fs_legacy_card(void)
+{
+    if (!sd_partitions_is_mounted(STORAGE_PART_RO)) {
+        return false;
+    }
+    const storage_part_info_t *part2 = sd_partitions_info(STORAGE_PART_LOG);
+    const storage_part_info_t *part3 = sd_partitions_info(STORAGE_PART_IMG);
+    if ((part2 && part2->present) || (part3 && part3->present)) {
+        return false;   // a prepared (three partition) card, even if a partition failed
+    }
+    return is_dir(STORAGE_LEGACY_CONFIG_DIR);
+}
+
+// Read-only FatFS view of card partition 1 at /sdcard, through sd_partitions' raw reads (which
+// lock the card, range-check and bounce PSRAM buffers). sd_partitions has partition 1 mounted at
+// /sdcard/ro too; two FatFS objects on one volume are safe here because neither ever writes.
+static bool s_legacy_mounted = false;
+static BYTE s_legacy_pdrv = FF_DRV_NOT_USED;
+static FATFS *s_legacy_fs = nullptr;
+static char s_legacy_drive[4] = {};
+
+static DSTATUS legacy_status(BYTE pdrv)
+{
+    (void)pdrv;
+    return sd_partitions_is_mounted(STORAGE_PART_RO) ? STA_PROTECT : STA_NOINIT;
+}
+
+static DSTATUS legacy_init(BYTE pdrv)
+{
+    return legacy_status(pdrv);
+}
+
+static DRESULT legacy_read(BYTE pdrv, BYTE *buff, uint32_t sector, unsigned count)
+{
+    (void)pdrv;
+    esp_err_t err = sd_partitions_raw_read(STORAGE_PART_RO, sector, buff, count);
+    if (err == ESP_ERR_INVALID_SIZE) {
+        return RES_PARERR;
+    }
+    return err == ESP_OK ? RES_OK : RES_ERROR;
+}
+
+static DRESULT legacy_write(BYTE pdrv, const BYTE *buff, uint32_t sector, unsigned count)
+{
+    (void)pdrv;
+    (void)buff;
+    (void)sector;
+    (void)count;
+    return RES_WRPRT;
+}
+
+static DRESULT legacy_ioctl(BYTE pdrv, BYTE cmd, void *buff)
+{
+    (void)pdrv;
+    const storage_part_info_t *ro = sd_partitions_info(STORAGE_PART_RO);
+    if (!ro || !sd_partitions_is_mounted(STORAGE_PART_RO)) {
+        return RES_NOTRDY;
+    }
+    switch (cmd) {
+    case CTRL_SYNC:
+        return RES_OK;
+    case GET_SECTOR_COUNT:
+        *static_cast<DWORD *>(buff) = ro->sector_count;
+        return RES_OK;
+    case GET_SECTOR_SIZE:
+        *static_cast<WORD *>(buff) = STORAGE_SECTOR_SIZE;
+        return RES_OK;
+    case GET_BLOCK_SIZE:
+        return RES_ERROR;
+#if FF_USE_TRIM
+    case CTRL_TRIM:
+        return RES_WRPRT;
+#endif
+    }
+    return RES_PARERR;
+}
+
+static const ff_diskio_impl_t s_legacy_diskio = {
+    .init = &legacy_init,
+    .status = &legacy_status,
+    .read = &legacy_read,
+    .write = &legacy_write,
+    .ioctl = &legacy_ioctl,
+};
+
+static void legacy_unmount(void)
+{
+    if (s_legacy_drive[0]) {
+        f_mount(nullptr, s_legacy_drive, 0);
+    }
+    if (s_legacy_fs) {
+        esp_vfs_fat_unregister_path(STORAGE_LOG_MOUNT);
+        s_legacy_fs = nullptr;
+    }
+    if (s_legacy_pdrv != FF_DRV_NOT_USED) {
+        ff_diskio_unregister(s_legacy_pdrv);
+        s_legacy_pdrv = FF_DRV_NOT_USED;
+    }
+    s_legacy_drive[0] = 0;
+    s_legacy_mounted = false;
+}
+
+bool settings_fs_mount_legacy_card(void)
+{
+    if (s_legacy_mounted) {
+        return true;
+    }
+    // Only without the settings partition: with it, /sdcard/config is the flash, a stock card's
+    // settings are seeded from /sdcard/ro/config instead, and a read-only /sdcard/wlan.ini would
+    // be taken for a new card copy (tried first and never deletable) on every boot.
+    if (settings_fs_partition_exists() || !settings_fs_legacy_card() ||
+        sd_partitions_is_mounted(STORAGE_PART_LOG)) {
+        return false;
+    }
+
+    BYTE pdrv = FF_DRV_NOT_USED;
+    if (ff_diskio_get_drive(&pdrv) != ESP_OK || pdrv == FF_DRV_NOT_USED) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Stock card: no free FatFS drive for the read-only " STORAGE_LOG_MOUNT " mount");
+        return false;
+    }
+    s_legacy_pdrv = pdrv;
+    ff_diskio_register(pdrv, &s_legacy_diskio);
+    s_legacy_drive[0] = (char)('0' + pdrv);
+    s_legacy_drive[1] = ':';
+    s_legacy_drive[2] = 0;
+
+    esp_vfs_fat_conf_t conf = {};
+    conf.base_path = STORAGE_LOG_MOUNT;
+    conf.fat_drive = s_legacy_drive;
+    conf.max_files = 4;
+    esp_err_t err = esp_vfs_fat_register_cfg(&conf, &s_legacy_fs);
+    if (err != ESP_OK) {
+        s_legacy_fs = nullptr;
+        legacy_unmount();
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Stock card: VFS register of " STORAGE_LOG_MOUNT " failed: ") +
+                                                    esp_err_to_name(err));
+        return false;
+    }
+    FRESULT fr = f_mount(s_legacy_fs, s_legacy_drive, 1);
+    if (fr != FR_OK) {
+        legacy_unmount();
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Stock card: read-only mount at " STORAGE_LOG_MOUNT " failed (FatFS error " +
+                                                    std::to_string((int)fr) + ")");
+        return false;
+    }
+    s_legacy_mounted = true;
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG,
+                        "No settings partition and a stock card: card mounted read only at " STORAGE_LOG_MOUNT
+                        " (upstream layout), so its wlan.ini and config/config.ini are used as they are. "
+                        "Nothing is written to it. Flash this firmware over USB and prepare the card "
+                        "with tools/sdcard (docs/FLASHING.md).");
+    return true;
+}
+
+bool settings_fs_legacy_mounted(void)
+{
+    return s_legacy_mounted;
 }

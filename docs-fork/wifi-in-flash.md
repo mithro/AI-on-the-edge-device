@@ -85,9 +85,12 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   task, e.g. the single httpd task, for seconds.
 - Camera/PSRAM init, time, WiFi, web server and all URI registration still run.
   Without config.ini, NTP starts with the defaults (pool.ntp.org, default TZ string).
-- Access point (ENABLE_SOFTAP) without a usable card: only started if there are no
+- Access point (ENABLE_SOFTAP), with or without a card: only started if there are no
   WiFi settings at all (no wlan.ini in flash or on the card, none stored by the
-  WiFi driver); CheckStartAPMode then does not require config.ini.
+  WiFi driver). A missing config.ini does not start it (the device joins WiFi, the
+  API runs, the flow is not started). Its form writes the flash copy directly (the
+  card copy only when the settings partition is not mounted); its page no longer
+  offers the upstream "upload sd-card content" step.
 - Status LED: the card init (SDCARD_INIT 1/2/3) and card R/W check (SDCARD_CHECK
   1/2/3) error codes blink a finite number of times (2 rounds), because boot
   continues and later codes (WiFi errors, access point) must still be shown. The
