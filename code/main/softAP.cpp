@@ -100,8 +100,13 @@ void wifi_init_softAP(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
     ESP_ERROR_CHECK(esp_wifi_start());
 
+#ifdef __HIDE_PASSWORD
+    ESP_LOGI(TAG, "started with SSID \"%s\", password: \"%s\", channel: %d. Connect to AP and open http://192.168.4.1",
+             EXAMPLE_ESP_WIFI_SSID, (strlen(EXAMPLE_ESP_WIFI_PASS) == 0) ? "" : "XXXXXXXX", EXAMPLE_ESP_WIFI_CHANNEL);
+#else
     ESP_LOGI(TAG, "started with SSID \"%s\", password: \"%s\", channel: %d. Connect to AP and open http://192.168.4.1",
              EXAMPLE_ESP_WIFI_SSID, EXAMPLE_ESP_WIFI_PASS, EXAMPLE_ESP_WIFI_CHANNEL);
+#endif
 }
 
 

@@ -388,7 +388,8 @@ extern "C" void app_main(void)
     }
 
     // Check for updates
-    // CheckOTAUpdate does not use the SD card (it marks a freshly flashed firmware as valid), so it always runs
+    // CheckOTAUpdate does not use the SD card, so it always runs: for a freshly flashed firmware it starts task_ota_confirm,
+    // which marks it valid only once WiFi has an IP address and the web server runs (otherwise the bootloader rolls back)
     // ********************************************
     CheckOTAUpdate();
     if (bSDCardUsable) {
