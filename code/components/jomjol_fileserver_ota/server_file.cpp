@@ -940,8 +940,19 @@ std::string unzip_new(std::string _in_zip_file, std::string _html_tmp, std::stri
         {
             mz_zip_archive_file_stat file_stat;
             mz_zip_reader_file_stat(&zip_archive, i, &file_stat);
-            sprintf(archive_filename, file_stat.m_filename);
-            
+            /* WiFi settings (passwords) never come from a ZIP: they would bypass the try-then-import rule of
+             * wlan.ini (SD card copy imported into flash only after it connected) and the flash master copy's
+             * safe write. config/wlan.ini and config-initial/wlan.ini would land straight on the flash copy. */
+            size_t nameLen = strlen(file_stat.m_filename);
+            if (isWlanSecretFile(file_stat.m_filename) || (nameLen >= sizeof(archive_filename))) {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("ZIP: skipping ") +
+                                    (isWlanSecretFile(file_stat.m_filename) ? "WiFi settings file (wlan.ini is never taken from a ZIP)"
+                                                                            : "entry with a too long name") +
+                                    ": " + file_stat.m_filename);
+                continue;
+            }
+            memcpy(archive_filename, file_stat.m_filename, nameLen + 1);
+
             if (!file_stat.m_is_directory) {
             // Try to extract all the files to the heap.
             p = mz_zip_reader_extract_file_to_heap(&zip_archive, archive_filename, &uncomp_size, 0);
@@ -966,6 +977,7 @@ std::string unzip_new(std::string _in_zip_file, std::string _html_tmp, std::stri
                     std::string _dir = getDirectory(zw);
                     if ((_dir == "config-initial") && !_initial_setup)
                     {
+                        mz_free(p);
                         continue;
                     }
                     else
@@ -991,6 +1003,12 @@ std::string unzip_new(std::string _in_zip_file, std::string _html_tmp, std::stri
                     FindReplace(zw, _html_final, _html_tmp);
                 }
             
+                if (isWlanSecretFile(zw.c_str())) {    // Target path (e.g. after config-initial -> config)
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "ZIP: skipping " + zw + " (wlan.ini is never taken from a ZIP)");
+                    mz_free(p);
+                    continue;
+                }
+
                 string filename_zw = zw + SUFFIX_ZW;
 
                 ESP_LOGI(TAG, "File to extract: %s, Temp. Filename: %s", zw.c_str(), filename_zw.c_str());
@@ -1002,8 +1020,12 @@ std::string unzip_new(std::string _in_zip_file, std::string _html_tmp, std::stri
                 DeleteFile(filename_zw);
 
                 FILE* fpTargetFile = fopen(filename_zw.c_str(), "wb");
-                uint writtenbytes = fwrite(p, 1, (uint)uncomp_size, fpTargetFile);
-                fclose(fpTargetFile);
+                uint writtenbytes = 0;
+                if (fpTargetFile != NULL) {
+                    writtenbytes = fwrite(p, 1, (uint)uncomp_size, fpTargetFile);
+                    if (fclose(fpTargetFile) != 0)
+                        writtenbytes = 0;
+                }
                 
                 bool isokay = true;
 
@@ -1083,8 +1105,15 @@ void unzip(std::string _in_zip_file, std::string _target_directory){
         {
             mz_zip_archive_file_stat file_stat;
             mz_zip_reader_file_stat(&zip_archive, i, &file_stat);
-            sprintf(archive_filename, file_stat.m_filename);
- 
+            /* WiFi settings (passwords) never come from a ZIP (see unzip_new) */
+            size_t nameLen = strlen(file_stat.m_filename);
+            zw = _target_directory + std::string(file_stat.m_filename);
+            if (isWlanSecretFile(file_stat.m_filename) || isWlanSecretFile(zw.c_str()) || (nameLen >= sizeof(archive_filename))) {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "ZIP: skipping " + zw + " (wlan.ini is never taken from a ZIP, or name too long)");
+                continue;
+            }
+            memcpy(archive_filename, file_stat.m_filename, nameLen + 1);
+
             // Try to extract all the files to the heap.
             p = mz_zip_reader_extract_file_to_heap(&zip_archive, archive_filename, &uncomp_size, 0);
             if (!p)
@@ -1099,6 +1128,11 @@ void unzip(std::string _in_zip_file, std::string _target_directory){
             zw = _target_directory + zw;
             ESP_LOGD(TAG, "File to extract: %s", zw.c_str());
             FILE* fpTargetFile = fopen(zw.c_str(), "wb");
+            if (fpTargetFile == NULL) {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ZIP: unable to create " + zw);
+                mz_free(p);
+                continue;
+            }
             fwrite(p, 1, (uint)uncomp_size, fpTargetFile);
             fclose(fpTargetFile);
 

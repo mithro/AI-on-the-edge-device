@@ -180,8 +180,9 @@ static void ImportWlanFromReadOnlyCard(void)
     if (!WlanFlashCopyAvailable()) {
         return; // no settings partition: a stock card's wlan.ini is read in place (settings_fs_mount_legacy_card)
     }
-    if (FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE ".bak") || FileExists(WLAN_CONFIG_FILE_CARD)) {
-        return; // flash copy (or one LoadWlanConfig restores), or the normal card import source
+    if (FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE ".bak") ||
+        (WlanCardCopyAccessible() && FileExists(WLAN_CONFIG_FILE_CARD))) {
+        return; // flash copy (or one LoadWlanConfig restores), or the normal card import source (never read on a failed card)
     }
 
     const char *source = nullptr;
@@ -509,8 +510,9 @@ extern "C" void app_main(void)
     setCpuFrequency();
 
     // Start SoftAP for initial remote setup
-    // Only if there are no WiFi settings at all (no wlan.ini in flash or on the card, nothing stored by the WiFi
-    // driver); then the function does not return until reboot. A missing config.ini alone does not start it, with or
+    // Only if there are no usable WiFi settings at all (no usable wlan.ini in flash or on the card: an empty file, an
+    // empty / too long SSID or a bad password counts as none; nothing stored by the WiFi driver), with or without a
+    // card; then the function does not return until reboot. A missing config.ini alone does not start it, with or
     // without a card: the device joins WiFi, the API runs and the flow is not started (see below).
     // ********************************************
     #ifdef ENABLE_SOFTAP

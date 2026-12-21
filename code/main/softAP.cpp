@@ -11,6 +11,7 @@
    software is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
    CONDITIONS OF ANY KIND, either express or implied.
 */
+#include <ctype.h>
 #include <string.h>
 #include <string>
 #include <vector>
@@ -107,13 +108,13 @@ void wifi_init_softAP(void)
 void SendHTTPResponse(httpd_req_t *req)
 {
     std::string message = "<h1>AI-on-the-edge - BASIC SETUP</h1><p>This is an access point with a minimal server to store the WiFi settings in the device's flash. ";
-    message += "This mode is only started if there are no WiFi settings at all (no /config/wlan.ini in flash, no /wlan.ini on the sd-card, none stored by the WiFi driver).<p>";
+    message += "This mode is only started if there are no usable WiFi settings at all (no usable /config/wlan.ini in flash, no usable /wlan.ini on the sd-card, none stored by the WiFi driver).<p>";
     message += "The setup is done in 2 steps: 1. store WLAN access information, 2. reboot (and connect to WLANs)<p>";
     message += "The sd-card content (web pages, models, initial configuration in config_seed/) is prepared on a PC with tools/sdcard/prepare_sdcard.py, ";
     message += "not here. Without config.ini the device joins the WLAN with the API running; upload config.ini to /config/ and reboot.<p><p>";
     httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
 
-    isWlanINI = (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || FileExists(WLAN_CONFIG_FILE_CARD);
+    isWlanINI = WlanFileConfigUsable();    // A usable wlan.ini, not just a file (see CheckStartAPMode)
 
     // Upstream step "upload remote-setup.zip" (sd-card content): not offered, the web pages are on the read-only card
     // partition and ZIP updates are refused. Kept behind isConfigINI = false, which CheckStartAPMode() never leaves set.
@@ -145,7 +146,7 @@ void SendHTTPResponse(httpd_req_t *req)
         message = "<h3>1. WLAN access credentials</h3><p>";
         message += "<table>";
         message += "<tr><td>WLAN-SSID</td><td><input type=\"text\" name=\"ssid\" id=\"ssid\"></td><td>SSID of the WLAN</td></tr>";
-        message += "<tr><td>WLAN-Password</td><td><input type=\"text\" name=\"password\" id=\"password\"></td><td>ATTENTION: the password will not be encrypted during the sending.</td><tr>";
+        message += "<tr><td>WLAN-Password</td><td><input type=\"text\" name=\"password\" id=\"password\"></td><td>8 to 63 characters, or 64 hex digits, or empty for an open WLAN. ATTENTION: the password will not be encrypted during the sending.</td><tr>";
         message += "</table><p>";
         message += "<h4>ATTENTION:<h4>Be sure about the WLAN settings. They are stored in flash (/config/wlan.ini) and this access point does not start again. If ssid or password is wrong, put a corrected \"wlan.ini\" at the top of the sd-card's partition 2 (it is tried first), or erase the settings partition over USB (docs/FLASHING.md).<p>";
         httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
@@ -161,9 +162,10 @@ void SendHTTPResponse(httpd_req_t *req)
 
         message = "<button class=\"button\" type=\"button\" onclick=\"wr()\">Write wlan.ini</button>";
         message += "<script language=\"JavaScript\">async function wr(){";
-        message += "api = \"/config?\"+\"ssid=\"+document.getElementById(\"ssid\").value+\"&pwd=\"+document.getElementById(\"password\").value;";
+        message += "api = \"/config?\"+\"ssid=\"+encodeURIComponent(document.getElementById(\"ssid\").value)+\"&pwd=\"+encodeURIComponent(document.getElementById(\"password\").value);";
 //        message += "api = \"/config?\"+\"ssid=\"+document.getElementById(\"ssid\").value+\"&pwd=\"+document.getElementById(\"password\").value+\"&hn=\"+document.getElementById(\"hostname\").value+\"&ip=\"+document.getElementById(\"ip\").value+\"&gw=\"+document.getElementById(\"gateway\").value+\"&nm=\"+document.getElementById(\"netmask\").value+\"&dns=\"+document.getElementById(\"dns\").value+\"&rssithreshold=\"+document.getElementById(\"threshold\").value;";
-        message += "fetch(api);await new Promise(resolve => setTimeout(resolve, 1000));location.reload();}</script>";
+        message += "const r=await fetch(api);if(!r.ok){alert(await r.text());return;}";
+        message += "await new Promise(resolve => setTimeout(resolve, 1000));location.reload();}</script>";
         httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
         return;
     }
@@ -195,6 +197,24 @@ esp_err_t reboot_handlerAP(httpd_req_t *req)
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Trigger reboot due to firmware update.");
     doRebootOTA();
     return ESP_OK;
+}
+
+
+/* WPA password of the WiFi settings form: empty (open WLAN), 8 to 63 characters (passphrase) or exactly 64 hex digits
+ * (pre-shared key). Stricter than the wlan.ini parser (which takes any length up to 63 for older setups) */
+static bool WlanSetupPasswordValid(const std::string &pwd)
+{
+    if (pwd.empty())
+        return true;
+    if ((pwd.length() >= 8) && (pwd.length() <= 63))
+        return true;
+    if (pwd.length() != 64)
+        return false;
+    for (size_t i = 0; i < pwd.length(); ++i) {
+        if (!isxdigit((unsigned char)pwd[i]))
+            return false;
+    }
+    return true;
 }
 
 
@@ -254,6 +274,20 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: WiFi settings refused (value too long or with a line break / control character)");
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid value: too long, or with a line break or control character. "
                                                         "SSID: at most 32, password: at most 64, hostname: at most 63 characters");
+        return ESP_FAIL;
+    }
+
+    // SSID is mandatory. WPA password: 8 to 63 characters (passphrase) or exactly 64 hex digits (key), or empty (open WLAN).
+    // Anything else would be written, then refused by the wlan.ini parser or the WiFi driver at the next boot.
+    if (ssid.empty()) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: WiFi settings refused (empty SSID)");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid value: the SSID is mandatory");
+        return ESP_FAIL;
+    }
+    if (!WlanSetupPasswordValid(pwd)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: WiFi settings refused (password length / format)");  // Never log the password
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid password: 8 to 63 characters, or exactly 64 hex digits, "
+                                                        "or empty for an open WLAN");
         return ESP_FAIL;
     }
 
@@ -339,22 +373,23 @@ esp_err_t config_ini_handler(httpd_req_t *req)
         rssithreshold = "RSSIThreshold = 0\n";
     content += rssithreshold;
 
-    // The access point only runs when there are no WiFi settings at all, so nothing in flash can be replaced by
-    // mistake: write the flash copy (master, settings partition) directly, never a password onto the card.
-    // Only without the settings partition (flash copy unavailable) fall back to the card copy on a usable card,
-    // which is then used as is. Both via temporary file + rename (no half written file).
-    bool cardUsable = !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
+    // The access point only runs when there are no usable WiFi settings at all, so no working settings can be replaced
+    // by mistake: write the flash copy (master, settings partition) directly, never a password onto the card. An existing
+    // flash copy that is not usable (e.g. empty SSID) is replaced, keeping its HTTP credentials (WriteWlanSetupFile).
+    // Only without the settings partition (flash copy unavailable) fall back to the card copy on a usable card (partition 2
+    // mounted, card not failed, card check passed: WlanCardCopyWritable), which is then used as is.
+    // Both via temporary file + rename (no half written file).
     bool written = false;
     if (WlanFlashCopyAvailable()) {
-        written = WriteWlanFileSafely(WLAN_CONFIG_FILE, content);
+        written = WriteWlanSetupFile(WLAN_CONFIG_FILE, content);
     }
-    else if (cardUsable) {
+    else if (WlanCardCopyWritable()) {
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "config_ini_handler: settings partition (flash) not mounted, writing " WLAN_CONFIG_FILE_CARD);
-        written = WriteWlanFileSafely(WLAN_CONFIG_FILE_CARD, content);
+        written = WriteWlanSetupFile(WLAN_CONFIG_FILE_CARD, content);
     }
     if (!written) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: Unable to write wlan.ini");
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini (no settings partition in flash and no usable SD card?)");
         return ESP_FAIL;
     }
 
@@ -373,7 +408,7 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     printf("Start des Post Handlers\n");
     // No writes to a missing card or one that failed the card check (see docs-fork/wifi-in-flash.md):
     // then only the settings partition (flash) takes uploads.
-    bool cardUsable = !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
+    bool cardUsable = WlanCardCopyWritable();   // Card partition 2 mounted, card not failed and passed the card check (no write to a dying card)
     // /sdcard/config is the settings partition's mount point (flash): never made as a folder on the card
     if (cardUsable) {
         MakeDir("/sdcard/firmware");
@@ -553,8 +588,10 @@ httpd_handle_t start_webserverAP(void)
 }
 
 
-/* Start the setup access point only if there are no WiFi settings at all: no wlan.ini in flash or on the card, none
- * stored by the WiFi driver. A missing config.ini alone (with or without a card) does not start it: the device joins
+/* Start the setup access point only if there are no usable WiFi settings at all: no usable wlan.ini in flash or on the
+ * card (an empty file, an empty or too long SSID or a bad password counts as none: LoadWlanConfig would fail on it, and
+ * without settings stored by the WiFi driver wifi_init_sta would stop the boot with no way back but the serial port),
+ * none stored by the WiFi driver. The same rule with and without a card. A missing config.ini alone (with or without a card) does not start it: the device joins
  * WiFi with the API running and the flow not started, so a camera with working WiFi settings never gets stuck in the
  * access point (it would be unreachable remotely). config.ini goes into flash from the card's config_seed/
  * (tools/sdcard) or by upload to /config/. */
@@ -562,18 +599,21 @@ void CheckStartAPMode()
 {
     // The setup page never offers the upstream "upload sd-card content" step (see SendHTTPResponse)
     isConfigINI = true;
-    isWlanINI = (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || FileExists(WLAN_CONFIG_FILE_CARD);
+    isWlanINI = WlanFileConfigUsable();
 
     if (!FileExists(CONFIG_FILE))
         ESP_LOGW(TAG, "config.ini not found: not a reason for the access point (flow is not started)");
 
     if (!isWlanINI) {
+        bool anyFile = (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) ||
+                       (WlanCardCopyAccessible() && FileExists(WLAN_CONFIG_FILE_CARD));
+        const char *what = anyFile ? "wlan.ini not usable (empty, no SSID or a bad password)" : "wlan.ini not found";
         if (WlanDriverStaConfigStored()) {  // needs WiFi driver init + deinit
-            ESP_LOGW(TAG, "wlan.ini not found, WiFi settings stored by the WiFi driver available");
+            ESP_LOGW(TAG, "%s, WiFi settings stored by the WiFi driver available", what);
             isWlanINI = true;
         }
         else {
-            ESP_LOGW(TAG, "wlan.ini not found and no WiFi settings stored by the WiFi driver!");
+            ESP_LOGW(TAG, "%s and no WiFi settings stored by the WiFi driver!", what);
         }
     }
 

@@ -93,14 +93,18 @@ This firmware mounts the settings partition in flash at `/sdcard/config`, which 
 3. Flash the firmware as above and boot with the new card. The first boot formats the settings
    partition and copies `config_seed/` into it (models stay on the card; `Model = /config/...`
    lines are rewritten to `/ro/models/...`). It connects with the card's `wlan.ini`, copies it
-   into flash once the connection worked and then deletes it from the card
-   (`docs-fork/wifi-in-flash.md`).
+   into flash once the connection worked and then deletes it from the card, overwriting it with
+   zeros first (`docs-fork/wifi-in-flash.md`). The card's own wear levelling may still keep an old
+   copy of those sectors in its spare blocks, beyond the firmware's reach: treat a card that held a
+   `wlan.ini` as holding the WiFi password, and wipe or destroy it before giving it away. The setup
+   access point writes the WiFi settings straight to flash and never puts them on the card.
 
 If there is no `config.ini` in flash and no `config_seed/` on the card, the log says so at error
 level and the camera runs unconfigured: it joins WiFi (from the WiFi settings work), the API and
 `/capture` work, and the flow (scheduled capture + AI reading) is not started. A missing
-`config.ini` alone never starts the setup access point; that only happens when there are no WiFi
-settings at all (no `wlan.ini` in flash or on the card, none kept by the WiFi driver). Upload
+`config.ini` alone never starts the setup access point; that only happens when there are no usable
+WiFi settings at all (no usable `wlan.ini` in flash or on the card, none kept by the WiFi driver; a
+`wlan.ini` that is empty or has no SSID counts as none). Upload
 `config.ini` to `/config/` (the settings partition) and reboot.
 
 An unprepared stock card in a camera flashed with this firmware (same partition table as above):

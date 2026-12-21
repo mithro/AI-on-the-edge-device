@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "sdmmc_cmd.h"
+#include "wlan_secret_path.h"  // isWlanSecretFile()
 
 using namespace std;
 
@@ -16,7 +17,6 @@ std::size_t file_size(const std::string& file_name);
 void FindReplace(std::string& line, std::string& oldString, std::string& newString);
 
 bool CopyFile(string input, string output);
-bool isWlanSecretFile(const char* path);    // Path names or may resolve to wlan.ini or a copy (.tmp, .bak, ...) in any folder: hold the WiFi + HTTP passwords
 bool DeleteFile(string filename);
 bool RenameFile(string from, string to);
 bool RenameFolder(string from, string to);
