@@ -179,9 +179,12 @@ std::string storage_day_format(long day);              // day number -> "YYYY-MM
 // ---- Paths ----
 // True for card paths the firmware's file handlers must not write, upload or delete through
 // FatFS: /sdcard/ro/** (partition 1), /sdcard/log/** (text slots and their manifest),
-// /sdcard/img/** except the work files under /sdcard/img/tmp/, any ALIGNPAD.SYS, the card root,
-// and any path with a ".." component or that is not absolute. Case-insensitive (FAT).
+// /sdcard/img/** except /sdcard/img/tmp and the work files below it, ALIGNPAD.SYS in any folder,
+// the card root itself (/sdcard: no "DELETE ALL!" there; its files are judged one by one), and
+// any path with a ".." component or that is not absolute. Case-insensitive (FAT).
 // /sdcard/config/** (settings in flash) and other card paths (e.g. /sdcard/wlan.ini) are false.
+// This is the one source of the slot / read-only rules. The web server's server_path_protected()
+// (server_help.h) calls it after its own checks (wlan.ini, names FAT may resolve to another file).
 bool storage_path_protected(const char *vfs_path);
 
 // ---- Status ----

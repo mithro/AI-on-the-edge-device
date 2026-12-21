@@ -600,7 +600,15 @@ static void test_path_protected()
     CHECK(storage_path_protected("/sdcard/img/ALIGNPAD.SYS"));
     CHECK(storage_path_protected("/sdcard/alignpad.sys"));
     CHECK(storage_path_protected("/sdcard/ro/html/index.html"));
-    CHECK(storage_path_protected("/sdcard/img/tmp"));
+    CHECK(!storage_path_protected("/sdcard/img/tmp"));       // the work folder itself (DELETE ALL)
+    CHECK(!storage_path_protected("/sdcard/img/tmp/"));
+    CHECK(storage_path_protected("/sdcard/img/tmp/ALIGNPAD.SYS"));
+    CHECK(storage_path_protected("/sdcard/foo/alignpad.sys/x"));
+    CHECK(storage_path_protected("/sdcard/"));
+    CHECK(storage_path_protected("/sdcard/img"));
+    CHECK(storage_path_protected("/sdcard/img/"));
+    CHECK(storage_path_protected("/sdcard/log/"));
+    CHECK(!storage_path_protected("/sdcard/firmware/fw.bin"));
     CHECK(storage_path_protected("/sdcard/img/tmp/../roi/000/000001.jpg"));
     CHECK(storage_path_protected("/sdcard//log/x"));
     CHECK(storage_path_protected("/sdcard/./img/roi"));

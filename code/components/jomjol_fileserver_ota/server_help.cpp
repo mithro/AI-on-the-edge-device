@@ -22,7 +22,7 @@ extern "C" {
 #include "esp_http_server.h"
 #include "sd_partitions.h"
 #include "storage_paths.h"
-#include "storage_service.h"   // storage_path_protected(), once it exists (STORAGE_HAVE_PATH_PROTECTED)
+#include "storage_service.h"   // storage_path_protected(): the slot / read-only rules
 #include "../../include/defines.h"
 
 static const char *TAG = "SERVER HELP";
@@ -255,16 +255,6 @@ static bool path_components(const char *vfs_path, std::vector<std::string> &out)
     }
 }
 
-static bool has_component(const std::vector<std::string> &comps, const char *name)
-{
-    for (const auto &c : comps) {
-        if (c == name) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // /sdcard/img/tmp/... (at least one name below tmp)
 static bool is_img_tmp_file(const std::vector<std::string> &comps)
 {
@@ -273,37 +263,26 @@ static bool is_img_tmp_file(const std::vector<std::string> &comps)
 
 bool server_path_protected(const char *vfs_path)
 {
+    // HTTP-specific checks first: the WiFi / HTTP passwords, and names FAT may resolve to another
+    // file than they read (so the rules below cannot be dodged by "LOG.", "MANIFE~1.TXT", ...).
     if (vfs_path == NULL || isWlanSecretFile(vfs_path)) {
         return true;
     }
-#ifdef STORAGE_HAVE_PATH_PROTECTED
-    if (storage_path_protected(vfs_path)) {
-        return true;
-    }
-#endif
     std::vector<std::string> comps;
     if (!path_components(vfs_path, comps)) {
         return true;   // ambiguous: refuse
     }
-    if (comps.empty() || comps[0] != "sdcard") {
-        return false;  // not a card path (the rules below are about the card)
+    // The slot / read-only rules live in one place: storage_path_protected() (storage_service).
+    // It is given the path as the file systems resolve it (normalised components).
+    std::string normalised;
+    for (const auto &c : comps) {
+        normalised += '/';
+        normalised += c;
     }
-    if (has_component(comps, "alignpad.sys")) {
-        return true;
+    if (normalised.empty()) {
+        normalised = "/";
     }
-    if (comps.size() < 2) {
-        return false;  // /sdcard itself (partition 2 root: its files are checked one by one)
-    }
-    const std::string &top = comps[1];
-    if (top == "log" || top == "ro") {
-        return true;
-    }
-    if (top == "img") {
-        // /sdcard/img/tmp itself and below are normal files; everything else is the image rings,
-        // the manifest and partition 3's root.
-        return !(comps.size() >= 3 && comps[2] == "tmp");
-    }
-    return false;
+    return storage_path_protected(normalised.c_str());
 }
 
 bool server_path_in_img_tmp(const char *vfs_path)

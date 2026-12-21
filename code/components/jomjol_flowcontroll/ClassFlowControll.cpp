@@ -678,41 +678,6 @@ bool ClassFlowControll::ReadParameter(FILE* pfile, string& aktparamgraph)
     return true;
 }
 
-int ClassFlowControll::CleanTempFolder() {
-    const char* folderPath = STORAGE_IMG_TMP_DIR;   // setup work files (card partition 3)
-    
-    ESP_LOGD(TAG, "Clean up temporary folder to avoid damage of sdcard sectors: %s", folderPath);
-    DIR *dir = opendir(folderPath);
-	
-    if (!dir) {
-        ESP_LOGE(TAG, "Failed to stat dir: %s", folderPath);
-        return -1;
-    }
-
-    struct dirent *entry;
-    int deleted = 0;
-	
-    while ((entry = readdir(dir)) != NULL) {
-        std::string path = string(folderPath) + "/" + entry->d_name;
-        if (entry->d_type == DT_REG) {
-            if (unlink(path.c_str()) == 0) {
-                deleted ++;
-            } 
-            else {
-                ESP_LOGE(TAG, "can't delete file: %s", path.c_str());
-            }
-        } 
-        else if (entry->d_type == DT_DIR) {
-            deleted += removeFolder(path.c_str(), TAG);
-        }
-    }
-	
-    closedir(dir);
-    ESP_LOGD(TAG, "%d files deleted", deleted);
-    
-    return 0;
-}
-
 esp_err_t ClassFlowControll::SendRawJPG(httpd_req_t *req)
 {
     if (flowtakeimage != NULL) {

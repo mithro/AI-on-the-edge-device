@@ -31,7 +31,7 @@ sys.path.insert(0, HERE)
 import fatfs  # noqa: E402
 import prepare_sdcard as prep  # noqa: E402
 import read_card  # noqa: E402
-from fatfs import MIB, SECTOR, FatGeometry, FatVolume  # noqa: E402
+from fatfs import MIB, SECTOR, FatGeometry, FatVolume, ceil_div  # noqa: E402
 
 REPO = os.path.normpath(os.path.join(HERE, "..", ".."))
 SD_CARD = os.path.join(REPO, "sd-card")
@@ -828,6 +828,60 @@ class SimulatedFirmware(unittest.TestCase):
         probs = read_card.verify_path(img2, quiet=True)
         self.assertTrue(any("/raw/000/000000.jpg" in p for p in probs), probs)
         self.assertTrue(any("/roi/000/000002.jpg: size 1234" in p for p in probs), probs)
+
+
+    def test_image_slots_back_to_back(self):
+        # The firmware computes an image slot's sectors as first(0) + slot * stride
+        # (prealloc_image.h, STORAGE_DESIGN.md "Slot sectors"): the tool must lay each kind's
+        # slot files out back to back in slot order.
+        card = read_card.Card(self.img)
+        try:
+            v = card.vols[3]
+            for k in card.kinds[3]:
+                n = ceil_div(k.slot_bytes, v.cluster_bytes)
+                entries = card.slot_entries(3, k)
+                self.assertEqual(len(entries), k.slots)
+                first0 = entries[0].first_cluster
+                for s_, e in entries.items():
+                    self.assertEqual(e.first_cluster, first0 + s_ * n, k.slot_path(s_))
+        finally:
+            card.close()
+
+    def test_verify_catches_slot_order(self):
+        img2 = os.path.join(self.tmp, "swapped.img")
+        subprocess.run(["cp", "--sparse=always", self.img, img2], check=True)
+        card = read_card.Card(img2)
+        try:
+            v = card.vols[3]
+            p3 = card.parts[2]["first_lba"] * SECTOR
+            roi_dir = v.lookup("/roi/000")
+            raw = v._dir_raw(roi_dir.first_cluster)
+        finally:
+            card.close()
+        # Swap the start clusters of roi slots 3 and 4 in their directory entries: both stay
+        # contiguous and the right size, only the order is broken.
+        a, b = raw.find(b"000003  JPG"), raw.find(b"000004  JPG")
+        self.assertGreaterEqual(a, 0)
+        self.assertGreaterEqual(b, 0)
+        base = p3 + v.cluster_offset(roi_dir.first_cluster)
+        with open(img2, "r+b") as f:
+            def fields(pos):
+                f.seek(base + pos + 20)
+                hi = f.read(2)
+                f.seek(base + pos + 26)
+                return hi, f.read(2)
+
+            def put(pos, hi, lo):
+                f.seek(base + pos + 20)
+                f.write(hi)
+                f.seek(base + pos + 26)
+                f.write(lo)
+            fa, fb = fields(a), fields(b)
+            put(a, *fb)
+            put(b, *fa)
+        probs = read_card.verify_path(img2, quiet=True)
+        self.assertTrue(any("not back to back in slot order" in p and "/roi/000/000003.jpg" in p
+                            for p in probs), probs)
 
 
 class DeviceAndCli(unittest.TestCase):

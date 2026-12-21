@@ -409,6 +409,14 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    /* Same rules as the main file server: never the preallocated slot files, ALIGNPAD.SYS,
+     * the read-only partition or a name FAT may resolve to another file (server_path_protected) */
+    if (server_path_protected(filepath)) {
+        ESP_LOGE(TAG, "Not writing protected path %s", filepath);
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Protected path: preallocated storage or read only partition");
+        return ESP_FAIL;
+    }
+
     if (!cardUsable && !(settings_fs_mounted() &&
                          (strncmp(filepath, STORAGE_SETTINGS_MOUNT "/", sizeof(STORAGE_SETTINGS_MOUNT "/") - 1) == 0))) {
         ESP_LOGE(TAG, "No usable SD card: not writing %s", filepath);

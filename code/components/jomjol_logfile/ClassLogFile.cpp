@@ -45,10 +45,12 @@ void ClassLogFile::WriteToData(std::string _timestamp, std::string _name, std::s
                        _ReturnPreValue + "," + _ReturnRateValue + "," + _ReturnChangeAbsolute + "," +
                        _ErrorMessageText + _digit + _analog;
 
-    // Appended to today's preallocated "data" slot (RAM block, written in whole blocks). With no
-    // card, a failed card or the clock not set the line is dropped (and counted by the writer).
+    // Appended to today's preallocated "data" slot (RAM block, written in whole blocks). True
+    // also when the line only went into the RAM line queue (clock not set yet, card busy): the
+    // tick task writes it later. With no card or a failed card, a full queue or a full slot the
+    // line is dropped (and counted by the writer).
     if (!cardWritesAllowed() || !storage_text_append(LOG_KIND_DATA, line.c_str(), line.size())) {
-        ESP_LOGD(TAG, "Data line not stored (no card, clock not set or slot full)");
+        ESP_LOGD(TAG, "Data line not stored (no card, queue full or slot full)");
     }
 }
 

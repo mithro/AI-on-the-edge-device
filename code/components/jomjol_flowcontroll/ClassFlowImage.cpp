@@ -13,13 +13,6 @@
 
 static const char* TAG = "FLOWIMAGE";
 
-// TODO(integrator): storage_image_note_too_big() is being added to storage_service.h by another
-// work package (it counts an image that was not saved because its JPEG is larger than a slot, in
-// the "too_big" stat). Drop this declaration once storage_service.h declares it. Declared weak so
-// this file still links before the definition exists: the call is then skipped.
-void storage_image_note_too_big(const char *kind) __attribute__((weak));
-
-
 // ---- JPEG encode buffers for saved images (STORAGE_DESIGN.md "Saved round images") ----
 // One PSRAM buffer per image kind, sized to the kind's largest image
 // (storage_image_max_bytes(): slot size minus the 20-byte trailer, e.g. 262,124 bytes for the
@@ -183,7 +176,7 @@ void ClassFlowImage::LogImage(string name, float *resultFloat, int *resultInt, s
         len = _img->writeToBufferAsJPG(enc->data, buf_len, &too_big);
     }
     if (len == 0) {
-        if (too_big && storage_image_note_too_big) {
+        if (too_big) {
             storage_image_note_too_big(imagesKind);   // the store's "too_big" stat
         }
         static unsigned failures = 0;   // guarded by s_jpeg_buf_mutex; log the 1st, 101st, ...

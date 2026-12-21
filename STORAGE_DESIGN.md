@@ -296,7 +296,9 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
     `/sdcard/img/tmp/`. The setup pages use `/img/tmp/...` as file paths (editflow copy/cutref,
     upload, delete, /fileserver); editflow also maps an old page's `/img_tmp/...` there.
   - Written only by: the reference/alignment setup pages (copy, cutref, upload), `SaveAllFiles`
-    (rot.jpg only, see below) and `/save?filename=` (a path the client names). Upstream also wrote
+    (rot.jpg only, see below) and `/save?filename=img/tmp/<name>.jpg|.bmp` (default
+    `img/tmp/noname.jpg`; any name outside `/sdcard/img/tmp/` is refused with 403, see
+    `server_path_in_img_tmp()`). Upstream also wrote
     every ROI picture to img_tmp each time the Recognition page loaded one; that write is gone
     (they are served from RAM).
   - `SaveAllFiles` (sections [TakeImage], [Alignment], [Digits]/[Analog]) never writes in an
@@ -316,8 +318,10 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
   an image larger than a slot is skipped and counted with `storage_image_note_too_big`) and
   calls `storage_image_save("roi"|"raw", "<location label>/<upstream file name>", ...)`. No
   folders are made and nothing is deleted; `*ImagesRetention` is parsed and ignored (logged once).
-  Readers: `GET /api/v1/images?kind=&day=&offset=&limit=` and `GET /api/v1/image?kind=&slot=[&day=]`
-  (`code/main/server_images.h`), and the page `images.html`.
+  Readers: `GET /api/v1/images?kind=&day=&order=asc|desc&offset=&limit=` and
+  `GET /api/v1/image?kind=&slot=[&time=&length=|&day=]` (with `time` and `length` from the list
+  the slot is read directly, checked against its trailer, without searching the index; see
+  `code/main/server_images.h`), and the page `images.html`.
 
 ## storage_service: who touches the card when
 
@@ -367,11 +371,23 @@ watchdog / panic resets that log nothing.
 
 ### Paths the file handlers must not change
 
-`storage_path_protected(vfs_path)` is the rule for the web file handlers (upload, delete, save):
-true for `/sdcard/ro/**`, `/sdcard/log/**` (text slots and the log manifest), `/sdcard/img/**`
-except the work files under `/sdcard/img/tmp/`, any `ALIGNPAD.SYS`, the card root, and any path
-that is not absolute or has a `..` component. Case-insensitive (FAT). `/sdcard/config/**`
-(settings in flash) and other card paths are not protected.
+`storage_path_protected(vfs_path)` (storage_service) is the one source of the slot / read-only
+rules: true for `/sdcard/ro/**`, `/sdcard/log/**` (text slots and the log manifest),
+`/sdcard/img/**` (image slots and `img/manifest.txt`) except `/sdcard/img/tmp` and the work files
+below it, `ALIGNPAD.SYS` in any folder, the card root folder itself (`/sdcard`: no "DELETE ALL!"
+there, its files are judged one by one), and any path that is not absolute or has a `..`
+component. Case-insensitive (FAT). `/sdcard/config/**` (settings in flash) and other card paths
+are not protected.
+
+The web handlers call `server_path_protected()` (server_help), which adds the HTTP checks and then
+asks `storage_path_protected()` with the normalised path: `wlan.ini` and its copies in any folder
+(`isWlanSecretFile`), and any name FAT may resolve to another file than it reads (`.`/`..` names,
+a `~` 8.3 short name such as `MANIFE~1.TXT`, `\`, control bytes, bytes >= 0x80, trailing dots or
+spaces are dropped as FAT does). Its users: the file server's upload, delete and "DELETE ALL!"
+(protected entries are listed without delete buttons), the setup access point's upload
+(`softAP.cpp`), and `/save` (only `server_path_in_img_tmp()` paths: not protected and below
+`/sdcard/img/tmp/`). Reading (download, listing) stays allowed, except `wlan.ini`, which is never
+served.
 
 ## Remote syslog
 
@@ -400,8 +416,8 @@ that is not absolute or has a `..` component. Case-insensitive (FAT). `/sdcard/c
   `tail` = about the last N bytes from a line start; headers `X-Log-Day`, `X-Log-Next-Offset`;
   404 day not on the card, 503 card/partition/kind unavailable),
   `GET /api/v1/log/days?kind=...` (JSON `{"kind","slots","today","days":[newest first]}` from the
-  slot headers), `GET /api/v1/image?slot=N&kind=roi|raw` (image/jpeg, trimmed to the index
-  length). Upstream's `/log`, `/logfileact`, `/data`, `/datafileact` stay as today's tail / whole
+  slot headers), `GET /api/v1/image?slot=N&kind=roi|raw[&time=T&length=L|&day=]` (image/jpeg,
+  exactly the indexed length, checked against the slot's trailer). Upstream's `/log`, `/logfileact`, `/data`, `/datafileact` stay as today's tail / whole
   day of the same streams, and `/editflow?task=data` lists the data days as
   `data_YYYY-MM-DD.csv` names for the graph page.
 - The message log and the data CSV (ClassLogFile) go only to `storage_text_append()`; no FatFS
@@ -471,8 +487,8 @@ firmware disables that manifest or kind):
   `/api/v1/storage` as `log_manifest` / `img_manifest`).
 - Image kinds need the text kind `images` in the log manifest (their index). Without it the
   firmware logs an error and disables only the image stores; the text logs keep working.
-- Image slot files of a kind must be allocated back to back in slot order (see "Slot sectors");
-  text slot files must each be contiguous.
+- Image slot files of a kind must be allocated back to back in slot order (see "Slot sectors";
+  `read_card.py verify` reports a kind that breaks it); text slot files must each be contiguous.
 The headers in code/components/jomjol_storage/*.h are the contract between work packages.
 
 ## Boot, settings and OTA without a card (summary; WiFi work in docs-fork/wifi-in-flash.md)

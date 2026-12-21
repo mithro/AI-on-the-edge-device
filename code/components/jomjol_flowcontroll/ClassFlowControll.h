@@ -87,8 +87,6 @@ public:
 	bool StartMQTTService();
 	#endif //ENABLE_MQTT
 
-	int CleanTempFolder();
-
 	string name(){return "ClassFlowControll";};
 };
 

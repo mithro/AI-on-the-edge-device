@@ -261,6 +261,7 @@ def verify_card(card, deep=False, notes=None):
                 notes.append("partition %d kind %s: %d files beyond the manifest's slot count"
                              % (idx, k.name, len(extra)))
             missing = sized = fragmented = shared = 0
+            firsts = {}
             for s in range(k.slots):
                 e = entries.get(s)
                 if e is None:
@@ -284,10 +285,14 @@ def verify_card(card, deep=False, notes=None):
                     fragmented += 1
                     if fragmented <= 3:
                         probs.append("%s: not one contiguous cluster run" % k.slot_path(s))
+                if cl:
+                    firsts[s] = cl[0]
                 for c in cl:
                     if used[c]:
                         shared += 1
                     used[c] = 1
+            if idx == 3:
+                probs += slot_order_problems(k, firsts, ceil_div(k.slot_bytes, v.cluster_bytes))
             for count, what in ((missing, "missing"), (sized, "wrong size"),
                                 (fragmented, "fragmented"), (shared, "shared clusters")):
                 if count > 3:
@@ -303,6 +308,26 @@ def verify_card(card, deep=False, notes=None):
                     probs += ["%s: %s" % (k.slot_path(s), p) for p in text_problems(tv)]
                     notes += ["%s: %s" % (k.slot_path(s), n) for n in text_notes(tv)]
     return probs
+
+
+def slot_order_problems(k, firsts, slot_clusters):
+    """The firmware computes an image slot's sectors as first(0) + slot * stride (stride from
+    slots 0 and 1, at least one slot long) once a probe of a few slots agrees, and checks the
+    rest lazily; a card that breaks the rule still works, but every save then resolves its
+    slot through FatFS. prepare_sdcard.py lays each kind's slots out back to back in slot
+    order, so on its cards this always holds."""
+    if 0 not in firsts or 1 not in firsts:
+        return []
+    stride = firsts[1] - firsts[0]
+    if stride < slot_clusters:
+        return ["partition 3 kind %s: slot 1 starts %d clusters after slot 0 (a slot is %d): "
+                "slots are not back to back in slot order" % (k.name, stride, slot_clusters)]
+    bad = [s for s in sorted(firsts) if firsts[s] != firsts[0] + s * stride]
+    if not bad:
+        return []
+    return ["partition 3 kind %s: %d slot files are not back to back in slot order (first: %s; "
+            "the firmware then resolves every slot through FatFS)"
+            % (k.name, len(bad), k.slot_path(bad[0]))]
 
 
 def text_problems(tv):

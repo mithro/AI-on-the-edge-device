@@ -1410,8 +1410,10 @@ bool storage_path_protected(const char *vfs_path)
     if (p.size() == 1) {
         return true;   // the card root itself
     }
-    if (p.back() == "alignpad.sys") {
-        return true;   // the prep tool's alignment pad (keeps every slot on a 4 MiB boundary)
+    for (const auto &c : p) {
+        if (c == "alignpad.sys") {
+            return true;   // the prep tool's alignment pad (keeps every slot on a 4 MiB boundary)
+        }
     }
     const std::string &top = p[1];
     if (top == "config") {
@@ -1421,8 +1423,9 @@ bool storage_path_protected(const char *vfs_path)
         return true;   // partition 1 (read only); text slots and their manifest
     }
     if (top == "img") {
-        // Image slots and the manifest; only the setup pages' work files may change.
-        return !(p.size() >= 4 && p[2] == "tmp");
+        // Image slots and the manifest; only the setup pages' work folder (/sdcard/img/tmp, its
+        // files and the folder itself, so "DELETE ALL!" can empty it) may change.
+        return !(p.size() >= 3 && p[2] == "tmp");
     }
     return false;
 }
