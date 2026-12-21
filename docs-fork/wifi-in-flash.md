@@ -105,7 +105,8 @@ Settings that reach flash without a trial connection could be well formed but wr
 password, wrong SSID). They parse as usable, so the setup access point would never start again,
 and the camera would be lost. So they are "unconfirmed" until they connect once:
 - Marker: a block at the end of the flash wlan.ini (wlan_confirm.h/.cpp, pure, host tested):
-  a comment line starting "; [device]", `unconfirmed = "setup"` (setup form) or `"card"`
+  a comment line starting "; [device]", `unconfirmed = "setup"` (setup form, not tried yet),
+  `"setup-tried"` (setup form settings that got no IP within the time limit of a boot) or `"card"`
   (read-only card copy), and for a read-only copy `readonly_card_tried = "<8 hex digits>"`
   (FNV-1a of that card file). The wlan.ini parser ignores both keys. The marker lives in the file
   it describes, not in NVS: it is written and removed atomically with the settings (temporary
@@ -118,6 +119,8 @@ and the camera would be lost. So they are "unconfirmed" until they connect once:
   connect_wlan.cpp, ConfirmWlanFlashCopy), and by the import of a card copy from partition 2,
   which only happens after that copy got an IP address (ImportWlanCardFile strips any marker the
   card file carries). Hostname / RSSI threshold rewrites keep the marker.
+- Changed from "setup" to "setup-tried" (MarkWlanFlashCopyTried, WlanContentMarkTried) when the time
+  limit below passes without an IP address: one write per form entry.
 - While unconfirmed, the WiFi driver keeps the flash settings in RAM only (WIFI_STORAGE_RAM, like
   the card copy on trial), so its NVS copy stays the last proven settings; on confirmation they are
   stored in NVS too.
@@ -127,9 +130,15 @@ and the camera would be lost. So they are "unconfirmed" until they connect once:
   (doReboot). The next boot consumes the request in CheckStartAPMode() and, if the flash copy is
   still unconfirmed, starts the open setup access point (AP only, the existing softAP code). Its
   page says the stored SSID did not connect and offers the form again. The station is not tried
-  while it runs; after WLAN_SETUP_AP_RETRY_WINDOW_MS (10 minutes) without a connected client it
-  reboots to try the flash settings (or new ones from the form) again. So correct settings whose
-  router was only down are tried again every 20 minutes or so until they connect.
+  while it runs; it reboots to try the flash settings (or new ones from the form) again after
+  WLAN_SETUP_AP_RETRY_WINDOW_MS (10 minutes) without an HTTP request to its web server (only requests
+  with the access point's IP address as Host, or none, count), and after WLAN_SETUP_AP_MAX_MS (30
+  minutes) in any case. It is timed from requests, not from joined clients: phones join a known open
+  network by themselves, so a phone near the camera would hold it there, even after the router is back.
+  Once its form wrote new settings, it reboots to try them WLAN_SETUP_AP_SAVED_REBOOT_MS (2 minutes)
+  after the last request (also the access point for no usable settings at all), unless the page's
+  Reboot button or the cap comes first. So correct settings whose router was only down are tried
+  again every 20 to 40 minutes until they connect.
 - Like the first one, this access point is open and its form has no authentication (basic auth
   starts only with the station): anyone in range can set the WiFi settings while it runs. It
   only runs for settings that never connected.
@@ -138,10 +147,13 @@ and the camera would be lost. So they are "unconfirmed" until they connect once:
 - Confirmed settings never fall back to the access point, whatever the router does: an outage
   only delays the connection (the driver keeps reconnecting).
 - Read-only card copy: copied into flash if partition 2 has no wlan.ini and flash has no wlan.ini,
-  or an unconfirmed one that this card file has not replaced before (readonly_card_tried differs).
-  The second rule keeps settings entered in the setup access point after a read-only card file
-  failed: the same card in the slot does not overwrite them at every boot. The form keeps the
-  readonly_card_tried value. A confirmed flash copy is never replaced from partition 1, and the
+  or an unconfirmed one that this card file has not replaced before (readonly_card_tried differs)
+  and that has had its try (WlanReadOnlyImportAllowed: not `unconfirmed = "setup"`, i.e. settings
+  typed into the form are never replaced before a boot with them reached the time limit). Not on the
+  boot that starts the setup access point for failed unconfirmed settings (SetupAPRequestPending),
+  so its page shows the SSID that failed. The readonly_card_tried rule keeps settings entered in the
+  setup access point after a read-only card file failed: the same card in the slot does not
+  overwrite them at every boot. The form keeps the readonly_card_tried value. A confirmed flash copy is never replaced from partition 1, and the
   card is not read then. HTTP credentials of a replaced flash copy are kept if the card file has none.
 
 ### Recovery paths for wrong WiFi settings
@@ -152,7 +164,8 @@ and the camera would be lost. So they are "unconfirmed" until they connect once:
    and deleted from the card. This also fixes confirmed settings that stopped working (e.g. a new
    router password).
 3. A stock card (or a card from an older prep tool) with a wlan.ini on its read-only partition:
-   replaces unconfirmed flash settings once (see above), never confirmed ones.
+   replaces unconfirmed flash settings once (see above; settings typed into the setup access point
+   only after they had their try), never confirmed ones.
 4. Fallback over USB (docs/FLASHING.md, "Wrong WiFi settings"): erase the settings partition and
    NVS, then set up again (setup access point, or a card's wlan.ini). NVS must go too: the WiFi
    driver keeps the last proven settings there and would use them, so the access point would not
@@ -193,6 +206,8 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   card copy only when the settings partition is not mounted and the card is writable),
   replacing an unusable flash copy but keeping its HTTP credentials. It refuses (400) an
   empty SSID and a password that is not empty, 8-63 characters or exactly 64 hex digits.
+  After the form wrote new settings the access point reboots 2 minutes after the page's last
+  request, if its Reboot button was not pressed (see "Unconfirmed WiFi settings").
   Its page no longer offers the upstream "upload sd-card content" step.
   It also starts when the previous boot asked for it because unconfirmed WiFi settings got
   no IP address in time (see "Unconfirmed WiFi settings").
@@ -270,7 +285,9 @@ it answers 503 and points to /ota_direct. Respect basic auth
   proxy that passes its own name on), each optionally with `:port`, or no Host header.
   `hostname.<any other domain>` is refused (an attacker can name a domain like that);
   lwIP keeps no DHCP domain name, so `hostname.<DHCP domain>` must be listed in
-  AllowedHosts. Anything else gets 403. Rules: jomjol_wlan/host_check.cpp (host tests in
+  AllowedHosts. Anything else gets 403, whose plain text (nosniff) names the refused Host and says
+  to use the IP address (given when known), hostname or hostname.local, or to list the name in
+  `[System] AllowedHosts`. Rules: jomjol_wlan/host_check.cpp (host tests in
   jomjol_wlan/test/host). AllowedHosts is read at boot from the settings partition
   (also without a card) and again by every InitFlow(). With basic auth configured, a
   request with valid credentials is never Host-checked (a page on another site cannot
@@ -294,8 +311,10 @@ it answers 503 and points to /ota_direct. Respect basic auth
   "-u aiote_fork_app_desc") with magic "FORK" and tag "aiote-fork/storage-split/1".
   The project name stays AI-on-the-edge (output file names unchanged), so the
   marker is what tells this fork from stock images. ?force=1 skips the project
-  name and marker checks; the card path (update.txt at boot) has no force and
-  refuses and deletes such an image (logged).
+  name and marker checks; the card path has no force: /ota checks the uploaded
+  image when it stages it (ota_check_staged_image) and answers 409 with the
+  reason, deleting it; an image staged some other way is refused and deleted at
+  boot (update.txt, logged).
 - A running flow is stopped at a safe point (between rounds) and parked; if no
   round ends within 60 s, the flow task is suspended and the device restarts with
   esp_restart() directly afterwards (no SD card, log or camera access). As the
@@ -341,7 +360,14 @@ one is kept (marked valid).
   /ota_direct answers 503 before stopping anything, and a card-staged update.txt is
   left in place instead of being consumed (CheckUpdate). After the confirm task
   confirms, it reboots once (doReboot) if update.txt is still there, so the staged
-  update is installed instead of waiting for some later reboot.
+  update is installed instead of waiting for some later reboot; not if the staged
+  image is the running app (same ELF SHA-256: the update just installed, whose
+  update.txt the boot could not delete; deleted again then) or would be refused
+  (ota_staged_update_needs_reboot).
+- CheckUpdate checks that update.txt is gone after deleting it; if it is still
+  there (failing card), the staged image is not installed (logged once per boot),
+  so a card that cannot delete it never makes the camera install the same image
+  (about 1.6 MB of flash writes) at every boot.
 - After a rollback, the slot the next update writes is the one that failed
   (esp_ota_get_last_invalid_partition). Installing the same version again is
   allowed (only logged): upstream hung in an endless loop there, before WiFi, with

@@ -788,6 +788,35 @@ int ConfirmWlanFlashCopy(void)
 }
 
 
+/* Unconfirmed flash settings got no IP address within WLAN_UNCONFIRMED_AP_TIMEOUT_MS of this boot: settings typed into the
+ * setup form have had their try now (WlanContentMarkTried), so a read-only card wlan.ini may replace them from the next
+ * boot on (ImportWlanReadOnlyContent). Written once per form entry (no write when already marked). Returns 1 if marked,
+ * 0 if there was nothing to mark, -1 on errors */
+int MarkWlanFlashCopyTried(void)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    if (!WlanFlashCopyAvailable())
+        return 0;
+    RecoverWlanFile(WLAN_CONFIG_FILE);
+
+    std::string content;
+    if (!FileExists(WLAN_CONFIG_FILE) || !ReadFileToString(WLAN_CONFIG_FILE, content))
+        return 0;
+    std::string marked = WlanContentMarkTried(content);
+    if (marked == content)
+        return 0;
+
+    std::string check;
+    if (!WriteWlanFileSafely(WLAN_CONFIG_FILE, marked) || !ReadFileToString(WLAN_CONFIG_FILE, check) || (check != marked)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to mark the WiFi settings in flash (" WLAN_CONFIG_FILE ") as tried");
+        return -1;
+    }
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings from the setup access point marked as tried: a wlan.ini on the "
+                                           "card's read-only partition may replace them from the next boot on");
+    return 1;
+}
+
+
 /* A wlan.ini from the card's read-only partition 1 (content read by main.cpp; source: its path, for the log): copy it into
  * flash, marked unconfirmed (it never connected), if there is no flash copy, or the flash copy is unconfirmed and this
  * file was not copied over unconfirmed settings before (WlanReadOnlyImportAllowed). The HTTP credentials of a replaced
@@ -807,9 +836,14 @@ int ImportWlanReadOnlyContent(const std::string &content, const std::string &sou
         return -1;
     }
     bool flashUnconfirmed = flashExists && WlanContentUnconfirmed(flash);
+    std::string origin = flashUnconfirmed ? WlanContentValue(flash, WLAN_KEY_UNCONFIRMED) : "";
     std::string tried = flashExists ? WlanContentValue(flash, WLAN_KEY_READONLY_TRIED) : "";
-    if (!WlanReadOnlyImportAllowed(flashExists, flashUnconfirmed, tried, hash)) {
-        if (flashUnconfirmed)
+    if (!WlanReadOnlyImportAllowed(flashExists, flashUnconfirmed, origin, tried, hash)) {
+        if (flashUnconfirmed && (origin == WLAN_UNCONFIRMED_SETUP))
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings: the ones typed into the setup access point are tried first (" +
+                                                   std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) + " minutes), " +
+                                                   source + " does not replace them before that");
+        else if (flashUnconfirmed)
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings: " + source + " was already tried, it does not replace the "
                                                    "unconfirmed WiFi settings in flash again");
         return 0;

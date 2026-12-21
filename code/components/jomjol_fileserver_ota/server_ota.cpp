@@ -157,6 +157,46 @@ static void ota_check_image(const char *buf, size_t len, std::string &hard_err, 
 }
 
 
+/* ota_check_image() on the start of a firmware image staged on the card (fn). Returns true if the card path would
+ * install it; otherwise err says why (unreadable, too small, not an app image, not this fork). desc (optional) gets the
+ * image's app description when the image is an app image for this chip. Reads only the first ota_image_check_len bytes. */
+static bool ota_check_staged_image(const std::string &fn, std::string &err, esp_app_desc_t *desc = NULL)
+{
+    err.clear();
+    char buf[ota_image_check_len];
+    FILE *f = fopen(fn.c_str(), "rb");
+    if (f == NULL) {
+        err = "cannot open " + fn;
+        return false;
+    }
+    size_t len = 0;
+    while (len < sizeof(buf)) {
+        size_t n = fread(buf + len, 1, sizeof(buf) - len, f);
+        if (n == 0) {
+            break;
+        }
+        len += n;
+    }
+    bool read_error = ferror(f) != 0;
+    fclose(f);
+    if (read_error) {
+        err = "read error on " + fn;
+        return false;
+    }
+    std::string hard_err, soft_err, version;
+    ota_check_image(buf, len, hard_err, soft_err, version);
+    if (!hard_err.empty()) {
+        err = hard_err;
+        return false;
+    }
+    if (desc != NULL) {
+        memcpy(desc, buf + ota_app_desc_offset, sizeof(*desc));
+    }
+    err = soft_err;
+    return soft_err.empty();
+}
+
+
 void task_do_Update_ZIP(void *pvParameter)
 {
     StatusLED(AP_OR_OTA, 1, true);  // Signaling an OTA update
@@ -226,6 +266,15 @@ void CheckUpdate()
 
     fclose(pfile);
     DeleteFile("/sdcard/update.txt");   // Prevent Boot Loop!!!
+    if (FileExists("/sdcard/update.txt")) {
+        /* Not deleted (card error, read-only card): installing now would install the same image again at every boot
+         * (install, reboot, update.txt still there, install, ...), writing the whole app slot each time. Skip it; this
+         * boot logs it once. Delete update.txt (or re-prepare the card) and use /ota_direct for the update. */
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "/sdcard/update.txt could not be deleted: card update (" + _file_name_update +
+                                                ") not installed, to avoid installing it at every boot. Use /ota_direct");
+        _file_name_update.clear();
+        return;
+    }
 	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Start update process (" + _file_name_update + ")");
 
 
@@ -415,7 +464,7 @@ static void ota_arm_reset_backstop(uint32_t timeout_ms)
 #define OTA_ROLLBACK_CONFIRM_TIMEOUT_MS (5 * 60 * 1000)     // From CheckOTAUpdate() and from WiFi + web server first up
 #define OTA_CONFIRM_FALLBACK_MS         (120 * 1000)        // Confirm without a settled flow this long after WiFi + httpd
 #define OTA_ROLLBACK_POLL_MS            1000
-#define OTA_ROLLBACK_TASK_STACK_SIZE    4096
+#define OTA_ROLLBACK_TASK_STACK_SIZE    6144                // Also reads the staged card image start (update.txt)
 #define OTA_CONFIRM_MARK_TRIES          5                   // esp_ota_mark_app_valid_cancel_rollback() attempts in a row
 #define OTA_CONFIRM_MARK_RETRY_MS       500
 #define OTA_CONFIRM_RETRY_AFTER_FAIL_MS (30 * 1000)         // Next round of attempts after all of them failed
@@ -570,6 +619,45 @@ static bool ota_reboot_allowed(const char *context, std::string &msg)
 }
 
 
+/* After the confirmation, with /sdcard/update.txt present: is a reboot to install the staged image worth it?
+ * No if the staged image is the running firmware (same ELF SHA-256): that is the update just installed, whose update.txt
+ * the boot could not delete; a reboot would only install it again (and again, at every confirmation). Its update.txt is
+ * deleted once more here. No either if update.txt or the image cannot be read or the card path would refuse the image:
+ * CheckUpdate() deals with it at the next boot, whenever that comes. At most one reboot per staged image this way. */
+static bool ota_staged_update_needs_reboot(void)
+{
+    std::string fn;
+    FILE *pfile = fopen("/sdcard/update.txt", "r");
+    if (pfile != NULL) {
+        char zw[256] = "";     // /sdcard/firmware/ + a name of up to 100 characters (handler_ota_update)
+        if (fgets(zw, sizeof(zw), pfile) != NULL) {
+            fn = zw;
+        }
+        fclose(pfile);
+    }
+    if (fn.empty()) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "/sdcard/update.txt is unreadable or empty: no reboot for it");
+        return false;
+    }
+
+    std::string err;
+    esp_app_desc_t staged;
+    if (!ota_check_staged_image(fn, err, &staged)) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Card update " + fn + " would be refused (" + err + "): no reboot for it");
+        return false;
+    }
+    if (memcmp(staged.app_elf_sha256, esp_app_get_description()->app_elf_sha256, sizeof(staged.app_elf_sha256)) == 0) {
+        DeleteFile("/sdcard/update.txt");
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Card update " + fn + " is the running firmware (its update.txt was not deleted "
+                                               "at boot): no reboot for it" +
+                                               (FileExists("/sdcard/update.txt") ? ", and update.txt still cannot be deleted"
+                                                                                 : ", update.txt deleted now"));
+        return false;
+    }
+    return true;
+}
+
+
 static void task_ota_confirm(void *pvParameter)
 {
     const TickType_t start = xTaskGetTickCount();
@@ -595,8 +683,9 @@ static void task_ota_confirm(void *pvParameter)
             }
             if (r == OTA_CONFIRM_DONE_NOW) {
                 // An update staged on the card before (update.txt) waits for a boot of a confirmed firmware (CheckUpdate()):
-                // nothing else reboots, so reboot now to install it
-                if (!isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && FileExists("/sdcard/update.txt")) {
+                // nothing else reboots, so reboot now to install it (only if it is another, installable image)
+                if (!isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && FileExists("/sdcard/update.txt") &&
+                    ota_staged_update_needs_reboot()) {
                     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "A card update (update.txt) was left for the boot after the "
                                                            "confirmation: rebooting to install it");
                     doReboot();
@@ -859,6 +948,17 @@ esp_err_t handler_ota_update(httpd_req_t *req)
 
         if (filetype == "BIN")
         {
+            // The same image checks as at boot (ota_update_task(), which has no force): say so now instead of rebooting
+            // into a refusal that only the log shows
+            std::string image_err;
+            if (!ota_check_staged_image(fn, image_err)) {
+                DeleteFile(fn);
+                return ota_send_error(req, "409 Conflict", "Update refused, " + fn + " deleted: " + image_err +
+                                      ". /ota only installs firmware images of this fork (an ESP32 "
+                                      "app image of another AI-on-the-edge build can still be flashed with POST "
+                                      "/ota_direct?force=1).\n");
+            }
+
             // The web page reboots after this to install the update: refuse while this firmware is not confirmed, as that
             // reboot would go back to the previous firmware (and CheckUpdate() would not install it before the confirmation)
             std::string pending_msg;

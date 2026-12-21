@@ -971,6 +971,7 @@ static void task_wlan_unconfirmed(void *pvParameter)
 		else if (step == WLAN_UNCONFIRMED_START_AP) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unconfirmed WiFi settings (" + wifi_source_name(source) + ") got no IP address within " +
 													std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) + " minutes of boot");
+			MarkWlanFlashCopyTried();	// Setup form settings had their try: a read-only card wlan.ini may replace them now
 			if (unconfirmedTimeoutHandler != NULL)
 				unconfirmedTimeoutHandler();	// Does not return if it reboots
 			else

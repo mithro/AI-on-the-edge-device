@@ -128,14 +128,24 @@ std::string WlanContentHash(const std::string &content)
 }
 
 
-bool WlanReadOnlyImportAllowed(bool flashCopyExists, bool flashUnconfirmed, const std::string &flashReadonlyTried,
-                               const std::string &readonlyHash)
+bool WlanReadOnlyImportAllowed(bool flashCopyExists, bool flashUnconfirmed, const std::string &flashOrigin,
+                               const std::string &flashReadonlyTried, const std::string &readonlyHash)
 {
     if (!flashCopyExists)
         return true;
     if (!flashUnconfirmed)
         return false;   // Confirmed settings are never replaced from the read-only partition
+    if (flashOrigin == WLAN_UNCONFIRMED_SETUP)
+        return false;   // Typed into the setup form and not tried yet: they get their try first
     return flashReadonlyTried != readonlyHash;
+}
+
+
+std::string WlanContentMarkTried(const std::string &content)
+{
+    if (!WlanContentUnconfirmed(content) || (WlanContentValue(content, WLAN_KEY_UNCONFIRMED) != WLAN_UNCONFIRMED_SETUP))
+        return content;
+    return WlanContentMarkUnconfirmed(content, WLAN_UNCONFIRMED_SETUP_TRIED, WlanContentValue(content, WLAN_KEY_READONLY_TRIED));
 }
 
 

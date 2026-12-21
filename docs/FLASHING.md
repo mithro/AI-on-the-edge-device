@@ -81,6 +81,17 @@ The prevalue lives in NVS (0x9000), which the commands above keep. A full `erase
 works for the first flash; it clears NVS (the prevalue is then imported again from an old
 `prevalue.ini` if one is in the settings, see below).
 
+## Checklist before the camera goes back to a remote site
+
+- The USB flash wrote all four images above, `bootloader/bootloader.bin` and `ota_data_initial.bin` included (app
+  rollback, see "Updates over WiFi").
+- The camera got an IP address on the WiFi it will use there, so its WiFi settings are confirmed (no `unconfirmed`
+  line left in `/config/wlan.ini`, see "Wrong WiFi settings").
+- Set `[System] AllowedHosts` in config.ini (or use the IP address) before relying on a hostname other than
+  `<hostname>` or `<hostname>.local`, e.g. `<hostname>.lan` or `<hostname>.<DHCP domain>`: with basic auth off, the
+  update endpoints, `/reboot`, saving the configuration and `/fileserver/config/...` answer 403 for any other name
+  (see "Updates over WiFi").
+
 ## Upgrading a camera and its card from stock firmware
 
 Stock firmware keeps everything, settings included, on a single FAT card partition (`config/`).
@@ -95,7 +106,7 @@ This firmware mounts the settings partition in flash at `/sdcard/config`, which 
    (or use `--from-old-card`, which takes it): it is put at the top of partition 2, never into
    `config_seed/`. (A `wlan.ini` that an older version of the tool put into `config_seed/` is
    not seeded; if partition 2 has no `wlan.ini` and flash has no WiFi settings, or unconfirmed
-   ones (see "Wrong WiFi settings"), the firmware copies it into flash, with a warning: its
+   ones that may be replaced (see "Wrong WiFi settings"), the firmware copies it into flash, with a warning: its
    password stays on the read-only partition until the card is prepared again.)
 3. Flash the firmware as above and boot with the new card. The first boot formats the settings
    partition and copies `config_seed/` into it (models stay on the card; `Model = /config/...`
@@ -120,7 +131,8 @@ IP address within 10 minutes of boot (see "Wrong WiFi settings"). Upload
 An unprepared stock card in a camera flashed with this firmware (same partition table as above):
 the firmware seeds the settings partition from the card's `config/` folder (read only, models not
 copied) and copies its top-level `wlan.ini` into flash, unconfirmed, if flash has no WiFi settings or
-unconfirmed ones (it cannot be deleted from the card, which is never written). WiFi, the API and MQTT
+unconfirmed ones that may be replaced (see "Wrong WiFi settings"; it cannot be deleted from the card, which is never
+written). WiFi, the API and MQTT
 work; the flow and the web pages need a prepared card.
 
 A seed that fails (for example not enough room in the 448K settings partition, or a copy error)
@@ -144,17 +156,22 @@ settings, in order:
 
 1. **Unconfirmed settings: wait.** If they get no IP address within 10 minutes of boot, the camera
    reboots into the open setup access point `AI-on-the-Edge` (http://192.168.4.1), which says which
-   SSID failed and offers the WiFi form again. Enter the corrected settings and reboot. With no client
-   connected for 10 minutes it reboots by itself and tries the stored settings again (in case the
-   router was only down), and so on until they connect. Settings that have connected once are
-   confirmed and never fall back to the access point: a router outage only delays the connection.
+   SSID failed and offers the WiFi form again. Enter the corrected settings and reboot (without the
+   reboot it reboots by itself 2 minutes after the page's last request, to try them). With no request
+   to the page (http://192.168.4.1) for 10 minutes, and 30 minutes after it started in any case (a phone
+   that joins the open network by itself keeps neither going), it reboots by itself and tries the
+   stored settings again (in case the router was only down), and so on until they connect. Settings
+   that have connected once are confirmed and never fall back to the access point: a router outage
+   only delays the connection.
 2. **A card prepared with `tools/sdcard/prepare_sdcard.py`** with a corrected `wlan.ini` at the top of
    partition 2: tried first at every boot, confirmed or not; copied into flash once it connects, then
    overwritten with zeros and deleted from the card. This also fixes confirmed settings that stopped
    working (e.g. a new router password).
 3. **A stock card** (or one from an older prep tool) with a `wlan.ini` on the read-only partition:
    replaces unconfirmed settings once per card file (it does not overwrite settings entered in the
-   setup access point after it failed), never confirmed ones.
+   setup access point after it failed), never confirmed ones. Settings typed into the setup access
+   point are tried first: the card file replaces them only after a boot in which they got no IP address
+   for 10 minutes, and not on the boot that starts the access point for them.
 4. **USB**: erase the settings partition and NVS, then boot and set up again (setup access point, or
    a card's `wlan.ini`). NVS must be erased too: the WiFi driver keeps a copy of the last working
    settings there and would use it, so the setup access point would not start. This also removes
@@ -196,23 +213,30 @@ a power problem, just update again. While the new firmware is not confirmed yet:
   first if the conditions hold, else logs "Reboot ... while the new firmware is not confirmed ...:
   the bootloader goes back to the previous firmware";
 - a card update staged before (`update.txt`) is left in place, and the camera reboots once right
-  after the confirmation to install it.
+  after the confirmation to install it (not if the staged image is the firmware now running, or would
+  be refused).
+
+If `update.txt` cannot be deleted at boot (a failing card), the staged update is not installed (logged): it
+would otherwise be installed again at every boot. Use `/ota_direct`.
 
 Every update path checks that the image is a firmware of this fork: an ESP32 app image, project
 `AI-on-the-edge`, and the fork marker `aiote-fork/storage-split/1` (a custom app description right
 after the ESP-IDF app description, `aiote_fork_app_desc` in `server_ota.cpp`). Stock
 AI-on-the-Edge-Device images have no marker and are refused: by `/ota_direct` unless `?force=1` is
-added, and always by the card path (`/ota`, logged at boot). Builds of this fork from before the
-marker are refused the same way (use `?force=1` once).
+added, and always by the card path (`/ota` answers 409 with the reason and deletes the upload; an image
+staged some other way is refused and deleted at boot, logged). Builds of this fork from before the
+marker are refused the same way (use `/ota_direct?force=1` once).
 
 The update endpoints (`/ota_direct`, `/ota`, `/reboot` and the other endpoints that change state)
 and reading the settings through the file server (`/fileserver/config/...`) only accept requests
 whose `Host` is the camera's IP address (`a.b.c.d` or `[IPv6]`), its hostname, `hostname.local` or a
 name listed in config.ini `[System] AllowedHosts` (comma separated, e.g.
 `AllowedHosts = cam.example.net,watermeter.lan`: DDNS / CNAME aliases, `hostname.<your domain>`, a
-reverse proxy that passes its own name on); other names, including `hostname.<any other domain>`, get
-403 (protection against DNS rebinding from web pages, since basic auth is off by default). Use the IP
-or the hostname in the URL, or list the name. With basic auth on, requests with valid credentials
+reverse proxy that passes its own name on); other names, including `hostname.lan` and
+`hostname.<DHCP domain>` (the firmware does not know the DHCP domain), get 403 (protection against DNS
+rebinding from web pages, since basic auth is off by default). The 403 text names the refused Host and
+says to use the IP address or list the name in `AllowedHosts` (read at boot). Use the IP or the
+hostname in the URL, or list the name. With basic auth on, requests with valid credentials
 are not checked. The file server never serves or lists the read-only card partition's
 `ro/config_seed/` (or a stock card's `ro/config/`): it may hold an old config.ini with passwords and
 certificate keys that can never be deleted there. A WiFi password left on partition 1 shows as

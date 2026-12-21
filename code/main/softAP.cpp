@@ -13,6 +13,7 @@
 */
 #include <ctype.h>
 #include <string.h>
+#include <atomic>
 #include <string>
 #include <vector>
 #include "freertos/FreeRTOS.h"
@@ -50,7 +51,8 @@
 bool isConfigINI = false;
 bool isWlanINI = false;
 static bool apForUnconfirmed = false;   // Started again for unconfirmed WiFi settings in flash that got no IP in time
-static bool setupFormWritten = false;   // The WiFi settings form wrote new settings since this access point started
+static std::atomic<bool> setupFormWritten(false);   // The WiFi settings form wrote new settings since this access point started
+static std::atomic<uint32_t> lastRequestSec(0);     // esp_timer seconds of the last HTTP request to this access point's pages
 
 static const char *TAG = "WIFI AP";
 
@@ -71,13 +73,20 @@ static bool ConsumeSetupAPRequest(void)
 }
 
 
+bool SetupAPRequestPending(void)
+{
+    return (setupAPRequest[0] == SETUP_AP_REQUEST_MAGIC) && (setupAPRequest[1] == ~SETUP_AP_REQUEST_MAGIC);
+}
+
+
 void RequestSetupAPAfterReboot(void)
 {
     setupAPRequest[0] = SETUP_AP_REQUEST_MAGIC;
     setupAPRequest[1] = ~SETUP_AP_REQUEST_MAGIC;
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Rebooting into the setup access point (SSID \"" EXAMPLE_ESP_WIFI_SSID "\") for new WiFi settings. "
-                                           "Without a client for " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
-                                           " minutes it reboots to try the WiFi settings in flash again");
+                                           "Without a request to its page for " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
+                                           " minutes, and after " + std::to_string(WLAN_SETUP_AP_MAX_MS / 60000) +
+                                           " minutes in any case, it reboots to try the WiFi settings in flash again");
     doReboot();     // Stops the flow, restarts in a few seconds
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(1000));
@@ -99,6 +108,32 @@ static std::string HtmlEscape(const std::string &in)
         }
     }
     return out;
+}
+
+
+/* A request to this access point's web server: a person is using the setup page (keeps the access point up, see
+ * CheckStartAPMode). Counted only with the access point's IP address as Host (or no Host): the access point runs no DNS
+ * server, so a person types the IP address, while a phone's connectivity check, if one gets here at all, names its own
+ * server. The time cap (WLAN_SETUP_AP_MAX_MS) holds either way. */
+static void NoteSetupAPRequest(httpd_req_t *req)
+{
+    size_t len = httpd_req_get_hdr_value_len(req, "Host");
+    if (len > 0) {
+        char host[64];
+        esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+        esp_netif_ip_info_t ap_ip;
+        if ((len >= sizeof(host)) || (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) ||
+            (ap == NULL) || (esp_netif_get_ip_info(ap, &ap_ip) != ESP_OK)) {
+            return;
+        }
+        char ip[16];
+        snprintf(ip, sizeof(ip), IPSTR, IP2STR(&ap_ip.ip));
+        size_t iplen = strlen(ip);
+        if ((strncmp(host, ip, iplen) != 0) || ((host[iplen] != '\0') && (host[iplen] != ':'))) {
+            return;
+        }
+    }
+    lastRequestSec = (uint32_t)(esp_timer_get_time() / 1000000);
 }
 
 
@@ -204,8 +239,10 @@ void SendHTTPResponse(httpd_req_t *req)
         std::string ssid = (LoadWlanFromFile(WLAN_CONFIG_FILE, flashcfg, false) == 0) ? flashcfg.ssid : "";
         message = "<h3>WiFi settings did not connect</h3><p>The WiFi settings in flash (SSID \"" + HtmlEscape(ssid) + "\") never connected and got no IP address within " +
                   std::to_string(WLAN_UNCONFIRMED_AP_TIMEOUT_MS / 60000) + " minutes of the last boot. Enter corrected settings below, or reboot to try them again. ";
-        message += "Without a connected client this access point reboots after " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
-                   " minutes to try the WiFi settings in flash again.<p>";
+        message += "Without a request to this page for " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
+                   " minutes, and " + std::to_string(WLAN_SETUP_AP_MAX_MS / 60000) + " minutes after it started in any case, this access point "
+                   "reboots to try the WiFi settings in flash again. After new settings are written it reboots to try them " +
+                   std::to_string(WLAN_SETUP_AP_SAVED_REBOOT_MS / 60000) + " minutes after the last request.<p>";
         httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
     }
 
@@ -253,6 +290,7 @@ void SendHTTPResponse(httpd_req_t *req)
 
 esp_err_t test_handler(httpd_req_t *req)
 {
+    NoteSetupAPRequest(req);
     SendHTTPResponse(req);
     httpd_resp_send_chunk(req, NULL, 0);
     return ESP_OK;
@@ -261,6 +299,7 @@ esp_err_t test_handler(httpd_req_t *req)
 
 esp_err_t reboot_handlerAP(httpd_req_t *req)
 {
+    NoteSetupAPRequest(req);
 #ifdef DEBUG_DETAIL_ON     
     LogFile.WriteHeapInfo("handler_ota_update - Start");    
 #endif
@@ -295,6 +334,7 @@ esp_err_t config_ini_handler(httpd_req_t *req)
     LogFile.WriteHeapInfo("handler_ota_update - Start");    
 #endif
 
+    NoteSetupAPRequest(req);
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "config_ini_handler");
     std::vector<char> query(1024);      // Heap, not the small httpd stack: URL encoded values take up to 3 bytes per character
     std::vector<char> valuechar(256);
@@ -479,6 +519,7 @@ esp_err_t config_ini_handler(httpd_req_t *req)
 
 esp_err_t upload_post_handlerAP(httpd_req_t *req)
 {
+    NoteSetupAPRequest(req);
     printf("Start des Post Handlers\n");
     // No writes to a missing card or one that failed the card check (see docs-fork/wifi-in-flash.md):
     // then only the settings partition (flash) takes uploads.
@@ -671,7 +712,12 @@ httpd_handle_t start_webserverAP(void)
  * (tools/sdcard) or by upload to /config/.
  * Also started when the previous boot asked for it (RequestSetupAPAfterReboot: unconfirmed WiFi settings in flash got no
  * IP in time) and the flash settings are still unconfirmed. Confirmed settings never get here, whatever the router does.
- * Then it reboots after WLAN_SETUP_AP_RETRY_WINDOW_MS without a connected client, to try the flash settings again. */
+ * Then it reboots to try the flash settings again after WLAN_SETUP_AP_RETRY_WINDOW_MS without an HTTP request to its pages,
+ * and after WLAN_SETUP_AP_MAX_MS in any case (timed from requests, not from joined clients: a phone near the camera joins a
+ * known open network by itself and would hold it here, even after the router is back).
+ * Either way (also the access point for no usable WiFi settings at all, which has no time limit otherwise), once its form
+ * saved new WiFi settings, it reboots to try them WLAN_SETUP_AP_SAVED_REBOOT_MS after the last request (or at the cap of
+ * the one for unconfirmed settings, if that comes first). */
 void CheckStartAPMode()
 {
     // The setup page never offers the upstream "upload sd-card content" step (see SendHTTPResponse)
@@ -713,20 +759,34 @@ void CheckStartAPMode()
         StatusLED(AP_OR_OTA, 2, true);
         wifi_init_softAP();
         start_webserverAP();
-        int64_t lastClientUs = esp_timer_get_time();
+        const uint32_t startSec = (uint32_t)(esp_timer_get_time() / 1000000);
+        lastRequestSec = startSec;
         while(1) { // wait until reboot within task_do_Update_ZIP
             vTaskDelay(1000 / portTICK_PERIOD_MS);
+            const uint32_t lastSec = lastRequestSec.load();     // Before the time: a request in between cannot make it later than nowSec
+            const uint32_t nowSec = (uint32_t)(esp_timer_get_time() / 1000000);
+            const uint32_t idleSec = nowSec - lastSec;
+            const uint32_t upSec = nowSec - startSec;
+
+            if (setupFormWritten && (idleSec >= WLAN_SETUP_AP_SAVED_REBOOT_MS / 1000)) {
+                // The page offers a reboot; if nobody presses it, try the new settings anyway
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Setup access point: new WiFi settings written, no request for " +
+                                                       std::to_string(WLAN_SETUP_AP_SAVED_REBOOT_MS / 60000) +
+                                                       " minutes: rebooting to try them");
+                doRebootOTA();
+            }
             if (!apForUnconfirmed)
-                continue;   // No usable WiFi settings at all: open until the form and a reboot (as upstream)
+                continue;   // No usable WiFi settings at all: nothing to try, open until the form (as upstream)
 
             /* Started for unconfirmed settings: they may be right and the router was only down. Reboot to try them (or new
-             * ones from the form) again once no client has been connected for the window */
-            wifi_sta_list_t stations;
-            if ((esp_wifi_ap_get_sta_list(&stations) == ESP_OK) && (stations.num > 0)) {
-                lastClientUs = esp_timer_get_time();
+             * ones from the form) again once the page got no request for the window, and after the cap in any case */
+            if (idleSec >= WLAN_SETUP_AP_RETRY_WINDOW_MS / 1000) {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Setup access point: no request for " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
+                                                       " minutes, rebooting to try the WiFi settings in flash again");
+                doRebootOTA();
             }
-            else if ((esp_timer_get_time() - lastClientUs) >= (int64_t)WLAN_SETUP_AP_RETRY_WINDOW_MS * 1000) {
-                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Setup access point: no client for " + std::to_string(WLAN_SETUP_AP_RETRY_WINDOW_MS / 60000) +
+            if (upSec >= WLAN_SETUP_AP_MAX_MS / 1000) {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Setup access point: up for " + std::to_string(WLAN_SETUP_AP_MAX_MS / 60000) +
                                                        " minutes, rebooting to try the WiFi settings in flash again");
                 doRebootOTA();
             }

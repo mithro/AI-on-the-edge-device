@@ -25,7 +25,8 @@
 #define WLAN_MARKER_COMMENT_PREFIX  "; [device] "
 #define WLAN_KEY_UNCONFIRMED        "unconfirmed"
 #define WLAN_KEY_READONLY_TRIED     "readonly_card_tried"
-#define WLAN_UNCONFIRMED_SETUP      "setup"     // Written by the setup access point form
+#define WLAN_UNCONFIRMED_SETUP      "setup"     // Written by the setup access point form, not tried yet
+#define WLAN_UNCONFIRMED_SETUP_TRIED "setup-tried"  // Setup form settings that got no IP within the time limit of a boot
 #define WLAN_UNCONFIRMED_CARD       "card"      // Copied from the card's read-only partition (config_seed/ or a stock card)
 
 /* Value of the last uncommented line with this key (case-insensitive), spaces and quotes stripped. found: key present */
@@ -45,11 +46,19 @@ std::string WlanContentMarkUnconfirmed(const std::string &content, const std::st
 std::string WlanContentHash(const std::string &content);
 
 /* May a wlan.ini from the card's read-only partition (hash readonlyHash) be copied into flash?
- * Yes if there is no flash copy, or the flash copy is unconfirmed and this read-only file was not copied over unconfirmed
- * settings before (flashReadonlyTried differs). The second rule keeps settings entered in the setup access point after a
- * read-only card wlan.ini failed: the same card does not overwrite them again at every boot. */
-bool WlanReadOnlyImportAllowed(bool flashCopyExists, bool flashUnconfirmed, const std::string &flashReadonlyTried,
-                               const std::string &readonlyHash);
+ * Yes if there is no flash copy, or the flash copy is unconfirmed, has had its try and this read-only file was not copied
+ * over unconfirmed settings before (flashReadonlyTried differs). flashOrigin: the flash copy's unconfirmed value.
+ * Settings typed into the setup form (WLAN_UNCONFIRMED_SETUP) have not had their try yet (no boot with them reached the
+ * time limit): never replaced before they had it (WlanContentMarkTried() then makes them WLAN_UNCONFIRMED_SETUP_TRIED).
+ * The readonlyTried rule keeps settings entered in the setup access point after a read-only card wlan.ini failed: the same
+ * card does not overwrite them again at every boot. */
+bool WlanReadOnlyImportAllowed(bool flashCopyExists, bool flashUnconfirmed, const std::string &flashOrigin,
+                               const std::string &flashReadonlyTried, const std::string &readonlyHash);
+
+/* The flash content after its unconfirmed settings got no IP address within the time limit of a boot: setup form settings
+ * (WLAN_UNCONFIRMED_SETUP) become WLAN_UNCONFIRMED_SETUP_TRIED (readonly_card_tried kept). Any other content is returned
+ * unchanged (nothing to write). */
+std::string WlanContentMarkTried(const std::string &content);
 
 /* What to do about unconfirmed WiFi settings in flash, decided after each wait */
 enum WlanUnconfirmedStep {

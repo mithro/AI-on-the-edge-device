@@ -179,7 +179,9 @@ static bool Init_Storage(void)
 // - if flash has no WiFi settings yet, or
 // - if the flash settings are unconfirmed (setup access point form, an earlier read-only copy that never connected) and
 //   this file was not copied over unconfirmed settings before (so settings entered in the setup access point after it
-//   failed are not overwritten again at every boot). Confirmed flash settings are never replaced from here.
+//   failed are not overwritten again at every boot). Settings typed into the setup form are only replaced once they had
+//   their try (a boot without IP for WLAN_UNCONFIRMED_AP_TIMEOUT_MS), and not on the boot that starts the setup access
+//   point for them (its page shows the settings that failed). Confirmed flash settings are never replaced from here.
 // It cannot be deleted there (read only), so its password stays on the card: re-prepare the card. Never written to or
 // deleted from the card.
 static void ImportWlanFromReadOnlyCard(void)
@@ -193,6 +195,11 @@ static void ImportWlanFromReadOnlyCard(void)
     if ((FileExists(WLAN_CONFIG_FILE) || FileExists(WLAN_CONFIG_FILE ".bak")) && !WlanFlashCopyUnconfirmed()) {
         return; // confirmed flash settings (or ones LoadWlanConfig restores): the card is not read at all
     }
+#ifdef ENABLE_SOFTAP
+    if (SetupAPRequestPending() && WlanFlashCopyUnconfirmed()) {
+        return; // this boot starts the setup access point for the unconfirmed flash settings that just failed: keep them
+    }
+#endif
 
     const char *source = nullptr;
     if (FileExists(STORAGE_SEED_WLAN_FILE)) {
@@ -402,7 +409,7 @@ extern "C" void app_main(void)
         Init_Syslog_From_Config(); // remote syslog with or without a card
         Init_AllowedHosts_From_Config(); // Host header check names, with or without a card
     }
-    ImportWlanFromReadOnlyCard(); // only if flash has no WiFi settings yet
+    ImportWlanFromReadOnlyCard(); // no wlan.ini on partition 2, and flash has no WiFi settings or unconfirmed ones that had their try (see there)
     CheckWlanSecretOnReadOnlyCard();
 
     // fork (storage split): no log directories are created any more. The message log and the
