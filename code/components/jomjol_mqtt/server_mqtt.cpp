@@ -3,6 +3,7 @@
 #include <sstream>
 #include <iomanip>
 #include <vector>
+#include <atomic>
 
 #include "esp_log.h"
 #include "ClassLogFile.h"
@@ -35,6 +36,10 @@ int keepAlive = 0; // Seconds
 bool retainFlag;
 static std::string maintopic, domoticzintopic;
 bool sendingOf_DiscoveryAndStaticTopics_scheduled = true; // Set it to true to make sure it gets sent at least once after startup
+/* Fork additions (MQTTWithoutFlow.cpp): no-flow mode runs no rounds, so <maintopic>/interval is not published, and
+ * GET /mqtt_publish_discovery wakes the no-flow task (which otherwise publishes every 5 minutes) */
+static std::atomic<bool> noFlowMode(false);
+static std::atomic<void (*)(void)> discoveryScheduledCallback(nullptr);
 
 
 
@@ -295,9 +300,11 @@ bool publishStaticData(int qos) {
     allSendsSuccessed |= MQTTPublish(maintopic + "/" + "IP", getIPAddress(), qos, retainFlag);
     allSendsSuccessed |= MQTTPublish(maintopic + "/" + "hostname", getHostname(), qos, retainFlag);
 
-    std::stringstream stream;
-    stream << std::fixed << std::setprecision(1) << roundInterval; // minutes
-    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "interval", stream.str(), qos, retainFlag);
+    if (!noFlowMode) { // Without the flow no rounds run: keep the retained interval of the flow instead of a 0
+        std::stringstream stream;
+        stream << std::fixed << std::setprecision(1) << roundInterval; // minutes
+        allSendsSuccessed |= MQTTPublish(maintopic + "/" + "interval", stream.str(), qos, retainFlag);
+    }
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Successfully published all Static MQTT topics");
 
@@ -314,6 +321,10 @@ bool publishStaticData(int qos) {
 
 esp_err_t scheduleSendingDiscovery_and_static_Topics(httpd_req_t *req) {
     sendingOf_DiscoveryAndStaticTopics_scheduled = true;
+    void (*callback)(void) = discoveryScheduledCallback;
+    if (callback != nullptr) {
+        callback(); // No-flow mode: publish now instead of after up to 5 minutes (only a task notification)
+    }
     char msg[] = "MQTT Homeassistant Discovery and Static Topics scheduled";
     httpd_resp_send(req, msg, strlen(msg));  
     return ESP_OK;
@@ -327,6 +338,14 @@ bool mqttServer_isDiscoveryScheduled(void) {
 
 void mqttServer_scheduleDiscovery(void) {
     sendingOf_DiscoveryAndStaticTopics_scheduled = true;
+}
+
+void mqttServer_setDiscoveryScheduledCallback(void (*callback)(void)) {
+    discoveryScheduledCallback = callback;
+}
+
+void mqttServer_setNoFlowMode(bool enabled) {
+    noFlowMode = enabled;
 }
 
 
@@ -365,7 +384,7 @@ void register_server_mqtt_uri(httpd_handle_t server) {
     uri.method    = HTTP_GET;
 
     uri.uri       = "/mqtt_publish_discovery";
-    uri.handler = APPLY_BASIC_AUTH_FILTER(scheduleSendingDiscovery_and_static_Topics);
+    uri.handler = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(scheduleSendingDiscovery_and_static_Topics);
     uri.user_ctx  = (void*) "";    
     httpd_register_uri_handler(server, &uri); 
 }

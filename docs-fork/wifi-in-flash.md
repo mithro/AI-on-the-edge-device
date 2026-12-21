@@ -110,8 +110,10 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   CheckUpdate, html version file, SDCardCheckFolderFilePresence,
   migrateConfiguration if config.ini missing). SDCARD_CHECK_BAD is never set
   together with SDCARD_MISSING.
-- CheckOTAUpdate still runs without a card: it does not use the card, it marks a
-  freshly flashed firmware (e.g. from /ota_direct) as valid, so rollback is cancelled.
+- CheckOTAUpdate still runs without a card: it does not use the card. For a
+  freshly OTA-flashed firmware (state pending verify) it starts the confirm task,
+  which marks it valid once WiFi has an IP and the web server runs, on the card
+  and the no-card path alike (see "App rollback" below).
 - A card that mounts but fails SDCardCheckRW (SDCARD_CHECK_BAD, the Mar-Jun 2026
   failure mode) is treated as unusable for MakeDir, CheckUpdate, the folder/file
   check, the html version check, migrateConfiguration (no rewrite of config.ini on
@@ -196,6 +198,21 @@ it answers 503 and points to /ota_direct. Respect basic auth
 - Usage: curl -H "Content-Type: application/octet-stream" --data-binary @firmware.bin http://<host>/ota_direct
   (Content-Type is required so a browser page on another site cannot post it
   without a CORS preflight; add -u user:pass with basic auth.)
+- Basic auth is off by default, so the Host header is checked too (DNS rebinding:
+  a page on another site whose name resolves to the camera's IP). Allowed: an IP
+  address literal, the device hostname, hostname.<domain> (hostname.local,
+  hostname.lan, ...) or no Host header. Anything else gets 403. The check runs
+  centrally in basic_auth_request_filter() for every request other than GET/HEAD
+  (POST /ota_direct, /upload, /delete, ...) and, via
+  APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER, for the GET endpoints that change state:
+  /ota, /reboot, /doinit, /setPreValue(.html), /flow_start, /editflow,
+  /mqtt_publish_discovery, /GPIO, /lighton, /lightoff, /save. Requests that come
+  in over the setup access point are not checked (captive portal). Access through
+  another DNS name (DDNS, a reverse proxy that passes the Host header on) gets 403
+  on those endpoints: use the IP or the hostname, or let the proxy send one of them.
+- Logging until the flow is stopped uses ESP_LOG only (console + syslog), never
+  LogFile: a running flow round may hold the LogFile lock on a hanging card, which
+  would stall the web server task.
 - Checks before anything is stopped: image and app descriptor magic, chip id of
   this target, same project_name as the running firmware (?force=1 skips the
   project name check).
@@ -210,7 +227,28 @@ it answers 503 and points to /ota_direct. Respect basic auth
   stopped and does not count as running, so a failed /ota_direct then answers
   without a reboot. On every failure that does not reboot, the OTA LED code is
   switched off again.
-- Follow-up: no app rollback yet (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE off), so a
-  bad image that boots but never gets WiFi or the web server up is not undone.
-  Enabling it needs the new app to be marked valid only after WiFi and httpd are
-  up (today CheckOTAUpdate marks it at boot, before WiFi).
+
+## App rollback
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y (anti-rollback off). The bootloader starts
+an OTA-written app (/ota_direct, or /ota via the card and update.txt) in state
+pending verify. CheckOTAUpdate (early in app_main, before WiFi and the card-staged
+update) starts task_ota_confirm, which polls once a second and marks the app valid
+(esp_ota_mark_app_valid_cancel_rollback) only when both hold:
+- the WiFi station interface is up and has an IP address, and
+- register_server_ota_sdcard_uri() registered /ota_direct on a running web server.
+Both happen on the card and the no-card path, so no change in main.cpp is needed.
+If they do not hold within 5 minutes of boot (the app never joins WiFi, never
+starts httpd, app_main returned early, or the WiFi network is down at that time),
+the task marks the app invalid and restarts (RTC watchdog armed as a backstop in
+case the restart hangs): the bootloader starts the previous app. A panic or
+watchdog reset while the app is still pending verify also makes the bootloader go
+back. If there is no valid previous app, the new one is kept (marked valid).
+- While the running app is pending verify, esp_ota_begin() refuses an update:
+  /ota_direct answers 503 before stopping anything, and a card-staged update.txt is
+  left in place for the next boot instead of being consumed (CheckUpdate).
+- An app flashed over USB has state "undefined" (otadata written with
+  ota_data_initial.bin): nothing to confirm, no task is started.
+- Rollback is a bootloader feature: it only works once the bootloader of this
+  firmware is on the camera, so bootloader.bin must be flashed at 0x1000 during
+  the one USB flash (docs/FLASHING.md). The old bootloader ignores the pending
+  state: an app OTA'd onto it simply runs (as before), and nothing rolls back.

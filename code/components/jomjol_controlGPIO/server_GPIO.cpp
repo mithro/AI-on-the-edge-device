@@ -461,7 +461,7 @@ void GpioHandler::registerGpioUri()
     httpd_uri_t camuri = { };
     camuri.method    = HTTP_GET;
     camuri.uri       = "/GPIO";
-    camuri.handler   = APPLY_BASIC_AUTH_FILTER(callHandleHttpRequest);
+    camuri.handler   = APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER(callHandleHttpRequest);
     camuri.user_ctx  = (void*)this;    
     httpd_register_uri_handler(_httpServer, &camuri);
 }

@@ -15,16 +15,18 @@
  *    and static topics (sendDiscovery_and_static_Topics)
  *  - <maintopic>/status: why the flow does not run, e.g. "SD card missing"
  *  - <maintopic>[/<number>]/error: "Flow not running: ..." so the Home Assistant "Problem" sensors turn on
- * These are published on connect and then every MQTT_NO_FLOW_REPUBLISH_INTERVAL_MS.
+ * These are published on connect, after GET /mqtt_publish_discovery and then every MQTT_NO_FLOW_REPUBLISH_INTERVAL_MS.
+ * <maintopic>/interval is not published (no rounds run; the retained value of the flow stays).
  *
- * TODO(fork): config.ini (CONFIG_FILE, /sdcard/config/config.ini) and the certificate files are read from the
- * SD card until the sibling card-layout branch is merged, which mounts a LittleFS "settings" flash partition at
- * /sdcard/config. Until then, with no SD card this finds no config file and MQTT is not started.
+ * config.ini (CONFIG_FILE, /sdcard/config/config.ini) and the MQTT certificate files (/sdcard/config/certs) are in
+ * the LittleFS "settings" partition in flash, mounted at /sdcard/config (STORAGE_DESIGN.md), so this works with no
+ * SD card. Without a config.ini in flash MQTT is not started.
  */
 
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <utility>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -57,8 +59,11 @@ public:
     /* Returns true if an enabled [MQTT] section was found.
      * _interval: [AutoTimer] Interval (minutes), parsed like ClassFlowControll::ReadParameter()
      * _numberNames: number names from the ROIs of enabled [Digits]/[Analog] sections, as ClassFlowCNNGeneral names
-     *               them, digits first like ClassFlowPostProcessing::InitNUMBERS() */
-    bool ReadConfig(FILE* pFile, float &_interval, std::vector<std::string> &_numberNames)
+     *               them, digits first like ClassFlowPostProcessing::InitNUMBERS()
+     * _allowNegativeRates: the [PostProcessing] AllowNegativeRates lines in file order, as (key, value), where key is
+     *               "<number>.AllowNegativeRates" or "AllowNegativeRates" (all numbers); see applyAllowNegativeRates() */
+    bool ReadConfig(FILE* pFile, float &_interval, std::vector<std::string> &_numberNames,
+                    std::vector<std::pair<std::string, std::string>> &_allowNegativeRates)
     {
         bool mqttFound = false;
         std::vector<std::string> digitNames, analogNames;
@@ -80,6 +85,7 @@ public:
             }
 
             bool controlSection = (section == "[AUTOTIMER]") || (section == "[DEBUG]") || (section == "[SYSTEM]") || (section == "[DATALOGGING]");
+            bool postProcessingSection = (section == "[POSTPROCESSING]");
             /* The flow reads ROIs only from these two: ClassFlowControll::CreateClassFlow() creates a CNN step for
              * [Analog] and "[Digits..." and ClassFlowCNNGeneral::ReadParameter() then accepts only [Analog], [Digit]
              * and [Digits], so a legacy [Digit] section gets no flow step and its numbers never exist in the flow. */
@@ -90,6 +96,13 @@ public:
                     std::vector<std::string> splitted = ZerlegeZeile(line, " =");
                     if ((splitted.size() > 1) && (toUpper(splitted[0]) == "INTERVAL") && isStringNumeric(splitted[1])) {
                         _interval = std::stof(splitted[1]);
+                    }
+                }
+                else if (postProcessingSection) {
+                    // Same test as ClassFlowPostProcessing::ReadParameter(): the name after an optional "<number>."
+                    std::vector<std::string> splitted = ZerlegeZeile(line);
+                    if ((splitted.size() > 1) && (toUpper(GetParameterName(splitted[0])) == "ALLOWNEGATIVERATES")) {
+                        _allowNegativeRates.push_back(std::make_pair(splitted[0], splitted[1]));
                     }
                 }
                 else if (roiNames != NULL) {
@@ -116,6 +129,27 @@ public:
         return mqttFound;
     }
 };
+
+
+/* Sets AllowNegativeRates of the placeholder numbers like ClassFlowPostProcessing::handleAllowNegativeRate(), in
+ * file order: "AllowNegativeRates" sets all numbers, "<number>.AllowNegativeRates" that number. Home Assistant
+ * discovery derives state_class from it (total / total_increasing), so it must match what the flow announces:
+ * otherwise each boot without the flow flips the retained discovery config. */
+static void applyAllowNegativeRates(std::vector<NumberPost*> &numbers,
+                                    const std::vector<std::pair<std::string, std::string>> &allowNegativeRates)
+{
+    for (const auto &entry : allowNegativeRates) {
+        size_t pos = entry.first.find_first_of(".");
+        std::string name = (pos != std::string::npos) ? entry.first.substr(0, pos) : "default";
+        std::string value = entry.second;
+        bool allow = alphanumericToBoolean(value);
+        for (NumberPost *number : numbers) {
+            if ((name == "default") || (number->name == name)) {
+                number->AllowNegativeRates = allow;
+            }
+        }
+    }
+}
 
 
 static std::vector<ClassFlow*> noFlowEmptyList;         // Flow list for the dummy post-processing (no other flow steps)
@@ -169,6 +203,17 @@ static std::string describeSystemStatus(void)
     }
 
     return text;
+}
+
+
+/* Wakes task_MQTTNoFlow to publish now (MQTT connected, or discovery requested). Runs on the MQTT event task or
+ * the web server task: only a task notification, nothing that blocks */
+static void wakeNoFlowTask(void)
+{
+    TaskHandle_t task = xHandleTaskMQTTNoFlow;
+    if (task != NULL) {
+        xTaskNotifyGive(task);
+    }
 }
 
 
@@ -234,7 +279,7 @@ static bool startMQTTNoFlow(void)
 
     FILE* pFile = fopen(FormatFileName(CONFIG_FILE).c_str(), "r");
     if (pFile == NULL) {
-        /* TODO(fork): no card means no config.ini until the LittleFS settings partition is merged (see top) */
+        /* config.ini is in the settings partition in flash (see top): missing there (never uploaded) or not mounted */
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Config file not readable (" + std::string(CONFIG_FILE) + "), MQTT not started");
         return false;
     }
@@ -247,7 +292,8 @@ static bool startMQTTNoFlow(void)
 
     float interval = 10; // Minutes, same default as ClassFlowControll
     std::vector<std::string> numberNames;
-    bool mqttFound = noFlowMQTT->ReadConfig(pFile, interval, numberNames);
+    std::vector<std::pair<std::string, std::string>> allowNegativeRates;
+    bool mqttFound = noFlowMQTT->ReadConfig(pFile, interval, numberNames, allowNegativeRates);
     fclose(pFile);
 
     if (!mqttFound) {
@@ -262,16 +308,14 @@ static bool startMQTTNoFlow(void)
     for (const auto &name : numberNames) {
         NumberPost *number = new NumberPost();
         number->name = name;
-        number->AllowNegativeRates = false;
+        number->AllowNegativeRates = false;     // Default of ClassFlowPostProcessing::InitNUMBERS()
         noFlowPostProcessing->NUMBERS.push_back(number);
     }
+    applyAllowNegativeRates(noFlowPostProcessing->NUMBERS, allowNegativeRates);
 
-    MQTTregisterConnectFunction("noflow_state", []() {
-        TaskHandle_t task = xHandleTaskMQTTNoFlow;
-        if (task != NULL) {
-            xTaskNotifyGive(task);
-        }
-    });
+    MQTTregisterConnectFunction("noflow_state", wakeNoFlowTask);
+    mqttServer_setDiscoveryScheduledCallback(wakeNoFlowTask);   // GET /mqtt_publish_discovery: publish now, not in 5 min
+    mqttServer_setNoFlowMode(true);                             // No rounds: do not publish <maintopic>/interval
 
     /* Same start as the flow: MQTT_Configure() + MQTT_Init(). If WiFi is not up yet, the WiFi "got IP" event
      * starts the client (MQTT_Init() in connect_wlan.cpp, only once getMQTTisEnabled()).
@@ -279,7 +323,7 @@ static bool startMQTTNoFlow(void)
      * rounds run in this mode; this task republishes every 5 minutes and the client sends pings anyway. */
     bool started = noFlowMQTT->Start(interval);
 
-    /* No rounds run, so announce the interval as 0 (Start() set it from [AutoTimer]) */
+    /* No rounds run: round interval 0 (Start() set it from [AutoTimer]); it is not published (no-flow mode) */
     mqttServer_setParameter(noFlowPostProcessing->GetNumbers(), (int)(interval * 60 * 2.5), 0);
 
     if (started) {
@@ -294,6 +338,8 @@ static bool startMQTTNoFlow(void)
     else { // MQTT_Configure() failed and logged why: nothing to publish
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "MQTT configuration failed, not started");
         MQTTunregisterConnectFunction("noflow_state");
+        mqttServer_setDiscoveryScheduledCallback(NULL);
+        mqttServer_setNoFlowMode(false);
         freeNoFlowObjects();
         return false;
     }
