@@ -88,3 +88,36 @@ bool server_path_in_img_tmp(const char *vfs_path)
     std::vector<std::string> comps;
     return !server_path_protected(vfs_path) && path_components(vfs_path, comps) && is_img_tmp_file(comps);
 }
+
+// /sdcard/<a>/<b>/... (comps already normalised: lower case)
+static bool under(const std::vector<std::string> &comps, const char *a, const char *b = nullptr)
+{
+    if (comps.size() < 2 || comps[0] != "sdcard" || comps[1] != a) {
+        return false;
+    }
+    return (b == nullptr) || (comps.size() >= 3 && comps[2] == b);
+}
+
+bool server_path_read_refused(const char *vfs_path)
+{
+    if (vfs_path == NULL || isWlanSecretFile(vfs_path)) {
+        return true;
+    }
+    std::vector<std::string> comps;
+    if (!path_components(vfs_path, comps)) {
+        return true;   // ambiguous: may resolve to a refused file
+    }
+    return under(comps, "ro", "config_seed") || under(comps, "ro", "config");
+}
+
+bool server_path_read_sensitive(const char *vfs_path)
+{
+    if (server_path_read_refused(vfs_path)) {
+        return true;
+    }
+    std::vector<std::string> comps;
+    if (!path_components(vfs_path, comps)) {
+        return true;
+    }
+    return under(comps, "config");
+}

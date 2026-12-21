@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build and run the jomjol_fileserver_ota host unit tests (ASan + UBSan): isWlanSecretFile()
-# and server_path_protected(), linked with the real storage_path_protected() (storage_service).
+# Build and run the jomjol_fileserver_ota host unit tests (ASan + UBSan): isWlanSecretFile(),
+# server_path_protected() and the read rules (server_path_read_refused / _sensitive), linked with the
+# real storage_path_protected() (storage_service). The Host header rules: jomjol_wlan/test/host.
 # Usage: test/host/build.sh [output-dir]
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)

@@ -142,9 +142,17 @@ yet (the first seconds after boot), `/ota_direct` answers 503 and a staged card 
 next boot. This needs the bootloader of this firmware (flashed over USB, see above).
 
 The update endpoints (`/ota_direct`, `/ota`, `/reboot` and the other endpoints that change state)
-only accept requests whose `Host` is the camera's IP address or hostname (`hostname`,
-`hostname.local`, `hostname.<your domain>`); other names get 403 (protection against DNS rebinding
-from web pages, since basic auth is off by default). Use the IP or the hostname in the URL.
+and reading the settings through the file server (`/fileserver/config/...`) only accept requests
+whose `Host` is the camera's IP address (`a.b.c.d` or `[IPv6]`), its hostname, `hostname.local` or a
+name listed in config.ini `[System] AllowedHosts` (comma separated, e.g.
+`AllowedHosts = cam.example.net,watermeter.lan`: DDNS / CNAME aliases, `hostname.<your domain>`, a
+reverse proxy that passes its own name on); other names, including `hostname.<any other domain>`, get
+403 (protection against DNS rebinding from web pages, since basic auth is off by default). Use the IP
+or the hostname in the URL, or list the name. With basic auth on, requests with valid credentials
+are not checked. The file server never serves or lists the read-only card partition's
+`ro/config_seed/` (or a stock card's `ro/config/`): it may hold an old config.ini with passwords and
+certificate keys that can never be deleted there. A WiFi password left on partition 1 shows as
+`"wlan_secret_on_readonly_card": true` in `/api/v1/storage` and `/sysinfo`: re-prepare the card.
 
 - Firmware without a card, or with any card: `POST /ota_direct` streams the `.bin` straight into
   the inactive OTA slot (no card involved):

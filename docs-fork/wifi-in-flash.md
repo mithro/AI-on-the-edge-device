@@ -199,17 +199,28 @@ it answers 503 and points to /ota_direct. Respect basic auth
   (Content-Type is required so a browser page on another site cannot post it
   without a CORS preflight; add -u user:pass with basic auth.)
 - Basic auth is off by default, so the Host header is checked too (DNS rebinding:
-  a page on another site whose name resolves to the camera's IP). Allowed: an IP
-  address literal, the device hostname, hostname.<domain> (hostname.local,
-  hostname.lan, ...) or no Host header. Anything else gets 403. The check runs
-  centrally in basic_auth_request_filter() for every request other than GET/HEAD
+  a page on another site whose name resolves to the camera's IP). Allowed: an IPv4
+  address literal (exactly four dotted decimal parts 0-255, no leading zeros: `1.2.3`,
+  `0x7f.1` or a trailing space are refused), an IPv6 literal in brackets, the device
+  hostname, `hostname.local`, a name listed in config.ini `[System] AllowedHosts`
+  (comma / space separated: DDNS or CNAME aliases, `hostname.<your domain>`, a reverse
+  proxy that passes its own name on), each optionally with `:port`, or no Host header.
+  `hostname.<any other domain>` is refused (an attacker can name a domain like that);
+  lwIP keeps no DHCP domain name, so `hostname.<DHCP domain>` must be listed in
+  AllowedHosts. Anything else gets 403. Rules: jomjol_wlan/host_check.cpp (host tests in
+  jomjol_wlan/test/host). AllowedHosts is read at boot from the settings partition
+  (also without a card) and again by every InitFlow(). With basic auth configured, a
+  request with valid credentials is never Host-checked (a page on another site cannot
+  send them), and one without gets 401. The check runs centrally in
+  basic_auth_request_filter() for every request other than GET/HEAD
   (POST /ota_direct, /upload, /delete, ...) and, via
   APPLY_HOST_CHECK_AND_BASIC_AUTH_FILTER, for the GET endpoints that change state:
   /ota, /reboot, /doinit, /setPreValue(.html), /flow_start, /editflow,
-  /mqtt_publish_discovery, /GPIO, /lighton, /lightoff, /save. Requests that come
-  in over the setup access point are not checked (captive portal). Access through
-  another DNS name (DDNS, a reverse proxy that passes the Host header on) gets 403
-  on those endpoints: use the IP or the hostname, or let the proxy send one of them.
+  /mqtt_publish_discovery, /GPIO, /lighton, /lightoff, /save. GET /fileserver/ also
+  checks it for the settings partition (`/fileserver/config/...`: config.ini with the
+  MQTT password and InfluxDB token, certificate keys), and sends those without
+  `Access-Control-Allow-Origin: *` (server_path_read_sensitive()). Requests that come
+  in over the setup access point are not checked (captive portal).
 - Logging until the flow is stopped uses ESP_LOG only (console + syslog), never
   LogFile: a running flow round may hold the LogFile lock on a hanging card, which
   would stall the web server task.

@@ -1,5 +1,6 @@
 #include "basic_auth.h"
 #include "read_wlanini.h"
+#include "host_check.h"
 #include <esp_tls_crypto.h>
 #include <esp_log.h>
 #include <esp_netif.h>
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <mutex>
 #include <string>
+#include <vector>
 
 
 #define HTTPD_401 "401 UNAUTHORIZED"
@@ -19,6 +21,7 @@ static const char *TAG = "HTTPAUTH";
 static std::mutex basic_auth_mutex;
 static std::string basic_auth_username = "";
 static std::string basic_auth_password = "";
+static std::vector<std::string> allowed_hosts;     // [System] AllowedHosts (host_check_parse_list())
 
 void set_basic_auth_credentials(const std::string &username, const std::string &password)
 {
@@ -103,7 +106,73 @@ static bool request_on_softap(httpd_req_t *req)
 }
 
 
-bool basic_auth_host_ok(httpd_req_t *req)
+/* Result of checking the request's Authorization header against the configured credentials */
+typedef enum {
+    AUTH_OFF,       // no credentials configured (basic auth off)
+    AUTH_OK,        // credentials configured, the request carries them
+    AUTH_MISSING,   // credentials configured, no Authorization header
+    AUTH_BAD,       // credentials configured, wrong Authorization header
+    AUTH_NO_MEM,
+} auth_result_t;
+
+static auth_result_t check_credentials(httpd_req_t *req)
+{
+    std::string username, password;
+    {
+        std::lock_guard<std::mutex> lock(basic_auth_mutex);
+        username = basic_auth_username;
+        password = basic_auth_password;
+    }
+    if (username.empty() || password.empty()) {
+        return AUTH_OFF;
+    }
+
+    size_t buf_len = httpd_req_get_hdr_value_len(req, "Authorization") + 1;
+    if (buf_len <= 1) {
+        return AUTH_MISSING;
+    }
+    char *buf = static_cast<char*>(calloc(1, buf_len));
+    if (!buf) {
+        ESP_LOGE(TAG, "No enough memory for basic authorization");
+        return AUTH_NO_MEM;
+    }
+    if (httpd_req_get_hdr_value_str(req, "Authorization", buf, buf_len) == ESP_OK) {
+        ESP_LOGD(TAG, "Found header => Authorization");    // Never log the value: it holds the password
+    } else {
+        ESP_LOGE(TAG, "No auth value received");
+    }
+
+    char *auth_credentials = http_auth_basic(username.c_str(), password.c_str());
+    if (!auth_credentials) {
+        ESP_LOGE(TAG, "No enough memory for basic authorization credentials");
+        free(buf);
+        return AUTH_NO_MEM;
+    }
+    auth_result_t result = (strncmp(auth_credentials, buf, buf_len) == 0) ? AUTH_OK : AUTH_BAD;
+    free(auth_credentials);
+    free(buf);
+    return result;
+}
+
+
+std::string basic_auth_set_allowed_hosts(const std::string &list)
+{
+    std::string rejected;
+    std::vector<std::string> hosts = host_check_parse_list(list, &rejected);
+    std::lock_guard<std::mutex> lock(basic_auth_mutex);
+    allowed_hosts = hosts;
+    return rejected;
+}
+
+
+size_t basic_auth_allowed_host_count(void)
+{
+    std::lock_guard<std::mutex> lock(basic_auth_mutex);
+    return allowed_hosts.size();
+}
+
+
+static bool host_header_ok(httpd_req_t *req)
 {
     size_t len = httpd_req_get_hdr_value_len(req, "Host");
     if (len == 0) {
@@ -116,35 +185,34 @@ bool basic_auth_host_ok(httpd_req_t *req)
     if (httpd_req_get_hdr_value_str(req, "Host", value, sizeof(value)) != ESP_OK) {
         return false;
     }
-    std::string host(value);
-
-    if (!host.empty() && (host[0] == '[')) {
-        return true;    // IPv6 address literal, e.g. [fe80::1]:80
-    }
-    size_t colon = host.find(':');
-    if (colon != std::string::npos) {
-        host.resize(colon);     // Port
-    }
-    if (!host.empty() && (host.back() == '.')) {
-        host.pop_back();        // Fully qualified form "name."
-    }
-
-    struct in_addr addr4;
-    if (inet_pton(AF_INET, host.c_str(), &addr4) == 1) {
-        return true;    // IPv4 address literal (dotted quad)
-    }
 
     const char *hostname = NULL;
     esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if ((sta != NULL) && (esp_netif_get_hostname(sta, &hostname) == ESP_OK) && (hostname != NULL) && (hostname[0] != '\0')) {
-        size_t n = strlen(hostname);
-        if ((host.size() >= n) && (strncasecmp(host.c_str(), hostname, n) == 0) &&
-            ((host.size() == n) || (host[n] == '.'))) {
-            return true;    // hostname, hostname.local, hostname.<local domain>
-        }
+    if ((sta == NULL) || (esp_netif_get_hostname(sta, &hostname) != ESP_OK)) {
+        hostname = NULL;
     }
+    std::vector<std::string> allowed;
+    {
+        std::lock_guard<std::mutex> lock(basic_auth_mutex);
+        allowed = allowed_hosts;
+    }
+    // lwIP keeps no DHCP domain name (option 15), so "hostname.<DHCP domain>" is not known here: list such
+    // names (and DDNS / CNAME / reverse proxy names) in [System] AllowedHosts.
+    return host_header_allowed(value, hostname, allowed);
+}
 
-    return request_on_softap(req);
+
+static bool host_ok_without_credentials(httpd_req_t *req)
+{
+    return host_header_ok(req) || request_on_softap(req);
+}
+
+
+bool basic_auth_host_ok(httpd_req_t *req)
+{
+    // Valid basic auth credentials: a page on another site cannot have them (the browser only sends them to
+    // the origin they were entered for), so no Host check is needed.
+    return (check_credentials(req) == AUTH_OK) || host_ok_without_credentials(req);
 }
 
 
@@ -162,80 +230,60 @@ static esp_err_t send_host_rejected(httpd_req_t *req)
 }
 
 
-esp_err_t host_check_and_basic_auth_request_filter(httpd_req_t *req, esp_err_t original_handler(httpd_req_t *))
+static esp_err_t send_unauthorized(httpd_req_t *req)
 {
-    if (!basic_auth_host_ok(req)) {
+    static const char unauthorized[] = "You are not authorized to use this website!";
+    httpd_resp_set_status(req, HTTPD_401);
+    httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+    httpd_resp_set_hdr(req, "Connection", "keep-alive");
+    httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"AIOTED\"");
+    httpd_resp_send(req, unauthorized, strlen(unauthorized));
+    return ESP_OK;
+}
+
+
+/* force_host_check: check the Host header for GET / HEAD too */
+static esp_err_t auth_and_host_filter(httpd_req_t *req, esp_err_t original_handler(httpd_req_t *), bool force_host_check)
+{
+    switch (check_credentials(req)) {
+        case AUTH_OK:
+            ESP_LOGI(TAG, "Authenticated calling http handler now!");
+            return original_handler(req);   // valid credentials: no Host check (see basic_auth_host_ok)
+        case AUTH_MISSING:
+            ESP_LOGE(TAG, "No auth header received");
+            return send_unauthorized(req);
+        case AUTH_BAD:
+            ESP_LOGE(TAG, "Not authenticated");
+            return send_unauthorized(req);
+        case AUTH_NO_MEM:
+            return ESP_ERR_NO_MEM;
+        case AUTH_OFF:
+        default:
+            break;
+    }
+
+    // Basic auth off: state-changing requests (anything but GET / HEAD, and the GET endpoints that change
+    // state) only with a Host header that names this device (DNS rebinding from a page on another site)
+    if ((force_host_check || ((req->method != HTTP_GET) && (req->method != HTTP_HEAD))) && !host_ok_without_credentials(req)) {
         return send_host_rejected(req);
     }
-    return basic_auth_request_filter(req, original_handler);
+    return original_handler(req);
 }
 
 
 esp_err_t basic_auth_request_filter(httpd_req_t *req, esp_err_t original_handler(httpd_req_t *))
 {
-    if ((req->method != HTTP_GET) && (req->method != HTTP_HEAD) && !basic_auth_host_ok(req)) {
-        return send_host_rejected(req);     // State-changing request from a page on another site (DNS rebinding)
-    }
+    return auth_and_host_filter(req, original_handler, false);
+}
 
-    char *buf = NULL;
-    size_t buf_len = 0;
-    esp_err_t ret = ESP_OK;
 
-    char unauthorized[] = "You are not authorized to use this website!";
+esp_err_t host_check_and_basic_auth_request_filter(httpd_req_t *req, esp_err_t original_handler(httpd_req_t *))
+{
+    return auth_and_host_filter(req, original_handler, true);
+}
 
-    std::string username, password;
-    {
-        std::lock_guard<std::mutex> lock(basic_auth_mutex);
-        username = basic_auth_username;
-        password = basic_auth_password;
-    }
 
-    if (username.empty() || password.empty()) {
-        ret = original_handler(req);
-    } else {
-        buf_len = httpd_req_get_hdr_value_len(req, "Authorization") + 1;
-        if (buf_len > 1) {
-            buf = static_cast<char*>(calloc(1, buf_len));
-            if (!buf) {
-                ESP_LOGE(TAG, "No enough memory for basic authorization");
-                return ESP_ERR_NO_MEM;
-            }
-
-            if (httpd_req_get_hdr_value_str(req, "Authorization", buf, buf_len) == ESP_OK) {
-                ESP_LOGD(TAG, "Found header => Authorization");    // Never log the value: it holds the password
-            } else {
-                ESP_LOGE(TAG, "No auth value received");
-            }
-
-            char *auth_credentials = http_auth_basic(username.c_str(), password.c_str());
-            if (!auth_credentials) {
-                ESP_LOGE(TAG, "No enough memory for basic authorization credentials");
-                free(buf);
-                return ESP_ERR_NO_MEM;
-            }
-
-            if (strncmp(auth_credentials, buf, buf_len)) {
-                ESP_LOGE(TAG, "Not authenticated");
-                httpd_resp_set_status(req, HTTPD_401);
-                httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
-                httpd_resp_set_hdr(req, "Connection", "keep-alive");
-                httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"AIOTED\"");
-                httpd_resp_send(req, unauthorized, strlen(unauthorized));
-            } else {
-                ESP_LOGI(TAG, "Authenticated calling http handler now!");
-                ret=original_handler(req);
-            }
-            free(auth_credentials);
-            free(buf);
-        } else {
-            ESP_LOGE(TAG, "No auth header received");
-            httpd_resp_set_status(req, HTTPD_401);
-            httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
-            httpd_resp_set_hdr(req, "Connection", "keep-alive");
-            httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"AIOTED\"");
-            httpd_resp_send(req, unauthorized, strlen(unauthorized));
-        }
-    }
-
-    return ret;
+esp_err_t basic_auth_send_host_rejected(httpd_req_t *req)
+{
+    return send_host_rejected(req);
 }

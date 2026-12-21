@@ -39,6 +39,7 @@ IO12
 IO13
 AutoStart
 Hostname
+AllowedHosts
 RSSIThreshold
 TimeServer
 CACert

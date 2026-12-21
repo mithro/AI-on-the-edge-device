@@ -133,12 +133,73 @@ static void test_ambiguous_and_storage(void)
     CHECK(!server_path_in_img_tmp("/sdcard/img/x.jpg"));
 }
 
+// Reading over HTTP (GET /fileserver/...): refused (never served or listed) and sensitive (Host check,
+// no "Access-Control-Allow-Origin: *")
+#define READ_REFUSED(path)                                                            \
+    do {                                                                              \
+        CHECK(server_path_read_refused(path));                                        \
+        CHECK(server_path_read_sensitive(path));                                      \
+    } while (0)
+#define READ_SENSITIVE(path)                                                          \
+    do {                                                                              \
+        CHECK(!server_path_read_refused(path));                                       \
+        CHECK(server_path_read_sensitive(path));                                      \
+    } while (0)
+#define READ_PLAIN(path)                                                              \
+    do {                                                                              \
+        CHECK(!server_path_read_refused(path));                                       \
+        CHECK(!server_path_read_sensitive(path));                                     \
+    } while (0)
+
+static void test_read_rules(void)
+{
+    // The seed of the settings partition on the read-only card partition 1, and a stock card's config/
+    READ_REFUSED("/sdcard/ro/config_seed");
+    READ_REFUSED("/sdcard/ro/config_seed/");
+    READ_REFUSED("/sdcard/ro/config_seed/config.ini");
+    READ_REFUSED("/sdcard/ro/config_seed/certs/client.key");
+    READ_REFUSED("/SDCARD/RO/CONFIG_SEED/CONFIG.INI");
+    READ_REFUSED("/sdcard//ro///config_seed/config.ini");
+    READ_REFUSED("/sdcard/ro/config_seed./config.ini");
+    READ_REFUSED("/sdcard/ro/config_seed /config.ini");
+    READ_REFUSED("/sdcard/ro/CONFIG~1/config.ini");             // FAT short name of config_seed
+    READ_REFUSED("/sdcard/ro/x/../config_seed/config.ini");
+    READ_REFUSED("/sdcard/ro/./config_seed/");
+    READ_REFUSED("/sdcard/ro\\config_seed\\config.ini");
+    READ_REFUSED("/sdcard/ro/config/config.ini");
+    READ_REFUSED("/sdcard/ro/config/");
+    // wlan.ini anywhere
+    READ_REFUSED("/sdcard/ro/wlan.ini");
+    READ_REFUSED("/sdcard/config/wlan.ini");
+    READ_REFUSED("/sdcard/config/wlan.ini.bak");
+    READ_REFUSED("/sdcard/wlan.ini");
+    READ_REFUSED(nullptr);
+    // The settings partition: readable, with the Host check
+    READ_SENSITIVE("/sdcard/config/config.ini");
+    READ_SENSITIVE("/sdcard/config/");
+    READ_SENSITIVE("/sdcard/config");
+    READ_SENSITIVE("/sdcard/CONFIG/Config.ini");
+    READ_SENSITIVE("/sdcard//config/certs/client.key");
+    // Everything else: as before
+    READ_PLAIN("/sdcard/");
+    READ_PLAIN("/sdcard/ro/");
+    READ_PLAIN("/sdcard/ro/html/index.html");
+    READ_PLAIN("/sdcard/ro/models/dig-cont.tflite");
+    READ_PLAIN("/sdcard/ro/config_seedx/a");
+    READ_PLAIN("/sdcard/ro/configs/a");
+    READ_PLAIN("/sdcard/log/manifest.txt");
+    READ_PLAIN("/sdcard/img/tmp/ref0.jpg");
+    READ_PLAIN("/sdcard/configx/a");
+    READ_PLAIN("/sdcard/x/config/config.ini");
+}
+
 int main()
 {
     test_wlan_secret_names();
     test_percent_literal();
     test_not_secret();
     test_ambiguous_and_storage();
+    test_read_rules();
     printf("server path tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

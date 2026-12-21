@@ -292,6 +292,7 @@ function ParseConfig() {
     ParamAddValue(param, catname, "TimeZone");
     ParamAddValue(param, catname, "TimeServer");         
     ParamAddValue(param, catname, "Hostname");   
+    ParamAddValue(param, catname, "AllowedHosts"); // fork: extra names for the Host header check
     ParamAddValue(param, catname, "RSSIThreshold");   
     ParamAddValue(param, catname, "CPUFrequency");
     ParamAddValue(param, catname, "SetupMode"); 
@@ -373,6 +374,13 @@ function ParseConfig() {
             param["Syslog"][syslogName]["enabled"] = true; // same as the firmware default
             param["Syslog"][syslogName]["value1"] = syslogDefaults[syslogName];
         }
+    }
+
+    // fork: AllowedHosts (Host header check), offered commented out (= no extra names) if missing
+    if (param["System"]["AllowedHosts"]["found"] == false) {
+        param["System"]["AllowedHosts"]["found"] = true;
+        param["System"]["AllowedHosts"]["enabled"] = false;
+        param["System"]["AllowedHosts"]["value1"] = "";
     }
 
     // Downward compatibility: Create RSSIThreshold if not available

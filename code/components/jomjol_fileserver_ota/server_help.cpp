@@ -43,8 +43,9 @@ esp_err_t send_file(httpd_req_t *req, std::string filename)
     struct stat file_stat;
     bool _gz_file_exists = false;
 
-    // Never serve the WiFi settings (passwords), whatever handler built the path
-    if (isWlanSecretFile(filename.c_str())) {
+    // Never serve the WiFi settings (passwords), the read-only partition's settings seed (old passwords and
+    // keys) or a name that may resolve to another file, whatever handler built the path (server_path_read_refused)
+    if (server_path_read_refused(filename.c_str())) {
         httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, get404());
         return ESP_FAIL;
     }
