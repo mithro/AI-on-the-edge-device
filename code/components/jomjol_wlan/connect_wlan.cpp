@@ -8,6 +8,7 @@
 #include <iostream>
 #include <algorithm>
 #include <memory>
+#include <atomic>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -25,6 +26,7 @@
 #include <netdb.h>
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "nvs_flash.h"
 #include "mbedtls/platform_util.h"
 
@@ -73,6 +75,19 @@ static std::string driverStoredPassword = "";
 static bool wifiInitDone = false;				// wifi_init_sta() initialized the WiFi driver
 static int driverStaConfigStoredCache = -1;		// Result of WlanDriverStaConfigStored() before wifi_init_sta(): -1 unknown, 0 no, 1 yes
 static void (*unconfirmedTimeoutHandler)(void) = NULL;	// Called if unconfirmed flash settings get no IP in time (setup access point)
+
+/* Driver configuration calls since boot, for /api/v1/wifi. esp_wifi_set_config / esp_wifi_set_storage are only made while
+ * the station is not started (wifi_init_sta before esp_wifi_start, wifi_switch_settings / wifi_restart_active after
+ * esp_wifi_stop): stock v16.1.0 never reconfigures a connected station, and doing so (formerly after the first IP, to put
+ * proven settings into the driver's NVS) is the suspect for heavy packet loss on a connected board. The counter of calls
+ * while connected must stay 0. */
+static std::atomic<uint32_t> wifiSetConfigCalls{0};
+static std::atomic<uint32_t> wifiSetStorageCalls{0};
+static std::atomic<uint32_t> wifiDriverCallsConnected{0};	// Of the above, made while WIFIConnected (bug if not 0)
+static std::atomic<uint32_t> wifiDisconnectEvents{0};		// WIFI_EVENT_STA_DISCONNECTED since boot (incl. roaming)
+static std::atomic<uint32_t> wifiLastDisconnectReason{0};
+static std::atomic<int64_t> wifiFirstIpUs{0};				// esp_timer time of the first IP address (0: none yet)
+static wifi_storage_t wifiStorage = WIFI_STORAGE_FLASH;		// Last storage mode given to the driver (driver default: flash)
 
 static EventGroupHandle_t wifiEventGroup = NULL;
 #define WIFI_GOT_IP_BIT BIT0					// The active STA settings got an IP (never cleared: settings are only replaced while it is not set)
@@ -508,6 +523,8 @@ static void event_handler(void* arg, esp_event_base_t event_base, int32_t event_
 	{
 		/* Disconnect reason: https://github.com/espressif/esp-idf/blob/d825753387c1a64463779bbd2369e177e5d59a79/components/esp_wifi/include/esp_wifi_types.h */
 		wifi_event_sta_disconnected_t *disconn = (wifi_event_sta_disconnected_t *)event_data;
+		wifiDisconnectEvents++;
+		wifiLastDisconnectReason = disconn->reason;
 		if (disconn->reason == WIFI_REASON_ROAMING) {
 			LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Disconnected (" + std::to_string(disconn->reason) + ", Roaming 802.11kv)");
 			// --> no reconnect neccessary, it should automatically reconnect to new AP
@@ -564,6 +581,8 @@ static void event_handler(void* arg, esp_event_base_t event_base, int32_t event_
 	{
         WIFIConnected = true;
 		WIFIReconnectCnt = 0;
+		int64_t noIp = 0;
+		wifiFirstIpUs.compare_exchange_strong(noIp, esp_timer_get_time());
 
 		ip_event_got_ip_t* event = (ip_event_got_ip_t*) event_data;
 		std::string ipaddress = std::string(ip4addr_ntoa((const ip4_addr*) &event->ip_info.ip));
@@ -674,7 +693,11 @@ static esp_err_t wifi_apply_sta_config(const struct wlan_config &cfg)
     memcpy(wifi_config.sta.ssid, cfg.ssid.c_str(), std::min(cfg.ssid.length(), sizeof(wifi_config.sta.ssid)));
     memcpy(wifi_config.sta.password, cfg.password.c_str(), std::min(cfg.password.length(), sizeof(wifi_config.sta.password)));
 
+    wifiSetConfigCalls++;
+	if (WIFIConnected)
+		wifiDriverCallsConnected++;
     esp_err_t retval = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+	mbedtls_platform_zeroize(&wifi_config, sizeof(wifi_config));	// Holds the WiFi password
 	if (retval != ESP_OK) {
 		if (retval == ESP_ERR_WIFI_PASSWORD) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_set_config: SSID password invalid! Error: " + std::to_string(retval));
@@ -689,14 +712,27 @@ static esp_err_t wifi_apply_sta_config(const struct wlan_config &cfg)
 
 /* Where esp_wifi_set_config() keeps the STA settings: settings from the SD card are on trial (not imported yet), and
  * unconfirmed flash settings (setup access point form, read-only card copy) never connected yet: keep them in RAM so the
- * settings the driver stored in NVS (last good ones, fallback of rule 3) are not overwritten */
+ * settings the driver stored in NVS (last good ones, fallback of rule 3) are not overwritten.
+ * Only call while the station is not started (before esp_wifi_start, or after esp_wifi_stop). esp_wifi_set_storage is
+ * only called when the mode changes: settings stored in flash (confirmed flash copy, driver settings) need no call at
+ * all, as in stock v16.1.0 (driver default WIFI_STORAGE_FLASH). Proven settings that ran in RAM this boot reach the
+ * driver's NVS at the next boot (applied with WIFI_STORAGE_FLASH before esp_wifi_start), never while connected. */
 static esp_err_t wifi_apply_storage(WlanConfigSource source)
 {
 	bool onTrial = (source == WLAN_CONFIG_SOURCE_CARD) || ((source == WLAN_CONFIG_SOURCE_FLASH) && wlanFlashCopyUnconfirmed);
 	wifi_storage_t storage = onTrial ? WIFI_STORAGE_RAM : WIFI_STORAGE_FLASH;
+	if (storage == wifiStorage)
+		return ESP_OK;
+
+	wifiSetStorageCalls++;
+	if (WIFIConnected)
+		wifiDriverCallsConnected++;
 	esp_err_t retval = esp_wifi_set_storage(storage);
 	if (retval != ESP_OK) {
 		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_set_storage: Error: "  + std::to_string(retval));
+	}
+	else {
+		wifiStorage = storage;
 	}
 	return retval;
 }
@@ -914,30 +950,16 @@ static void wifi_announce_hostname(void)
 }
 
 
-/* After the import (or the confirmation of unconfirmed flash settings) the settings are proven: let the WiFi driver store
- * them in NVS too (they were kept in RAM while on trial, see wifi_apply_storage), so its settings (rule 3 fallback, no
- * usable wlan.ini) are these from now on and not the old ones until the next boot. The same STA settings are given again:
- * no reconnect is asked for; if the driver drops the link anyway, the disconnect handler reconnects with these settings. */
-static void wifi_store_imported_settings(void)
+/* Proven settings (card copy imported, unconfirmed flash copy confirmed) ran with WIFI_STORAGE_RAM this boot, so the
+ * WiFi driver's NVS copy (rule 3 fallback) still holds the previous settings until the next boot, which applies the
+ * flash copy (now confirmed) with WIFI_STORAGE_FLASH before esp_wifi_start() and so stores it in NVS. They are not given
+ * to the driver again now: esp_wifi_set_storage / esp_wifi_set_config on a connected station (formerly done here) is not
+ * something stock v16.1.0 ever does, and is the main suspect for heavy packet loss seen on a connected board. Nothing at runtime
+ * reads the driver's NVS copy: the fallback uses driverStoredSSID (read at boot) and WlanDriverStaConfigStored() only
+ * runs before wifi_init_sta(). */
+static void wifi_log_proven_settings(void)
 {
-	esp_err_t retval = esp_wifi_set_storage(WIFI_STORAGE_FLASH);
-	if (retval != ESP_OK) {
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_set_storage: Error: "  + std::to_string(retval) +
-												", WiFi driver stores the imported settings at the next boot");
-		return;
-	}
-
-	wifi_config_t current = { };
-	retval = esp_wifi_get_config(WIFI_IF_STA, &current);
-	if (retval == ESP_OK)
-		retval = esp_wifi_set_config(WIFI_IF_STA, &current);
-	if (retval != ESP_OK) {
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to store the imported WiFi settings in the WiFi driver (error " +
-												std::to_string(retval) + "), stored at the next boot");
-		return;
-	}
-
-	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Proven WiFi settings stored by the WiFi driver too");
+	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Proven WiFi settings in flash: the WiFi driver stores them at the next boot");
 }
 
 
@@ -980,7 +1002,7 @@ static void task_wlan_unconfirmed(void *pvParameter)
 
 		if (step == WLAN_UNCONFIRMED_CONFIRM) {
 			if (ConfirmWlanFlashCopy() == 1)
-				wifi_store_imported_settings();
+				wifi_log_proven_settings();
 		}
 		else if (step == WLAN_UNCONFIRMED_START_AP) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unconfirmed WiFi settings (" + wifi_source_name(source) + ") got no IP address within " +
@@ -1103,7 +1125,7 @@ static void task_wlan_card_import(void *pvParameter)
 		 * FatFS writes, may wait up to 30 s for a busy card instead of failing the scrub partway (sd_partitions.h) */
 		SdLongWaitScope long_wait;
 		if (ImportWlanCardFile()) {
-			wifi_store_imported_settings();
+			wifi_log_proven_settings();
 			wifi_apply_imported_settings();
 		}
 	}
@@ -1117,6 +1139,188 @@ static void task_wlan_card_import(void *pvParameter)
 	cardHeap.reset();
 
 	wlan_log_task_stack("wlan_card_import");
+	vTaskDelete(NULL);
+}
+
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * WiFi diagnostics (GET /api/v1/wifi, and one log line 60 s after the first IP address). Reads only: no driver setting
+ * is changed. No secrets: no SSID, password or BSSID. */
+
+static const char *wifi_phy_mode_name(wifi_phy_mode_t mode)
+{
+	switch (mode) {
+		case WIFI_PHY_MODE_LR:		return "LR";
+		case WIFI_PHY_MODE_11B:		return "11b";
+		case WIFI_PHY_MODE_11G:		return "11g";
+		case WIFI_PHY_MODE_HT20:	return "11n HT20";
+		case WIFI_PHY_MODE_HT40:	return "11n HT40";
+		default:					return "other";
+	}
+}
+
+
+static const char *wifi_ps_name(wifi_ps_type_t ps)
+{
+	switch (ps) {
+		case WIFI_PS_NONE:		return "none";
+		case WIFI_PS_MIN_MODEM:	return "min_modem";
+		case WIFI_PS_MAX_MODEM:	return "max_modem";
+		default:				return "unknown";
+	}
+}
+
+
+struct WlanDiag {
+	bool connected;
+	int rssi;				// -127: not associated
+	int channel;			// 0: unknown
+	const char *phyMode;
+	const char *apModes;	// What the AP offers (b/g/n flags of its beacon)
+	uint8_t protocols;		// esp_wifi_get_protocol bitmap (WIFI_PROTOCOL_11B 1, 11G 2, 11N 4, LR 8)
+	const char *bandwidth;
+	const char *ps;
+	int listenInterval;		// -1: unknown
+	int pmfCapable;
+	int pmfRequired;
+	uint32_t setConfigCalls;
+	uint32_t setStorageCalls;
+	uint32_t callsWhileConnected;
+	uint32_t disconnects;
+	uint32_t lastDisconnectReason;
+	size_t internalFree;
+	size_t internalLargest;
+	size_t internalMinFree;
+	size_t psramFree;
+	int64_t uptimeS;
+	int64_t firstIpS;		// Uptime of the first IP address, -1: none yet
+	char apModesBuf[12];
+};
+
+
+static void wifi_collect_diag(struct WlanDiag &d)
+{
+	memset(&d, 0, sizeof(d));
+	d.connected = WIFIConnected;
+	d.rssi = -127;
+	d.phyMode = "unknown";
+	d.apModes = "";
+	d.bandwidth = "unknown";
+	d.ps = "unknown";
+	d.listenInterval = -1;
+	d.pmfCapable = -1;
+	d.pmfRequired = -1;
+
+	if (wifiInitDone) {
+		auto ap = std::make_unique<wifi_ap_record_t>();
+		if (esp_wifi_sta_get_ap_info(ap.get()) == ESP_OK) {
+			d.rssi = ap->rssi;
+			d.channel = ap->primary;
+			snprintf(d.apModesBuf, sizeof(d.apModesBuf), "%s%s%s", ap->phy_11b ? "b" : "", ap->phy_11g ? "g" : "", ap->phy_11n ? "n" : "");
+			d.apModes = d.apModesBuf;
+			wifi_phy_mode_t phy;
+			if (esp_wifi_sta_get_negotiated_phymode(&phy) == ESP_OK)
+				d.phyMode = wifi_phy_mode_name(phy);
+		}
+		else {
+			uint8_t primary = 0;
+			wifi_second_chan_t second;
+			if (esp_wifi_get_channel(&primary, &second) == ESP_OK)
+				d.channel = primary;
+		}
+
+		uint8_t protocols = 0;
+		if (esp_wifi_get_protocol(WIFI_IF_STA, &protocols) == ESP_OK)
+			d.protocols = protocols;
+
+		wifi_bandwidth_t bw;
+		if (esp_wifi_get_bandwidth(WIFI_IF_STA, &bw) == ESP_OK)
+			d.bandwidth = (bw == WIFI_BW_HT40) ? "HT40" : ((bw == WIFI_BW_HT20) ? "HT20" : "other");
+
+		wifi_ps_type_t ps;
+		if (esp_wifi_get_ps(&ps) == ESP_OK)
+			d.ps = wifi_ps_name(ps);
+
+		auto conf = std::make_unique<wifi_config_t>();	// Read only for listen interval and PMF; wiped (holds the password)
+		if (esp_wifi_get_config(WIFI_IF_STA, conf.get()) == ESP_OK) {
+			d.listenInterval = conf->sta.listen_interval;
+			d.pmfCapable = conf->sta.pmf_cfg.capable ? 1 : 0;
+			d.pmfRequired = conf->sta.pmf_cfg.required ? 1 : 0;
+		}
+		mbedtls_platform_zeroize(conf.get(), sizeof(*conf));
+	}
+
+	d.setConfigCalls = wifiSetConfigCalls;
+	d.setStorageCalls = wifiSetStorageCalls;
+	d.callsWhileConnected = wifiDriverCallsConnected;
+	d.disconnects = wifiDisconnectEvents;
+	d.lastDisconnectReason = wifiLastDisconnectReason;
+	d.internalFree = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+	d.internalLargest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+	d.internalMinFree = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL);
+	d.psramFree = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+	int64_t now = esp_timer_get_time();
+	d.uptimeS = now / 1000000;
+	int64_t firstIp = wifiFirstIpUs;
+	d.firstIpS = (firstIp != 0) ? (firstIp / 1000000) : -1;
+}
+
+
+std::string WlanDiagJson(void)
+{
+	auto dHeap = std::make_unique<struct WlanDiag>();
+	struct WlanDiag &d = *dHeap;
+	wifi_collect_diag(d);
+
+	char buf[768];
+	snprintf(buf, sizeof(buf),
+			 "{\"connected\":%s,\"rssi\":%d,\"channel\":%d,\"phy_mode\":\"%s\",\"ap_phy\":\"%s\",\"protocols\":%u,"
+			 "\"bandwidth\":\"%s\",\"power_save\":\"%s\",\"listen_interval\":%d,\"pmf_capable\":%d,\"pmf_required\":%d,"
+			 "\"set_config_calls\":%lu,\"set_storage_calls\":%lu,\"driver_calls_while_connected\":%lu,"
+			 "\"disconnects\":%lu,\"last_disconnect_reason\":%lu,"
+			 "\"heap_internal_free\":%u,\"heap_internal_largest\":%u,\"heap_internal_min_free\":%u,\"psram_free\":%u,"
+			 "\"uptime_s\":%lld,\"first_ip_uptime_s\":%lld}",
+			 d.connected ? "true" : "false", d.rssi, d.channel, d.phyMode, d.apModes, (unsigned)d.protocols,
+			 d.bandwidth, d.ps, d.listenInterval, d.pmfCapable, d.pmfRequired,
+			 (unsigned long)d.setConfigCalls, (unsigned long)d.setStorageCalls, (unsigned long)d.callsWhileConnected,
+			 (unsigned long)d.disconnects, (unsigned long)d.lastDisconnectReason,
+			 (unsigned)d.internalFree, (unsigned)d.internalLargest, (unsigned)d.internalMinFree, (unsigned)d.psramFree,
+			 (long long)d.uptimeS, (long long)d.firstIpS);
+	return std::string(buf);
+}
+
+
+#define WLAN_DIAG_LOG_DELAY_MS	60000
+#define WLAN_DIAG_TASK_STACK_SIZE	(4 * 1024)
+
+/* Once: 60 s after the first IP address, one INFO line with the numbers of /api/v1/wifi */
+static void task_wlan_diag(void *pvParameter)
+{
+	xEventGroupWaitBits(wifiEventGroup, WIFI_GOT_IP_BIT, pdFALSE, pdTRUE, portMAX_DELAY);
+	int64_t firstIp = wifiFirstIpUs;
+	int64_t dueUs = ((firstIp != 0) ? firstIp : esp_timer_get_time()) + (int64_t)WLAN_DIAG_LOG_DELAY_MS * 1000;
+	int64_t waitUs = dueUs - esp_timer_get_time();
+	if (waitUs > 0)
+		vTaskDelay(pdMS_TO_TICKS(waitUs / 1000) + 1);
+
+	{
+		auto dHeap = std::make_unique<struct WlanDiag>();
+		struct WlanDiag &d = *dHeap;
+		wifi_collect_diag(d);
+		char buf[400];
+		snprintf(buf, sizeof(buf), "WiFi 60 s after first IP: connected %d, RSSI %d, channel %d, phy %s (AP %s, protocols 0x%x), %s, "
+				 "power save %s, listen interval %d, set_config %lu, set_storage %lu, while connected %lu, disconnects %lu "
+				 "(last reason %lu), internal heap free %u largest %u min %u, PSRAM free %u, uptime %lld s",
+				 d.connected ? 1 : 0, d.rssi, d.channel, d.phyMode, d.apModes, (unsigned)d.protocols, d.bandwidth,
+				 d.ps, d.listenInterval, (unsigned long)d.setConfigCalls, (unsigned long)d.setStorageCalls,
+				 (unsigned long)d.callsWhileConnected, (unsigned long)d.disconnects, (unsigned long)d.lastDisconnectReason,
+				 (unsigned)d.internalFree, (unsigned)d.internalLargest, (unsigned)d.internalMinFree, (unsigned)d.psramFree,
+				 (long long)d.uptimeS);
+		LogFile.WriteToFile(ESP_LOG_INFO, TAG, std::string(buf));
+	}
+
+	LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "wlan_diag task stack: " + std::to_string(uxTaskGetStackHighWaterMark(NULL)) +
+											" of " + std::to_string(WLAN_DIAG_TASK_STACK_SIZE) + " bytes never used");
 	vTaskDelete(NULL);
 }
 
@@ -1145,6 +1349,7 @@ bool WlanDriverStaConfigStored(void)
 		return false;
 
 	auto stored = std::make_unique<wifi_config_t>();	// Zeroed. Heap: runs on the main task (CheckStartAPMode)
+	wifiSetStorageCalls += 2;	// RAM for the probe, flash again below (driver not started: never while connected)
 	bool isStored = (esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK) &&	// The probe must not write the mode to NVS
 					(esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK) &&
 					(esp_wifi_get_config(WIFI_IF_STA, stored.get()) == ESP_OK) &&
@@ -1188,6 +1393,30 @@ esp_err_t wifi_init_sta(void)
 	}
 	wifiInitDone = true;
 
+	/* Same order as stock v16.1.0: handlers registered, then set_mode, set_config, esp_wifi_start (no events before it) */
+    retval = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                        &event_handler, NULL, NULL);
+	if (retval != ESP_OK) {
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_event_handler_instance_register - WIFI_ANY: Error: "  + std::to_string(retval));
+		return retval;
+	}
+
+    retval = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                        &event_handler, NULL, NULL);
+	if (retval != ESP_OK) {
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_event_handler_instance_register - GOT_IP: Error: "  + std::to_string(retval));
+		return retval;
+	}
+
+	#ifdef WLAN_USE_MESH_ROAMING
+	retval = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_BSS_RSSI_LOW,
+                                                        &esp_bss_rssi_low_handler, NULL, NULL);
+	if (retval != ESP_OK) {
+		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_event_handler_instance_register - BSS_RSSI_LOW: Error: "  + std::to_string(retval));
+		return retval;
+	}
+	#endif
+
     retval = esp_wifi_set_mode(WIFI_MODE_STA);
 	if (retval != ESP_OK) {
 		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_wifi_set_mode: Error: "  + std::to_string(retval));
@@ -1225,29 +1454,6 @@ esp_err_t wifi_init_sta(void)
 				LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No wlan.ini: no HTTP credentials, web interface and API run without authentication");
 		}
 	}
-
-    retval = esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
-                                                        &event_handler, NULL, NULL);
-	if (retval != ESP_OK) {
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_event_handler_instance_register - WIFI_ANY: Error: "  + std::to_string(retval));
-		return retval;
-	}
-
-    retval = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
-                                                        &event_handler, NULL, NULL);
-	if (retval != ESP_OK) {
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_event_handler_instance_register - GOT_IP: Error: "  + std::to_string(retval));
-		return retval;
-	}
-
-	#ifdef WLAN_USE_MESH_ROAMING
-	retval = esp_event_handler_instance_register(WIFI_EVENT, WIFI_EVENT_STA_BSS_RSSI_LOW,
-                                                        &esp_bss_rssi_low_handler, NULL, NULL);
-	if (retval != ESP_OK) {
-		LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_event_handler_instance_register - BSS_RSSI_LOW: Error: "  + std::to_string(retval));
-		return retval;
-	}
-	#endif
 
 	/* Give the settings to the WiFi driver. If it refuses them (e.g. ESP_ERR_WIFI_PASSWORD) or the IP settings fail, fall back
 	 * (SD card -> flash copy -> settings stored by the WiFi driver) instead of stopping the boot */
@@ -1314,6 +1520,10 @@ esp_err_t wifi_init_sta(void)
 		if (xTaskCreate(&task_wlan_card_import, "wlan_card_import", WLAN_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
 			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to create task for WiFi settings import from SD card");
 		}
+	}
+
+	if (xTaskCreate(&task_wlan_diag, "wlan_diag", WLAN_DIAG_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Failed to create task for the WiFi diagnostics log line");
 	}
 
 	if (wlanFlashCopyUnconfirmed) {	// Confirm them with the first IP address, else setup access point after the time limit

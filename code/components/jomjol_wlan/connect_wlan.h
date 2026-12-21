@@ -23,6 +23,10 @@ int get_WIFI_RSSI();
 std::string getHostname();
 
 bool getWIFIisConnected();
+
+/* WiFi diagnostics as JSON for GET /api/v1/wifi (no secrets): RSSI, channel, phy mode, power save, bandwidth, counters of
+ * esp_wifi_set_config / esp_wifi_set_storage calls since boot (and of those made while connected: must be 0), heap */
+std::string WlanDiagJson(void);
 void WIFIDestroy();
 
 #if (defined WLAN_USE_MESH_ROAMING && defined WLAN_USE_MESH_ROAMING_ACTIVATE_CLIENT_TRIGGERED_QUERIES)

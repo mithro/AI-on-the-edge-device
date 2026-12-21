@@ -56,6 +56,34 @@ ClassLogFile, or the html/file server handlers except where listed.
 - WiFi settings never come from a ZIP: unzip_new() / unzip() skip wlan.ini and its copies (e.g.
   config-initial/wlan.ini), which would land on the flash copy without the import rule.
 
+## WiFi driver calls (stay as in stock v16.1.0)
+A board set up through the setup access point lost about half of its pings (41-1255 ms) and HTTP
+took 2-30 s, at RSSI -44, with nothing in the log; stock v16.1.0 is fine on the same board and
+build settings. The fork then called esp_wifi_set_storage(WIFI_STORAGE_FLASH) and
+esp_wifi_set_config(WIFI_IF_STA) on the connected station right after the first IP address
+(confirmation of unconfirmed settings, card import), to put the proven settings into the driver's
+NVS at once. Stock never reconfigures a connected station. Rules now:
+- esp_wifi_set_config / esp_wifi_set_storage / esp_wifi_set_mode are only called while the station
+  is not started: in wifi_init_sta() before esp_wifi_start(), and in wifi_switch_settings() /
+  wifi_restart_active() after esp_wifi_stop() (fallback between settings that have no IP yet).
+  WlanDriverStaConfigStored() only runs before wifi_init_sta() (init, probe, deinit).
+- esp_wifi_set_storage is only called when the mode changes (RAM for settings on trial or
+  unconfirmed, back to flash on a switch to other settings): a boot with confirmed flash settings
+  or driver settings makes no set_storage call at all, as in stock.
+- No power-save, protocol, bandwidth, country or TX power call anywhere (driver defaults, as stock).
+- wifi_init_sta() order as stock: esp_netif_init, default event loop, default STA netif,
+  esp_wifi_init(WIFI_INIT_CONFIG_DEFAULT), event handlers, set_mode(STA), set_config (same fields:
+  all-channel scan, sort by signal, roaming fields only with WLAN_USE_MESH_ROAMING, which is off),
+  esp_wifi_start, hostname + mDNS. Fork additions in between, all before esp_wifi_start: reading the
+  driver's stored STA settings (esp_wifi_get_config), set_storage(RAM) for settings on trial, and
+  the static IP / DNS settings (stock sets them around esp_wifi_init; same netif, same effect).
+- GET /api/v1/wifi (JSON, no SSID / password / BSSID): RSSI, channel, negotiated phy mode, AP
+  b/g/n flags, protocol bitmap, bandwidth, power-save mode (esp_wifi_get_ps), listen interval,
+  PMF flags, counters of esp_wifi_set_config / esp_wifi_set_storage calls since boot and of those
+  made while connected (must stay 0), disconnect events and the last reason, internal heap free /
+  largest block / minimum, PSRAM free, uptime and the uptime of the first IP. The same numbers are
+  logged once (INFO) 60 s after the first IP address (task wlan_diag).
+
 ## Removing the password from the card
 After the import, the card copy and any leftover wlan.ini.tmp / wlan.ini.bak on the card are
 overwritten with zeros over their full length (flushed and synced) and then deleted, so undelete
@@ -85,11 +113,13 @@ giving them away. Flash (LittleFS) copies are only deleted, never scrubbed: they
    A wlan.ini that is there but not usable (empty, empty or too long SSID, a password
    the parser refuses) counts as no wlan.ini here.
    While card settings are on trial the driver keeps them in RAM (WIFI_STORAGE_RAM), so
-   its NVS copy stays the last good settings. After the import the storage goes back to
-   WIFI_STORAGE_FLASH and the running settings are given to the driver again (no
-   reconnect asked for), so NVS holds the imported settings at once, not only after the
-   next boot. (Not checked on hardware: the closed WiFi driver is assumed to write NVS
-   for an unchanged STA config in flash storage mode; if not, it does so at the next boot.)
+   its NVS copy stays the last good settings. After the import nothing is given to the
+   driver at runtime: the next boot applies the flash copy (now the imported, confirmed
+   settings) with WIFI_STORAGE_FLASH before esp_wifi_start(), which stores them in NVS.
+   Until that reboot the driver's NVS copy is the previous one; nothing reads it at runtime
+   (the fallback uses what wifi_init_sta() read at boot), so the only effect is that a
+   flash copy lost before the next boot falls back to the older driver settings.
+   See "WiFi driver calls" below for why.
 4. The open setup hotspot (ENABLE_SOFTAP) stays as it is today (open, no password). It also
    starts again for WiFi settings that never connected ("Unconfirmed WiFi settings" below).
 5. Web UI writes (ChangeHostName, ChangeRSSIThreshold) go to the flash copy.
@@ -122,8 +152,9 @@ and the camera would be lost. So they are "unconfirmed" until they connect once:
 - Changed from "setup" to "setup-tried" (MarkWlanFlashCopyTried, WlanContentMarkTried) when the time
   limit below passes without an IP address: one write per form entry.
 - While unconfirmed, the WiFi driver keeps the flash settings in RAM only (WIFI_STORAGE_RAM, like
-  the card copy on trial), so its NVS copy stays the last proven settings; on confirmation they are
-  stored in NVS too.
+  the card copy on trial), so its NVS copy stays the last proven settings. The confirmation only
+  removes the marker in the file; the driver stores the settings in NVS at the next boot (applied
+  with WIFI_STORAGE_FLASH before esp_wifi_start()), never while connected.
 - Timeout: if no settings get an IP address within WLAN_UNCONFIRMED_AP_TIMEOUT_MS (10 minutes)
   of boot, counted per boot, and the flash copy is still unconfirmed, the device sets a request
   in RTC memory (magic + inverse, survives the software reset, not a power cycle) and reboots
@@ -243,8 +274,8 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   applying them at boot needs that parsing split out first.
 - The status LED never blocks boot: StatusLED() only queues the request for the
   LED task (see above).
-- httpd has spare URI handler slots (max_uri_handlers 56, 49 used with the card
-  layout's /api/v1/storage, syslog, /api/v1/log, /api/v1/log/days, /api/v1/images and
+- httpd has spare URI handler slots (max_uri_handlers 56, 50 used with the card
+  layout's /api/v1/storage, /api/v1/wifi, syslog, /api/v1/log, /api/v1/log/days, /api/v1/images and
   /api/v1/image endpoints) for new endpoints; failed registrations in server_main.cpp (incl. the
   catch-all /*, registered last) are logged.
 

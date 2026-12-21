@@ -553,6 +553,18 @@ esp_err_t storage_api_handler(httpd_req_t *req)
 }
 
 
+// GET /api/v1/wifi: WiFi link and driver diagnostics (RSSI, channel, phy mode, power save, bandwidth, counters of WiFi
+// driver configuration calls since boot, heap, uptime). No secrets (no SSID, password or BSSID). Works with no card.
+esp_err_t wifi_api_handler(httpd_req_t *req)
+{
+    std::string out = WlanDiagJson();
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out.c_str(), out.length());
+}
+
+
 // Register a URI handler and log a failure (e.g. no free slot left: raise max_uri_handlers in start_webserver)
 static void registerMainUriHandler(httpd_handle_t server, const httpd_uri_t *uri_handler)
 {
@@ -576,6 +588,14 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .user_ctx  = NULL
     };
     registerMainUriHandler(server, &storage_api_handle);
+
+    httpd_uri_t wifi_api_handle = {
+        .uri       = "/api/v1/wifi",
+        .method    = HTTP_GET,
+        .handler = APPLY_BASIC_AUTH_FILTER(wifi_api_handler),
+        .user_ctx  = NULL
+    };
+    registerMainUriHandler(server, &wifi_api_handle);
 
     httpd_uri_t info_get_handle = {
         .uri       = "/info",  // Match all URIs of type /path/to/file
@@ -646,9 +666,9 @@ httpd_handle_t start_webserver(void)
     //   syslog.cpp          2  /api/v1/log/recent /api/v1/log/stats
     //   server_log_api.cpp  2  /api/v1/log /api/v1/log/days
     //   server_images.cpp   2  /api/v1/images /api/v1/image
-    //   server_main.cpp     4  /api/v1/storage /info /sysinfo /starttime
+    //   server_main.cpp     5  /api/v1/storage /api/v1/wifi /info /sysinfo /starttime
     //                       2  /img_tmp/* and the "/*" catch-all, registered last
-    // = 49 of 56: 7 spare (keep at least 4). If the table is full, the handlers registered last
+    // = 50 of 56: 6 spare (keep at least 4). If the table is full, the handlers registered last
     // are dropped ("/*" first); every failure in register_server_main_uri() is logged.
     // softAP.cpp runs its own httpd instance with its own handlers (not counted here).
     // Memory usage in bytes: about 6 * max_uri_handlers.
