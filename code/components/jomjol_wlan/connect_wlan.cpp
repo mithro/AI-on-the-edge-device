@@ -26,6 +26,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs_flash.h"
+#include "mbedtls/platform_util.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
@@ -1035,12 +1036,24 @@ static void wifi_apply_imported_settings(void)
 }
 
 
+/* Overwrites a string's characters (the full capacity) with zeros before it gets freed: it may hold a password */
+static void wlan_wipe_string(std::string &str)
+{
+	if (str.capacity() > 0)
+		mbedtls_platform_zeroize(&str[0], str.capacity());	// &str[0]: writable buffer, capacity() chars (excl. the terminator)
+	str.clear();
+	str.shrink_to_fit();
+}
+
+
 /* Runs while the WiFi settings from the SD card are not imported yet: imports them into flash once they get an IP.
  * Without an IP in time it switches to the fallback settings, and back to the SD card settings if the fallback gets
  * no IP either (e.g. the router boots slower than the timeout after a power cut), until one of them gets an IP. */
 static void task_wlan_card_import(void *pvParameter)
 {
-	auto cardHeap = std::make_unique<struct wlan_config>();	// The wlan_config structs on the heap, not this task's stack
+	/* The wlan_config structs on the heap, not this task's stack. vTaskDelete(NULL) below never returns, so cardHeap
+	 * gets wiped and freed explicitly before it, else it leaks with the WiFi password in it */
+	auto cardHeap = std::make_unique<struct wlan_config>();
 	struct wlan_config &card = *cardHeap;
 	{
 		std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
@@ -1099,6 +1112,10 @@ static void task_wlan_card_import(void *pvParameter)
 												", the ones on the SD card get tried again at the next boot");
 	}
 
+	wlan_wipe_string(cardHeap->password);
+	wlan_wipe_string(cardHeap->http_password);
+	cardHeap.reset();
+
 	wlan_log_task_stack("wlan_card_import");
 	vTaskDelete(NULL);
 }
@@ -1133,6 +1150,7 @@ bool WlanDriverStaConfigStored(void)
 					(esp_wifi_get_config(WIFI_IF_STA, stored.get()) == ESP_OK) &&
 					(stored->sta.ssid[0] != '\0');
 
+	mbedtls_platform_zeroize(stored.get(), sizeof(*stored));	// Holds the driver's stored WiFi password
 	esp_wifi_set_storage(WIFI_STORAGE_FLASH);	// Default again: wifi_init_sta() must load (and store) the settings in NVS
 	esp_wifi_deinit();
 	driverStaConfigStoredCache = isStored ? 1 : 0;
@@ -1183,6 +1201,7 @@ esp_err_t wifi_init_sta(void)
 			driverStoredSSID = std::string((const char*)stored->sta.ssid, strnlen((const char*)stored->sta.ssid, sizeof(stored->sta.ssid)));
 			driverStoredPassword = std::string((const char*)stored->sta.password, strnlen((const char*)stored->sta.password, sizeof(stored->sta.password)));
 		}
+		mbedtls_platform_zeroize(stored.get(), sizeof(*stored));	// Holds the driver's stored WiFi password
 	}
 
 	if (wlanConfigSource == WLAN_CONFIG_SOURCE_NONE) {	// No usable wlan.ini
