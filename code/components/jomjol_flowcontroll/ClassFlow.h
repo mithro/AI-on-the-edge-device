@@ -42,6 +42,7 @@ public:
 	ClassFlow(void);
 	ClassFlow(std::vector<ClassFlow*> * lfc);
 	ClassFlow(std::vector<ClassFlow*> * lfc, ClassFlow *_prev);	
+	virtual ~ClassFlow() {};	// Flow steps are deleted through base or intermediate class pointers (e.g. MQTTWithoutFlow.cpp)
 	
 	virtual bool ReadParameter(FILE* pfile, string &aktparamgraph);
 	virtual bool doFlow(string time);
