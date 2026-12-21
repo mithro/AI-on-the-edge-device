@@ -39,17 +39,25 @@ SdPartitionBlockDevice *sd_block_device(storage_part_t part)
 
 bool SdExtentResolver::resolve(const std::string &path, Extent &out)
 {
+    return resolve_status(path, out) == RESOLVE_OK;
+}
+
+ExtentResolver::Status SdExtentResolver::resolve_status(const std::string &path, Extent &out)
+{
     storage_part_t part;
     uint32_t first = 0, count = 0;
     esp_err_t err = sd_partitions_file_extent(path.c_str(), &part, &first, &count);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "no extent for %s (0x%x)", path.c_str(), err);
-        return false;
+        // See sd_partitions_file_extent(): these say how the file is laid out on the card.
+        return err == ESP_ERR_NOT_FOUND || err == ESP_ERR_INVALID_SIZE || err == ESP_ERR_NOT_SUPPORTED
+                   ? RESOLVE_NONE
+                   : RESOLVE_ERROR;
     }
     out.dev = sd_block_device(part);
     out.first_lba = first;
     out.sector_count = count;
-    return out.dev != nullptr;
+    return out.dev != nullptr ? RESOLVE_OK : RESOLVE_ERROR;
 }
 
 SdExtentResolver *sd_extent_resolver(void)

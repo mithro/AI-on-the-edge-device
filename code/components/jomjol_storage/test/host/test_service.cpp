@@ -76,6 +76,10 @@ bool SdExtentResolver::resolve(const std::string &path, Extent &out)
 {
     return g_res && g_res->resolve(path, out);
 }
+ExtentResolver::Status SdExtentResolver::resolve_status(const std::string &path, Extent &out)
+{
+    return g_res ? g_res->resolve_status(path, out) : RESOLVE_ERROR;
+}
 SdExtentResolver *sd_extent_resolver(void)
 {
     static SdExtentResolver r;
@@ -590,6 +594,281 @@ static void test_report_after_clock_step_back()
     CHECK(reported);
 }
 
+static bool log_has(const char *needle)
+{
+    for (auto &l : LogFile.lines) {
+        if (l.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_layout_probe_transient_error()
+{
+    // r3-1: a slot check that fails because the card was busy (or an I/O error) keeps the
+    // verified window and is retried; it never turns computed extents off.
+    reset_all();
+    Card c;
+    g_fake_now = local_time(2026, 12, 21, 12, 0);
+    CHECK(storage_service_init());
+    for (int i = 0; i < 10 && stats().find("\"layout\":\"computed\"") == std::string::npos; i++) {
+        ticks(1);   // ring recovery (one index day per tick), then the layout probe
+    }
+    CHECK(stats().find("\"layout\":\"computed\"") != std::string::npos);
+    LogFile.lines.clear();
+    c.res.transient_fails = 1;
+    ticks(1);   // the lazy check hits the error
+    CHECK(stats().find("\"layout\":\"computed\"") != std::string::npos);
+    CHECK(stats().find("\"layout_verified\":0") != std::string::npos);
+    CHECK(!log_has("not in prep-tool order"));
+    ticks(4);
+    CHECK(stats().find("\"layout_verified\":40") != std::string::npos);
+    CHECK(stats().find("\"layout\":\"computed\"") != std::string::npos);
+}
+
+static void test_append_never_writes_in_deferred_mode()
+{
+    // r3-2: storage_text_append() (httpd, MQTT, lwIP) never writes to the card: a block that
+    // fills waits in a second RAM block for the tick task.
+    reset_all();
+    Card c;
+    g_fake_now = local_time(2026, 12, 21, 15, 0);
+    long day = PreallocTextLog::day_number(g_fake_now);
+    CHECK(storage_service_init());
+    CHECK(append("message", "open"));
+    ticks(1);
+    CHECK_EQ(storage_text_current_day("message"), day);
+    long w0 = c.log.write_calls, r0 = c.log.read_calls;
+    std::vector<std::string> lines;
+    for (int i = 0; i < 60; i++) {   // ~6.3 KiB: one block fills and waits, the next one fills too
+        lines.push_back("deferred line " + std::to_string(i) + " " + std::string(90, 'd'));
+        CHECK(append("message", lines.back()));
+    }
+    CHECK_EQ(c.log.write_calls, w0);
+    CHECK_EQ(c.log.read_calls, r0);
+    CHECK(storage_service_test_block_pending("message"));
+    CHECK(stats().find("\"queued\":0") != std::string::npos);   // no line had to be queued
+    ticks(1);   // the tick task writes the waiting block
+    CHECK(c.log.write_calls > w0);
+    CHECK(!storage_service_test_block_pending("message"));
+    storage_service_flush_all();
+    std::string t = c.msg_text(slot_of(day, TSLOTS));
+    size_t at = 0;
+    bool order = true;
+    for (auto &l : lines) {
+        size_t p = t.find(l + "\n", at);
+        order = order && p != std::string::npos;
+        at = p == std::string::npos ? at : p + 1;
+    }
+    CHECK(order);
+    CHECK_EQ(c.log.violations, 0u);
+}
+
+static void test_rtc_replay_drops_headless_tail()
+{
+    // r3-4: a line cut by a block write has its head on the card and its tail in RAM. After a
+    // crash the tail must not come back as a line of its own.
+    reset_all();
+    Card c;
+    g_fake_now = local_time(2026, 12, 21, 16, 0);
+    long day = PreallocTextLog::day_number(g_fake_now);
+    CHECK(storage_service_init());
+    CHECK(append("message", "first"));
+    ticks(1);
+    int i = 0;
+    while (!storage_service_test_block_pending("message") && i < 200) {
+        CHECK(append("message", "filler " + std::to_string(i++) + std::string(57, 'f')));
+    }
+    // The block is full and waits; the next line starts in the second block. Make one line
+    // cross the boundary: replace the scenario by a fresh one until the last line was cut.
+    CHECK(append("message", "after the cut 1"));
+    CHECK(append("message", "after the cut 2"));
+    ticks(1);   // block 0 on the card; RAM (and RTC) now starts in block 1
+    std::string card = c.msg_text(slot_of(day, TSLOTS));
+    CHECK(card.size() == 4096);   // text up to the block end, then zeros
+    bool cut = card.back() != '\n';
+    CHECK(cut);
+    size_t lastnl = card.rfind('\n');
+    std::string head = card.substr(lastnl + 1);
+    std::string line = "filler " + std::to_string(i - 1) + std::string(57, 'f');
+    std::string tail = line.substr(head.size());
+    CHECK(!tail.empty() && line.compare(0, head.size(), head) == 0);
+    // Crash (no flush): RTC memory keeps block 1's text, which starts with the tail.
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    g_fake_now += 20;
+    CHECK(storage_service_init());
+    ticks(2);
+    storage_service_flush_all();
+    std::string t = c.msg_text(slot_of(day, TSLOTS));
+    if (getenv("DUMP")) {
+        fprintf(stderr, "%s\n", t.c_str());
+    }
+    CHECK(t.find("\n" + tail + "\n") == std::string::npos);   // no headless line
+    CHECK(t.find("start was lost") != std::string::npos);
+    size_t note = t.find("kept in RTC memory"), a1 = t.find("after the cut 1"), a2 = t.find("after the cut 2");
+    CHECK(note != std::string::npos && a1 != std::string::npos && a2 != std::string::npos);
+    CHECK(note < a1 && a1 < a2);
+    CHECK(t.find("filler 0") != std::string::npos);
+}
+
+static void test_rtc_replay_skips_what_is_on_the_card()
+{
+    // r3-5: a reset after a block write or flush but before the RTC copy was updated must not
+    // write the same lines twice.
+    reset_all();
+    Card c;
+    g_fake_now = local_time(2026, 12, 21, 17, 0);
+    long day = PreallocTextLog::day_number(g_fake_now);
+    CHECK(storage_service_init());
+    CHECK(append("message", "line A"));
+    ticks(1);
+    storage_service_flush_all();
+    CHECK(append("message", "line B"));
+    CHECK(append("message", "line C"));
+    storage_service_test_rtc_save();   // the RTC copy as it was before the write below
+    CHECK(append("message", "line D"));
+    g_fake_now += 61;
+    ticks(1);   // 60 s: B, C, D written; the RTC copy is cleared
+    std::string t0 = c.msg_text(slot_of(day, TSLOTS));
+    CHECK(t0.find("line D\n") != std::string::npos);
+    storage_service_test_rtc_restore();   // reset "between the write and the RTC update"
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    g_fake_now += 5;
+    CHECK(storage_service_init());
+    CHECK(append("message", "line E"));
+    ticks(2);
+    storage_service_flush_all();
+    std::string t = c.msg_text(slot_of(day, TSLOTS));
+    CHECK(t.find("line B\n") == t.rfind("line B\n"));
+    CHECK(t.find("line C\n") == t.rfind("line C\n"));
+    CHECK(t.find("kept in RTC memory") == std::string::npos);   // nothing to replay: no note
+    size_t b = t.find("line B"), d = t.find("line D"), e = t.find("line E");
+    CHECK(b != std::string::npos && d != std::string::npos && e != std::string::npos && b < d && d < e);
+
+    // Part on the card, part not (the full block was written, the rest was not): only the
+    // missing lines are replayed, and the line the block write cut comes back whole.
+    reset_all();
+    Card c2;
+    g_fake_now = local_time(2026, 12, 21, 17, 0);
+    CHECK(storage_service_init());
+    CHECK(append("message", "line A"));
+    ticks(1);
+    storage_service_flush_all();
+    int i = 0;
+    while (!storage_service_test_block_pending("message") && i < 200) {
+        CHECK(append("message", "part " + std::to_string(i++) + std::string(61, 'p')));
+    }
+    CHECK(append("message", "part tail 1"));
+    storage_service_test_rtc_save();   // the newest 4 KiB, across the block boundary
+    ticks(1);                          // the full block is written, then the reset hits
+    storage_service_test_rtc_restore();
+    storage_service_test_reset();
+    LogFile.lines.clear();
+    g_fake_now += 5;
+    CHECK(storage_service_init());
+    ticks(2);
+    storage_service_flush_all();
+    std::string t2 = c2.msg_text(slot_of(day, TSLOTS));
+    if (getenv("DUMP")) {
+        fprintf(stderr, "%s\n", t2.c_str());
+    }
+    bool once = true;
+    for (int k = 0; k < i; k++) {
+        std::string l = "part " + std::to_string(k) + std::string(61, 'p') + "\n";
+        size_t p = t2.find(l);
+        once = once && p != std::string::npos && p == t2.rfind(l);
+    }
+    CHECK(once);
+    CHECK(t2.find("part tail 1\n") != std::string::npos);
+    CHECK(t2.find("kept in RTC memory") != std::string::npos);
+    CHECK(t2.find("kept in RTC memory") < t2.find("part " + std::to_string(i - 1) + "p"));
+}
+
+static void test_queued_line_keeps_its_day()
+{
+    // r3-6: a line queued at 23:59:59 and fed back after midnight goes to its own day.
+    reset_all();
+    Card c;
+    time_t t0 = local_time(2026, 12, 21, 23, 0);
+    long d0 = PreallocTextLog::day_number(t0);
+    g_fake_now = t0;
+    CHECK(storage_service_init());
+    CHECK(append("data", "open the day"));
+    ticks(3);   // one day opened per tick (message, data)
+    CHECK_EQ(storage_text_current_day("data"), d0);
+    std::atomic<bool> held{false}, release{false};
+    std::thread holder([&] {
+        SemaphoreHandle_t m = storage_service_test_mutex();
+        xSemaphoreTakeRecursive(m, 10000);
+        held = true;
+        while (!release) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        xSemaphoreGiveRecursive(m);
+    });
+    while (!held) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    g_fake_now = local_time(2026, 12, 21, 23, 59, 59);
+    CHECK(append("data", "last reading of the 21st"));   // mutex busy: queued
+    release = true;
+    holder.join();
+    g_fake_now = local_time(2026, 12, 22, 0, 0, 30);       // fed back after midnight
+    ticks(1);
+    CHECK(append("data", "first reading of the 22nd"));
+    ticks(3);
+    storage_service_flush_all();
+    std::string y = c.log.text(c.data0 + slot_of(d0, TSLOTS) * DATA_SECTORS, DATA_SECTORS);
+    std::string tday = c.log.text(c.data0 + slot_of(d0 + 1, TSLOTS) * DATA_SECTORS, DATA_SECTORS);
+    CHECK(y.find("last reading of the 21st\n") != std::string::npos);
+    CHECK(tday.find("last reading of the 21st") == std::string::npos);
+    CHECK(tday.find("first reading of the 22nd\n") != std::string::npos);
+}
+
+static void test_no_tick_task_feeds_queue_and_mirrors()
+{
+    // r3-7: without the tick task, lines queued before init are written by the next append,
+    // and the RTC copy follows the appends.
+    reset_all();
+    Card c;
+    g_fake_task_fail = true;
+    g_fake_now = local_time(2026, 12, 21, 13, 0);
+    long day = PreallocTextLog::day_number(g_fake_now);
+    CHECK(append("message", "queued before init"));
+    CHECK(storage_service_init());
+    CHECK(stats().find("\"queued\":0") != std::string::npos);   // fed by init (clock is set)
+    CHECK(append("message", "after init"));
+    // Crash: the RTC copy has both lines.
+    storage_service_test_reset();
+    g_fake_task_fail = true;
+    LogFile.lines.clear();
+    CHECK(storage_service_init());
+    CHECK(append("message", "after the crash"));
+    g_fake_now += 61;
+    CHECK(append("message", "a minute later"));   // the 60 s flush runs in the append now
+    std::string t = c.msg_text(slot_of(day, TSLOTS));
+    if (getenv("DUMP")) {
+        fprintf(stderr, "%s\n", t.c_str());
+    }
+    size_t q = t.find("queued before init"), a = t.find("after init"), n = t.find("kept in RTC memory"),
+           x = t.find("after the crash");
+    CHECK(q != std::string::npos && a != std::string::npos && n != std::string::npos && x != std::string::npos);
+    CHECK(n < q && q < a && a < x);   // the replay (note first) comes in init, before the append
+    CHECK(t.find("# aiote slot", 10) == std::string::npos);   // the header is not replayed
+    CHECK(t.find("queued before init") == t.rfind("queued before init"));
+
+    // No "message" kind: an RTC copy is dropped, not kept in RAM.
+    reset_all();
+    Card c2;
+    g_files["/sdcard/log/manifest.txt"] = "kind=data dir=log/data slots=4 bytes=8192\n";
+    g_fake_now = local_time(2026, 12, 21, 13, 0);
+    CHECK(storage_service_init());
+    CHECK(stats().find("\"rtc_recovery_pending\":0") != std::string::npos);
+}
+
 static void test_path_protected()
 {
     CHECK(storage_path_protected("/sdcard/log/message/slot_00.txt"));
@@ -641,6 +920,12 @@ int main()
         {"tick_task_missing", test_tick_task_missing},
         {"report_after_clock_step_back", test_report_after_clock_step_back},
         {"path_protected", test_path_protected},
+        {"layout_probe_transient_error", test_layout_probe_transient_error},
+        {"append_never_writes_in_deferred_mode", test_append_never_writes_in_deferred_mode},
+        {"rtc_replay_drops_headless_tail", test_rtc_replay_drops_headless_tail},
+        {"rtc_replay_skips_what_is_on_the_card", test_rtc_replay_skips_what_is_on_the_card},
+        {"queued_line_keeps_its_day", test_queued_line_keeps_its_day},
+        {"no_tick_task_feeds_queue_and_mirrors", test_no_tick_task_feeds_queue_and_mirrors},
     };
     for (auto &t : tests) {
         int before = g_failures;

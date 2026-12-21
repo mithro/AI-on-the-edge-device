@@ -105,12 +105,26 @@ public:
     // with room for a slot each. No member state touched: may run without the external mutex.
     bool probe_layout(Layout &out) const;
     // Resolve count slots from first (wrapping) and compare with l. No member state touched.
-    bool probe_range(const Layout &l, uint32_t first, uint32_t count) const;
+    // PROBE_MISMATCH: a slot file is missing, fragmented or not where l puts it (the card is
+    // not laid out by the prep tool). PROBE_ERROR: a slot could not be resolved for a reason
+    // that may pass (card busy, I/O error, no memory): nothing is known, try again later.
+    enum ProbeResult { PROBE_MATCH, PROBE_MISMATCH, PROBE_ERROR };
+    ProbeResult probe_range_status(const Layout &l, uint32_t first, uint32_t count) const;
+    bool probe_range(const Layout &l, uint32_t first, uint32_t count) const
+    {
+        return probe_range_status(l, first, count) == PROBE_MATCH;
+    }
     void set_layout(const Layout &l);   // verified window starts at the ring position
     // Next range to verify (at most max slots); false when there is nothing to verify.
     bool verify_range(Layout &l, uint32_t &first, uint32_t &count, uint32_t max) const;
-    // Result of probe_range() for that range (ignored if the layout changed in between).
-    void verify_done(const Layout &l, uint32_t first, uint32_t count, bool ok);
+    // Result of probe_range_status() for that range (ignored if the layout changed in between).
+    // MATCH widens the verified window, MISMATCH turns computed extents off until reboot,
+    // ERROR changes nothing (the same range is offered again by verify_range()).
+    void verify_done(const Layout &l, uint32_t first, uint32_t count, ProbeResult r);
+    void verify_done(const Layout &l, uint32_t first, uint32_t count, bool ok)
+    {
+        verify_done(l, first, count, ok ? PROBE_MATCH : PROBE_MISMATCH);
+    }
     void drop_layout();
     bool layout_known() const { return layout_known_; }
     bool layout_failed() const { return layout_failed_; }   // fragmented: resolve every slot

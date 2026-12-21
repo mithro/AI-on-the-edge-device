@@ -39,6 +39,12 @@
 //   unfinished line found at resume is still open (it gets "#TRUNC" with the next append).
 // - unflushed() and dirty() let the service mirror RAM-only text (RTC memory, see
 //   STORAGE_DESIGN.md "Crash recovery").
+// - Round 3 (r3-A): in deferred mode append() does no card I/O at all. A block that fills is
+//   moved aside into a second RAM block (PSRAM) and written by the tick task (append_now(),
+//   tick(), flush()); lines are staged only when both RAM blocks are full. block_pending() tells
+//   the service that such a block waits. LineStager::stage() gets the line's time.
+//   unflushed() also says whether the RAM text starts at a line start (it does not when a block
+//   write cut a line), so a crash replay can drop a headless tail.
 //
 // Thread-safety: callers must serialize all calls on one object with one external mutex. When
 // the object is also the index of a PreallocImageStore, the SAME mutex must also guard every
@@ -91,15 +97,17 @@ public:
         // True while lines of this log are staged and not yet fed back (keeps their order).
         virtual bool pending() = 0;
         // Keep a line for later; false if there is no room (the line is then counted as dropped).
-        virtual bool stage(const char *line, size_t len) = 0;
+        // now: the time append() was called with (used to choose the line's day later).
+        virtual bool stage(time_t now, const char *line, size_t len) = 0;
     };
     // Non-null: deferred mode (see the top of this file). The stager must outlive the log.
     void set_stager(LineStager *stager);
     enum AppendStatus { APPEND_OK, APPEND_DROPPED, APPEND_NEED_OPEN };
     // Append without opening, scanning, resolving or clearing anything: only RAM work and, when
-    // a block fills, one block write into the day that is already open. APPEND_NEED_OPEN: the
-    // line's day is not open (or the open slot must be re-checked after an error): call
-    // open_step() and try again. Never stages.
+    // a block fills, block writes into the day that is already open (a block that deferred
+    // append() moved aside first). APPEND_NEED_OPEN: the line's day is not open (or the open
+    // slot must be re-checked after an error): call open_step() and try again. Never stages.
+    // For the tick task only (it writes to the card).
     AppendStatus append_now(time_t now, const char *line, size_t len);
     enum OpenStatus { OPEN_READY, OPEN_BUSY, OPEN_FAILED };
     // Make the day a line at `now` goes to ready for append_now(): first-time scan of the slot
@@ -108,13 +116,20 @@ public:
     // OPEN_FAILED: card error / back-off or clock not set (drop the line).
     OpenStatus open_step(time_t now, uint32_t clear_budget);
     // RAM text of the open day that is not on the card yet: day, byte position in the slot and
-    // bytes. False when nothing is open. The pointer is valid until the next call on this log.
-    bool unflushed(long *day, uint64_t *pos, const uint8_t **data, size_t *len) const;
+    // bytes (up to two blocks while block_pending()). *line_start: the text starts at the start
+    // of a line (false when a block write cut a line: its head is on the card, or was in a
+    // block written since). False when nothing is open. The pointer is valid until the next
+    // call on this log.
+    bool unflushed(long *day, uint64_t *pos, const uint8_t **data, size_t *len,
+                   bool *line_start = nullptr) const;
     bool dirty() const;        // RAM lines not yet written
+    // Deferred mode: a full block waits in RAM for append_now(), tick() or flush() to write it.
+    bool block_pending() const;
 
     // Append one line (a '\n' is added if missing; embedded '\0' and '\n' become spaces).
     // Switches slot on day change. Lines with a clock before 2020-01-01 (time not set yet)
-    // are refused and counted as dropped.
+    // are refused and counted as dropped. With a stager (deferred mode) it never touches the
+    // card: the line goes into RAM, or to the stager when it cannot (see set_stager()).
     bool append(time_t now, const std::string &line);
     bool append(time_t now, const char *line, size_t len);
     bool flush();              // write the partly filled block now (ignores the retry back-off)

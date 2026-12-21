@@ -1625,7 +1625,7 @@ struct VecStager : PreallocTextLog::LineStager {
     std::vector<std::string> lines;
     size_t room = 1000;
     bool pending() override { return !lines.empty(); }
-    bool stage(const char *line, size_t len) override
+    bool stage(time_t, const char *line, size_t len) override
     {
         if (lines.size() >= room) {
             return false;
@@ -1685,7 +1685,7 @@ static void run_multiday_random_crashes(bool deferred)
         }
         return l;
     };
-    unsigned budgeted_opens = 0;
+    unsigned budgeted_opens = 0, blocks_moved_aside = 0;
     auto record = [&](PreallocTextLog *l, const std::string &line) {
         std::vector<Epoch> &ep = model[l->current_day()];
         if (ep.empty() || ep.back().id != epoch) {
@@ -1806,11 +1806,14 @@ static void run_multiday_random_crashes(bool deferred)
             uint32_t c0 = f.dev.clear_sector_writes;
             long before_day = log->current_day();
             size_t staged = stager.lines.size();
+            bool was_pending = log->block_pending();
             if (log->append(t, l) && stager.lines.size() == staged) {
                 CHECK_EQ(log->current_day(), d);
                 record(log, l);
             }
             if (deferred) {
+                CHECK_EQ(f.dev.write_calls, w0);   // deferred append(): never a card write
+                blocks_moved_aside += !was_pending && log->block_pending();
                 feed(log, t);
             }
             if (before_day != d && f.dev.clear_sector_writes > c0 && f.dev.write_calls > w0) {
@@ -1937,6 +1940,10 @@ static void run_multiday_random_crashes(bool deferred)
     CHECK(crashes > 50);
     CHECK(clear_crashes > 0);
     CHECK(deferred ? budgeted_opens > 0 : sync_clears > 0);
+    CHECK(!deferred || blocks_moved_aside > 20);
+    if (deferred) {
+        printf("  multiday (deferred): %u full blocks waited in RAM for a tick\n", blocks_moved_aside);
+    }
     CHECK(f.dev.clear_sector_writes > 0);
     CHECK(verified_days > 100);
     printf("  multiday%s: %ld days, %u reboots, %u power cuts (%u inside a clear, %u tore text), "
@@ -2265,6 +2272,169 @@ static void test_image_begin_step_and_layout()
     CHECK(!s2.layout_known());
 }
 
+static void test_image_probe_transient_error()
+{
+    // Finding r3-1: a resolve that fails for a reason that may pass (card mutex timeout, I/O
+    // error, no memory) is not a layout mismatch: the verified window stays, the range is
+    // checked again, and computed extents are never turned off for it.
+    ImageFixture f(30, 8);
+    PreallocTextLog idx(&f.text.res, "/sdcard/log/message", "images", 4);
+    time_t t0 = local_time(2026, 12, 21, 9, 0);
+    PreallocImageStore s(&f.res, "/sdcard/img", "roi", 30, 4096, &idx);
+    CHECK(s.begin(t0) || s.started());
+    PreallocImageStore::Layout l;
+    CHECK(s.probe_layout(l));
+    s.set_layout(l);
+    uint32_t first = 0, count = 0;
+    CHECK(s.verify_range(l, first, count, 10));
+    f.res.transient_fails = 1;
+    CHECK_EQ(s.probe_range_status(l, first, count), PreallocImageStore::PROBE_ERROR);
+    s.verify_done(l, first, count, PreallocImageStore::PROBE_ERROR);
+    CHECK(s.layout_known());
+    CHECK(!s.layout_failed());
+    CHECK_EQ(s.layout_verified(), 0u);
+    uint32_t first2 = 99, count2 = 0;
+    CHECK(s.verify_range(l, first2, count2, 10));   // the same range again
+    CHECK_EQ(first2, first);
+    CHECK_EQ(count2, count);
+    CHECK_EQ(s.probe_range_status(l, first2, count2), PreallocImageStore::PROBE_MATCH);
+    s.verify_done(l, first2, count2, PreallocImageStore::PROBE_MATCH);
+    CHECK_EQ(s.layout_verified(), 10u);
+    // A real mismatch still turns the computed layout off.
+    f.res.add("/sdcard/img/roi/000/000012.jpg", &f.img, f.lba(29) + 1, 8);
+    CHECK(s.verify_range(l, first, count, 10));
+    PreallocImageStore::ProbeResult r = s.probe_range_status(l, first, count);
+    CHECK_EQ(r, PreallocImageStore::PROBE_MISMATCH);
+    s.verify_done(l, first, count, r);
+    CHECK(s.layout_failed());
+    // A missing slot file is a mismatch too (not a transient error).
+    PreallocImageStore s2(&f.res, "/sdcard/img", "roi", 30, 4096, &idx);
+    f.res.map.erase("/sdcard/img/roi/000/000012.jpg");
+    CHECK_EQ(s2.probe_range_status(l, 10, 5), PreallocImageStore::PROBE_MISMATCH);
+}
+
+static void test_deferred_double_buffer()
+{
+    // Finding r3-2: in deferred mode append() never writes to the card. A block that fills is
+    // kept in a second RAM block for the tick task; lines are staged only when both are full.
+    TextFixture f(1, 64);   // 32 KiB slot: 8 blocks
+    time_t t = local_time(2026, 12, 21, 12, 0);
+    long d = PreallocTextLog::day_number(t);
+    PreallocTextLog log(&f.res, DIR_, "message", 1, 4096, 60);
+    VecStager st;
+    log.set_stager(&st);
+    CHECK_EQ(log.open_step(t, 64), PreallocTextLog::OPEN_READY);
+    std::vector<std::string> lines;
+    long w0 = f.dev.write_calls;
+    unsigned i = 0;
+    // Fill block 0 (header + text) and move it aside, then fill block 1 too.
+    while (st.lines.empty() && i < 1000) {
+        std::string l = make_line(i++);
+        CHECK(log.append(t, l));
+        lines.push_back(l);
+    }
+    CHECK(!st.lines.empty());           // both RAM blocks full: the last line was staged
+    CHECK(log.block_pending());
+    CHECK_EQ(f.dev.write_calls, w0);    // not one card write from append()
+    CHECK(log.dirty());
+    // Readers see every line, from RAM.
+    std::string all;
+    CHECK(read_all(log, d, all, 777));
+    for (size_t k = 0; k + 1 < lines.size(); k++) {
+        CHECK(all.find(lines[k] + "\n") != std::string::npos);
+    }
+    // The unflushed view spans both blocks, from the slot start.
+    long day = 0;
+    uint64_t pos = 1;
+    const uint8_t *p = nullptr;
+    size_t n = 0;
+    bool ls = false;
+    CHECK(log.unflushed(&day, &pos, &p, &n, &ls));
+    CHECK_EQ(pos, (uint64_t)0);
+    CHECK(ls);
+    CHECK(n > 4096 && n <= 8192);
+    // flush() writes the waiting block, then the current one.
+    CHECK(log.flush());
+    CHECK(!log.block_pending());
+    CHECK(!log.dirty());
+    CHECK(f.slot_text(0).find(lines[lines.size() - 2] + "\n") != std::string::npos);
+    // tick() writes the waiting full block (one write call of 8 sectors) before the 60 s flush.
+    TextFixture f2(1, 64);
+    PreallocTextLog log2(&f2.res, DIR_, "message", 1, 4096, 60);
+    VecStager st2;
+    log2.set_stager(&st2);
+    CHECK_EQ(log2.open_step(t, 64), PreallocTextLog::OPEN_READY);
+    std::vector<std::string> lines2;
+    unsigned j = 0;
+    while (!log2.block_pending() && j < 1000) {
+        std::string l = make_line(j++);
+        CHECK(log2.append(t, l));
+        lines2.push_back(l);
+    }
+    CHECK(st2.lines.empty());
+    long w1 = f2.dev.write_calls;
+    log2.tick(t + 1);   // before the 60 s flush: only the waiting full block is written
+    CHECK_EQ(f2.dev.write_calls, w1 + 1);
+    CHECK(!log2.block_pending());
+    CHECK(f2.dev.write_log.back() == std::make_pair(f2.lba(0), 8u));
+    // The line that crossed the block boundary: its head is on the card now, its tail in RAM.
+    CHECK(log2.unflushed(&day, &pos, &p, &n, &ls));
+    CHECK_EQ(pos, (uint64_t)4096);
+    bool cut = f2.dev.data[(size_t)(f2.lba(0) + 7) * 512 + 511] != '\n';
+    CHECK_EQ(ls, !cut);
+    CHECK(cut);   // make_line() lengths do not end exactly on 4096
+    // Keep appending: block 1 fills and waits; later lines go on into block 2 in RAM.
+    long w2 = f2.dev.write_calls;
+    while (!log2.block_pending() && j < 2000) {
+        std::string l = make_line(j++);
+        CHECK(log2.append(t + 2, l));
+        lines2.push_back(l);
+    }
+    CHECK_EQ(f2.dev.write_calls, w2);
+    CHECK(log2.flush());
+    CHECK(!log2.block_pending());
+    std::string card = f2.slot_text(0);
+    size_t at = 0;
+    bool order = true;
+    for (auto &l : lines2) {
+        size_t q = card.find(l + "\n", at);
+        order = order && q != std::string::npos;
+        at = q == std::string::npos ? at : q + l.size() + 1;
+    }
+    CHECK(order);
+    CHECK_EQ(f2.dev.violations, 0u);
+    // A failed write keeps the full block in RAM (retried by the next tick).
+    while (!log2.block_pending() && j < 3000) {
+        CHECK(log2.append(t + 3, make_line(j++)));
+    }
+    f2.dev.fail_write_at = f2.dev.write_calls + 1;
+    log2.tick(t + 4);
+    CHECK(log2.block_pending());
+    log2.tick(t + 40);   // after the 30 s back-off
+    CHECK(!log2.block_pending());
+    CHECK_EQ(f2.dev.violations, 0u);
+    // Re-check after an error while block 0 (with the header) has never been written: the
+    // slot is still ours (zero header sector), nothing is dropped.
+    TextFixture f3(1, 64);
+    PreallocTextLog log3(&f3.res, DIR_, "message", 1, 4096, 60);
+    VecStager st3;
+    log3.set_stager(&st3);
+    CHECK_EQ(log3.open_step(t, 64), PreallocTextLog::OPEN_READY);
+    unsigned k = 0;
+    while (!log3.block_pending() && k < 1000) {
+        CHECK(log3.append(t, make_line(k++)));
+    }
+    CHECK_EQ(f3.dev.write_calls, 0L);
+    log3.invalidate();
+    log3.tick(t + 1);
+    CHECK(!log3.block_pending());
+    CHECK(log3.flush());
+    CHECK_EQ(log3.dropped(), 0u);
+    std::string c3 = f3.slot_text(0);
+    CHECK(c3.find(make_line(0) + "\n") != std::string::npos);
+    CHECK(c3.find(make_line(k - 1) + "\n") != std::string::npos);
+}
+
 static void test_manifest_default_ext()
 {
     std::vector<ManifestEntry> m;
@@ -2328,6 +2498,8 @@ int main()
         {"chunked_reads", test_chunked_reads},
         {"image_begin_step_and_layout", test_image_begin_step_and_layout},
         {"manifest_default_ext", test_manifest_default_ext},
+        {"image_probe_transient_error", test_image_probe_transient_error},
+        {"deferred_double_buffer", test_deferred_double_buffer},
     };
     for (auto &t : tests) {
         int before = g_failures;

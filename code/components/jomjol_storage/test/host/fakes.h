@@ -202,18 +202,27 @@ struct FakeResolver : ExtentResolver {
     std::map<std::string, Extent> map;
     long calls = 0;
     bool fail = false;
+    long transient_fails = 0;   // the next N resolves fail with RESOLVE_ERROR (card busy, I/O)
     bool resolve(const std::string &path, Extent &out) override
     {
+        return resolve_status(path, out) == RESOLVE_OK;
+    }
+    Status resolve_status(const std::string &path, Extent &out) override
+    {
         calls++;
+        if (transient_fails > 0) {
+            transient_fails--;
+            return RESOLVE_ERROR;
+        }
         if (fail) {
-            return false;
+            return RESOLVE_NONE;
         }
         auto it = map.find(path);
         if (it == map.end()) {
-            return false;
+            return RESOLVE_NONE;
         }
         out = it->second;
-        return true;
+        return RESOLVE_OK;
     }
     void add(const std::string &path, BlockDevice *dev, uint32_t lba, uint32_t sectors)
     {

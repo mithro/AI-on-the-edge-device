@@ -13,25 +13,31 @@
 // mutex, see prealloc_image.h). Re-entry from the same task (e.g. a log line written from inside
 // a card error path) does not deadlock: the writer that is already busy refuses the nested call.
 //
-// Who touches the card when (round 2; STORAGE_DESIGN.md "storage_service"):
-// - storage_text_append() never waits more than ~30 ms for the mutex and never scans, resolves,
-//   opens or clears anything: it copies the line into the open day's RAM block (writing one
-//   full 4 KiB block when it fills). A line that cannot go there now (clock not set yet, before
-//   init, mutex busy, its day not open, earlier lines still queued) goes into an 8 KiB RAM line
-//   queue (PSRAM) and returns true; if the queue is full it is counted as dropped. The syslog
-//   and the RAM log ring get every line anyway.
-// - The tick task (every 5 s, every 200 ms while lines wait) feeds the queue back in order,
-//   opening days a bounded number of sectors at a time (first-time header scan, clearing an
-//   expired slot after a power cut across midnight), flushes blocks after 60 s, pre-clears
-//   tomorrow's slot, recovers each image ring one index day per tick and checks the image slot
-//   layout. The mutex is taken per step, never across days or stores.
+// Who touches the card when (round 3; STORAGE_DESIGN.md "storage_service"):
+// - storage_text_append() never waits more than ~30 ms for the mutex and never touches the card
+//   (no scan, resolve, open, clear or write): it copies the line into the open day's RAM block;
+//   a block that fills waits in a second RAM block for the tick task. A line that cannot go
+//   there now (clock not set yet, before init, mutex busy, its day not open, earlier lines still
+//   queued, both RAM blocks full) goes into an 8 KiB RAM line queue (PSRAM) with the time it was
+//   logged and returns true; if the queue is full it is counted as dropped. The syslog and the
+//   RAM log ring get every line anyway.
+// - The tick task (every 5 s; at once when an append filled a block or queued a line; every
+//   200 ms while lines wait) feeds the queue back in order (a line's logged time chooses its day
+//   within the 120 s midnight grace), opening days a bounded number of sectors at a time
+//   (first-time header scan, clearing an expired slot after a power cut across midnight), writes
+//   the blocks appends filled, flushes blocks after 60 s, pre-clears tomorrow's slot, recovers
+//   each image ring one index day per tick and checks the image slot layout. The mutex is taken
+//   per step (the queue with at most one open step, then each log on its own), never across
+//   days, logs or stores.
 // - Image saves and the HTTP readers wait up to 2 s for the mutex (false and "lock_timeouts"
 //   on timeout); stats 200 ms. A slot file that must be resolved through FatFS is resolved
 //   without the mutex.
 // - Lines logged before the clock is set wait in the queue (their text keeps the uptime marker
 //   and the 1970 time ClassLogFile put in) and are written with the first lines after the sync.
 // - The message log's RAM text that is not on the card yet is mirrored in RTC memory; after a
-//   crash or watchdog reset it is added to the log at the next boot (once the clock is set).
+//   crash or watchdog reset it is added to the log at the next boot (once the clock is set),
+//   without the part the card already has and without a line whose head was lost.
+// - Without the tick task (it could not be created) appends do the card work themselves.
 //
 // No card / failed card: every function first checks sd_partitions_card_failed() and
 // sd_partitions_is_mounted() (no card access) and returns false at once, so a dead card is
@@ -189,7 +195,8 @@ bool storage_path_protected(const char *vfs_path);
 
 // ---- Status ----
 // Appends a JSON object (no leading comma), e.g.
-// {"ready":true,"lock_timeouts":0,"deferred":0,"queued":0,"queue_dropped":0,"tick_task":true,
+// {"ready":true,"lock_timeouts":0,"deferred":0,"queued":0,"queue_dropped":0,"rtc_dropped":0,
+//  "tick_task":true,
 //  "log_manifest":"ok","img_manifest":"ok","rtc_recovery_pending":0,
 //  "text":[{"kind":"message","dir":"/sdcard/log/message","slots":32,"current_day":"2026-12-21",
 //           "current_slot":17,"dropped":0,"io_errors":0}, ...],
@@ -204,4 +211,9 @@ void storage_service_stats_json(std::string &out);
 // except the RTC copy (simulates a reboot).
 bool storage_service_test_tick(void);
 void storage_service_test_reset(void);
+// Copy of the RTC mirror kept aside and put back (simulates a reset at a chosen moment).
+void storage_service_test_rtc_save(void);
+void storage_service_test_rtc_restore(void);
+// A full block of this text kind waits in RAM for the tick task.
+bool storage_service_test_block_pending(const char *kind);
 #endif

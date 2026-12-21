@@ -24,4 +24,12 @@ class ExtentResolver {
 public:
     virtual ~ExtentResolver() {}
     virtual bool resolve(const std::string &path, Extent &out) = 0;
+    // resolve() that tells a file that is missing, empty, fragmented or out of range (NONE: the
+    // card really is laid out that way) from a failure that may pass (ERROR: card busy or I/O
+    // error, no memory). The default cannot tell them apart and reports NONE.
+    enum Status { RESOLVE_OK, RESOLVE_NONE, RESOLVE_ERROR };
+    virtual Status resolve_status(const std::string &path, Extent &out)
+    {
+        return resolve(path, out) ? RESOLVE_OK : RESOLVE_NONE;
+    }
 };

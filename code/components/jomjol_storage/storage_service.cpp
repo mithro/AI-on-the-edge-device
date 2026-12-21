@@ -42,9 +42,9 @@ const TickType_t LOCK_FLUSH_TICKS = pdMS_TO_TICKS(5000);
 const TickType_t LOCK_TICK_TICKS = pdMS_TO_TICKS(1000);
 const uint32_t TICK_PERIOD_MS = 5000;
 const uint32_t TICK_FAST_MS = 200;              // while lines wait for a day to be opened
-const uint32_t OPEN_CLEAR_BUDGET = 512;         // sectors cleared per tick when a day opens
+const uint32_t OPEN_CLEAR_BUDGET = 512;         // sectors cleared per mutex hold when a day opens
 const uint32_t FLUSH_CLEAR_BUDGET = 2048;       // per step in flush_all()
-const unsigned FLUSH_OPEN_STEPS = 4;           // up to 8192 sectors (a 4 MiB slot) before a reboot
+const unsigned FLUSH_OPEN_STEPS = 4;           // per log: up to 8192 sectors (a 4 MiB slot) before a reboot
 const uint32_t VERIFY_SLOTS_PER_TICK = 16;      // image slot files resolved per tick (lazy check)
 const unsigned BEGIN_MAX_STEPS = PreallocTextLog::MAX_SLOTS + 1;
 const long FIND_ANY_DAY_DAYS = 2;               // storage_image_find(LONG_MIN): today, yesterday
@@ -54,12 +54,13 @@ const UBaseType_t TICK_TASK_PRIO = tskIDLE_PRIORITY + 1;
 
 // ---- RAM line queue -------------------------------------------------------------------------
 // Lines that cannot go into a text log right now: logged before the clock was set, before
-// storage_service_init(), while the mutex was busy, or while their day is not open yet. FIFO,
-// fed back by the tick task. Entries are contiguous: [u16 line_len][u8 kind_len][u8 flags]
-// [kind][line]; a kind_len of 0xFF (or fewer than 4 bytes left) marks the wrap to offset 0.
+// storage_service_init(), while the mutex was busy, while their day is not open yet, or while
+// both RAM blocks of their log are full. FIFO, fed back by the tick task. Entries are
+// contiguous: [u16 line_len][u8 kind_len][u8 flags][i64 time queued][kind][line]; a kind_len of
+// 0xFF (or fewer than QUEUE_HDR bytes left) marks the wrap to offset 0.
 const size_t QUEUE_BYTES = 8192;
 const size_t QUEUE_MAX_LINE = 1024;             // longer lines are cut (" [cut]")
-const size_t QUEUE_HDR = 4;
+const size_t QUEUE_HDR = 12;
 const uint8_t QUEUE_WRAP = 0xFF;
 const uint8_t QF_PRECLOCK = 1;
 const char CUT_MARK[] = " [cut]";
@@ -82,10 +83,13 @@ struct QueueEntry {
     const char *line = nullptr;
     size_t len = 0;
     uint8_t flags = 0;
+    time_t time = 0;    // when it was queued (meaningless with QF_PRECLOCK)
     size_t next = 0;    // head after this entry
 };
 
-bool queue_push(const char *kind, const char *line, size_t len, bool preclock)
+// queued_at: the clock when the line was logged; it chooses the line's day when it is fed back
+// (see line_time()).
+bool queue_push(const char *kind, const char *line, size_t len, bool preclock, time_t queued_at)
 {
     if (s_queue.disabled) {
         return false;
@@ -143,6 +147,8 @@ bool queue_push(const char *kind, const char *line, size_t len, bool preclock)
             p[1] = (uint8_t)(body >> 8);
             p[2] = (uint8_t)kl;
             p[3] = preclock ? QF_PRECLOCK : 0;
+            int64_t qt = (int64_t)queued_at;
+            memcpy(p + 4, &qt, sizeof(qt));
             memcpy(p + QUEUE_HDR, kind, kl);
             memcpy(p + QUEUE_HDR + kl, line, cut ? QUEUE_MAX_LINE : len);
             if (cut) {
@@ -180,6 +186,9 @@ bool queue_peek(QueueEntry &e)
     e.len = (size_t)p[0] | ((size_t)p[1] << 8);
     e.kind_len = p[2];
     e.flags = p[3];
+    int64_t qt;
+    memcpy(&qt, p + 4, sizeof(qt));
+    e.time = (time_t)qt;
     e.kind = reinterpret_cast<const char *>(p + QUEUE_HDR);
     e.line = e.kind + e.kind_len;
     e.next = head + QUEUE_HDR + e.kind_len + e.len;
@@ -216,24 +225,29 @@ void queue_discard()
     storage_big_free(b);
 }
 
-// ---- RTC mirror of the message log's RAM block (crash recovery, STORAGE_DESIGN.md) --------
-const uint32_t RTC_MAGIC = 0x41494C47;   // "AILG"
+// ---- RTC mirror of the message log's RAM text (crash recovery, STORAGE_DESIGN.md) ----------
+// Holds the newest STORAGE_BLOCK_SIZE bytes of it (the RAM text can be two blocks while a full
+// block waits for the tick task).
+const uint32_t RTC_MAGIC = 0x41494C32;   // "AIL2" (layout with flags; "AILG" copies are ignored)
+const uint32_t RTC_LINE_START = 1;       // data[0] starts a line
 struct RtcMirror {
     uint32_t magic;
     uint32_t len;
     int32_t day;
-    uint32_t pos_lo, pos_hi;
-    uint32_t crc;                        // over day, pos_lo, pos_hi, then data[0..len)
+    uint32_t pos_lo, pos_hi;             // byte position of data[0] in the day's slot
+    uint32_t flags;
+    uint32_t crc;                        // over day, pos_lo, pos_hi, flags, then data[0..len)
     uint8_t data[STORAGE_BLOCK_SIZE];
 };
 STORAGE_RTC_NOINIT RtcMirror s_rtc;
 
 uint32_t rtc_header_crc(const RtcMirror &m)
 {
-    uint8_t h[12];
+    uint8_t h[16];
     memcpy(h, &m.day, 4);
     memcpy(h + 4, &m.pos_lo, 4);
     memcpy(h + 8, &m.pos_hi, 4);
+    memcpy(h + 12, &m.flags, 4);
     return PreallocImageStore::crc32(h, sizeof(h));
 }
 
@@ -241,16 +255,30 @@ struct Recovered {
     uint8_t *data = nullptr;
     size_t len = 0, off = 0;
     long day = LONG_MIN;
+    uint64_t pos = 0;           // slot position of data[0] on that day
+    bool line_start = true;     // data[0] starts a line
+    bool checked = false;       // compared with the card (the part already there is skipped)
+    size_t skipped_card = 0;    // bytes already on the card
+    size_t skipped_head = 0;    // bytes of a line whose head was lost (dropped)
     bool header_done = false;
 };
 Recovered s_recovered;
+
+void recovered_free()
+{
+    storage_big_free(s_recovered.data);
+    s_recovered = Recovered();
+}
 
 // ---- writers --------------------------------------------------------------------------------
 class QueueStager : public PreallocTextLog::LineStager {
 public:
     const char *kind = nullptr;
     bool pending() override { return s_queue.pending.load() != 0; }
-    bool stage(const char *line, size_t len) override { return queue_push(kind, line, len, false); }
+    bool stage(time_t now, const char *line, size_t len) override
+    {
+        return queue_push(kind, line, len, false, now);
+    }
 };
 
 struct TextWriter {
@@ -281,7 +309,10 @@ std::atomic<bool> s_init_done{false};            // writers made (or none): queu
 std::atomic<bool> s_tick_running{false};
 std::atomic<uint32_t> s_lock_timeouts{0};
 std::atomic<uint32_t> s_deferred{0};             // appends that went to the queue (mutex busy)
+std::atomic<uint32_t> s_rtc_dropped{0};          // recovered RTC lines that could not be written
+std::atomic<bool> s_kick{false};                 // wake the tick task early (lines / a block wait)
 uint32_t s_reported_queue_dropped = 0;
+uint32_t s_reported_rtc_dropped = 0;
 time_t s_last_report = 0;
 // Fixed after init (only written before s_ready is set), so lookups need no lock.
 std::vector<TextWriter *> s_text;
@@ -561,9 +592,10 @@ void create_image_writers(void)
 
 // ---- RTC mirror -----------------------------------------------------------------------------
 
-// Make the RTC copy equal to the message log's RAM text that is not on the card yet. Called
-// with the mutex held after every change of that log (append, flush, tick). Mostly a short
-// copy of the new line; a full copy only when the unflushed start moved (block write, flush).
+// Make the RTC copy equal to the message log's RAM text that is not on the card yet (its newest
+// STORAGE_BLOCK_SIZE bytes). Called with the mutex held right after every change of that log
+// (append, block write, flush, tick). Mostly a short copy of the new line; a full copy only when
+// the unflushed start moved (block write, flush) or the text is longer than the copy.
 void rtc_sync(void)
 {
     if (!s_message) {
@@ -573,19 +605,26 @@ void rtc_sync(void)
     uint64_t pos = 0;
     const uint8_t *p = nullptr;
     size_t n = 0;
-    if (!s_message->log->unflushed(&day, &pos, &p, &n) || n == 0) {
+    bool line_start = true;
+    if (!s_message->log->unflushed(&day, &pos, &p, &n, &line_start) || n == 0) {
         if (s_rtc.magic != 0) {
             s_rtc.magic = 0;
         }
         return;
     }
-    if (n > sizeof(s_rtc.data)) {   // cannot happen (one block), but never overflow RTC memory
-        p += n - sizeof(s_rtc.data);
-        pos += n - sizeof(s_rtc.data);
+    if (n > sizeof(s_rtc.data)) {
+        // Two blocks while a full one waits for the tick task: keep the newest bytes. p[-1] is
+        // RAM text too (n bytes follow it).
+        size_t cut = n - sizeof(s_rtc.data);
+        p += cut;
+        pos += cut;
         n = sizeof(s_rtc.data);
+        line_start = p[-1] == '\n';
     }
+    const uint32_t flags = line_start ? RTC_LINE_START : 0;
     if (s_rtc.magic == RTC_MAGIC && s_rtc.day == (int32_t)day && s_rtc.pos_lo == (uint32_t)pos &&
-        s_rtc.pos_hi == (uint32_t)(pos >> 32) && n >= s_rtc.len && s_rtc.len <= sizeof(s_rtc.data)) {
+        s_rtc.pos_hi == (uint32_t)(pos >> 32) && s_rtc.flags == flags && n >= s_rtc.len &&
+        s_rtc.len <= sizeof(s_rtc.data)) {
         if (n == s_rtc.len) {
             return;
         }
@@ -601,20 +640,22 @@ void rtc_sync(void)
     s_rtc.day = (int32_t)day;
     s_rtc.pos_lo = (uint32_t)pos;
     s_rtc.pos_hi = (uint32_t)(pos >> 32);
+    s_rtc.flags = flags;
     memcpy(s_rtc.data, p, n);
     s_rtc.len = (uint32_t)n;
     s_rtc.crc = PreallocImageStore::crc32(s_rtc.data, n, rtc_header_crc(s_rtc));
     s_rtc.magic = RTC_MAGIC;
 }
 
-// At init: take a valid RTC copy left by the previous run (reset before the 60 s flush).
+// At init: take a valid RTC copy left by the previous run (reset before the 60 s flush). Only
+// with a message log to put it in; otherwise it is dropped.
 void rtc_take(void)
 {
     if (s_rtc.magic != RTC_MAGIC) {
         return;
     }
     s_rtc.magic = 0;
-    if (s_rtc.len == 0 || s_rtc.len > sizeof(s_rtc.data) ||
+    if (!s_message || s_rtc.len == 0 || s_rtc.len > sizeof(s_rtc.data) ||
         PreallocImageStore::crc32(s_rtc.data, s_rtc.len, rtc_header_crc(s_rtc)) != s_rtc.crc) {
         return;
     }
@@ -626,64 +667,158 @@ void rtc_take(void)
     s_recovered.len = s_rtc.len;
     s_recovered.off = 0;
     s_recovered.day = s_rtc.day;
+    s_recovered.pos = (uint64_t)s_rtc.pos_lo | ((uint64_t)s_rtc.pos_hi << 32);
+    s_recovered.line_start = (s_rtc.flags & RTC_LINE_START) != 0;
+    s_recovered.checked = false;
     s_recovered.header_done = false;
+}
+
+// Before the replay: skip what is already on the card (a reset between a block write or flush
+// and the RTC update), then a tail whose line head is gone. Mutex held.
+void recovered_check(void)
+{
+    Recovered &r = s_recovered;
+    r.checked = true;
+    // Compare with the day's text at the same position. read_day_chunk() stops after the last
+    // complete line on the card, so a match never ends inside a line the card has cut.
+    const size_t CMP = 512;
+    char *tmp = static_cast<char *>(storage_big_alloc(CMP));
+    size_t match = 0;
+    if (tmp) {
+        uint64_t off = r.pos;
+        bool eof = false;
+        bool same = true;
+        while (same && !eof && match < r.len) {
+            size_t got = 0;
+            uint64_t next = off;
+            size_t want = std::min(CMP, r.len - match);
+            if (!s_message->log->read_day_chunk(r.day, off, tmp, want, &got, &next, &eof)) {
+                break;   // another day in the slot, or a read error: replay everything
+            }
+            size_t k = 0;
+            while (k < got && match + k < r.len && (uint8_t)tmp[k] == r.data[match + k]) {
+                k++;
+            }
+            match += k;
+            same = k == got && got > 0;
+            off = next;
+        }
+        storage_big_free(tmp);
+    }
+    if (match > 0 && match < r.len && r.data[match - 1] != '\n') {
+        // Ended inside a line (a hole on the card?): take only whole lines as found.
+        while (match > 0 && r.data[match - 1] != '\n') {
+            match--;
+        }
+    }
+    r.skipped_card = match;
+    r.off = match;
+    // The slot header (sector 0) is not a log line: it is written when the day is opened.
+    const uint64_t header_end = STORAGE_SECTOR_SIZE;
+    if (r.pos + r.off < header_end) {
+        r.off = (size_t)std::min<uint64_t>(header_end - r.pos, r.len);   // ends with its '\n'
+    }
+    // A tail without its line head (a block write cut the line before the reset, or the copy
+    // kept only the newest bytes): drop it up to the next line.
+    bool at_start = r.off > 0 ? r.data[r.off - 1] == '\n' : r.line_start;
+    if (!at_start && r.off < r.len) {
+        const uint8_t *nl = static_cast<const uint8_t *>(memchr(r.data + r.off, '\n', r.len - r.off));
+        size_t end = nl ? (size_t)(nl - r.data) + 1 : r.len;
+        r.skipped_head = end - r.off;
+        r.off = end;
+    }
 }
 
 // ---- feeding lines back (tick task, flush_all) ---------------------------------------------
 
 enum Feed { FEED_DONE, FEED_WAIT, FEED_DROP };
 
-// One line into its log, opening its day (budgeted) when needed. Mutex held.
-Feed feed_line(TextWriter *w, time_t now, const char *line, size_t len, uint32_t budget)
+// Time that chooses a fed-back line's day: when it was queued, if that is a valid clock at most
+// MIDNIGHT_GRACE_SECONDS before now (so a line queued at 23:59:59 and fed back after midnight
+// still goes to its own day); otherwise now (the clock was stepped, or the line waited long).
+time_t line_time(time_t queued, time_t now)
 {
-    PreallocTextLog::AppendStatus st = w->log->append_now(now, line, len);
+    if (PreallocTextLog::clock_valid(queued) && queued <= now &&
+        (unsigned long long)(now - queued) <= PreallocTextLog::MIDNIGHT_GRACE_SECONDS) {
+        return queued;
+    }
+    return now;
+}
+
+// One line into its log, opening its day when needed: at most `opens` open steps (budget
+// sectors each) per mutex hold; FEED_WAIT when none is left or the day is still being opened.
+// Mutex held.
+Feed feed_line(TextWriter *w, time_t t, const char *line, size_t len, uint32_t budget, unsigned &opens)
+{
+    PreallocTextLog::AppendStatus st = w->log->append_now(t, line, len);
     if (st == PreallocTextLog::APPEND_NEED_OPEN) {
-        PreallocTextLog::OpenStatus os = w->log->open_step(now, budget);
+        if (opens == 0) {
+            return FEED_WAIT;
+        }
+        opens--;
+        PreallocTextLog::OpenStatus os = w->log->open_step(t, budget);
         if (os == PreallocTextLog::OPEN_BUSY) {
             return FEED_WAIT;
         }
         if (os == PreallocTextLog::OPEN_FAILED) {
             return FEED_DROP;
         }
-        st = w->log->append_now(now, line, len);
+        st = w->log->append_now(t, line, len);
     }
     if (w == s_message) {
-        rtc_sync();
+        rtc_sync();   // right after a block write too, so the RTC copy does not lag the card
     }
     return st == PreallocTextLog::APPEND_OK ? FEED_DONE : FEED_DROP;
 }
 
-// Recovered RTC lines first (they are older than anything of this run), then the queue.
-// Returns true while lines still wait (a day is being opened). Mutex held.
-bool drain(time_t now, uint32_t budget)
+// Recovered RTC lines first (they are older than anything of this run), then the queue, in
+// order. At most max_opens open steps of `budget` sectors (one mutex hold). Returns true while
+// lines still wait. Mutex held.
+bool drain(time_t now, uint32_t budget, unsigned max_opens)
 {
     if (!PreallocTextLog::clock_valid(now)) {
         return false;
     }
+    unsigned opens = max_opens;
     if (s_recovered.data && s_message) {
-        if (!s_recovered.header_done) {
-            std::string note = "[" + std::string(TAG) + "] " + std::to_string(s_recovered.len) +
+        if (!s_recovered.checked) {
+            recovered_check();
+        }
+        if (!s_recovered.header_done && s_recovered.off < s_recovered.len) {
+            std::string note = "[" + std::string(TAG) + "] " +
+                               std::to_string(s_recovered.len - s_recovered.off) +
                                " bytes of log lines of " + storage_day_format(s_recovered.day) +
-                               " were not on the card at the last reset; kept in RTC memory:";
-            Feed f = feed_line(s_message, now, note.data(), note.size(), budget);
+                               " were not on the card at the last reset; kept in RTC memory";
+            if (s_recovered.skipped_card) {
+                note += " (" + std::to_string(s_recovered.skipped_card) +
+                        " bytes of the copy were already on the card)";
+            }
+            if (s_recovered.skipped_head) {
+                note += " (" + std::to_string(s_recovered.skipped_head) +
+                        " bytes of a line whose start was lost are left out)";
+            }
+            note += ":";
+            Feed f = feed_line(s_message, now, note.data(), note.size(), budget, opens);
             if (f == FEED_WAIT) {
                 return true;
             }
-            s_recovered.header_done = true;
         }
+        s_recovered.header_done = true;
         while (s_recovered.off < s_recovered.len) {
             const char *p = reinterpret_cast<const char *>(s_recovered.data) + s_recovered.off;
             size_t left = s_recovered.len - s_recovered.off;
             const char *nl = static_cast<const char *>(memchr(p, '\n', left));
             size_t n = nl ? (size_t)(nl - p) : left;
-            Feed f = feed_line(s_message, now, p, n, budget);
+            Feed f = feed_line(s_message, now, p, n, budget, opens);
             if (f == FEED_WAIT) {
                 return true;
             }
+            if (f == FEED_DROP) {
+                s_rtc_dropped++;
+            }
             s_recovered.off += nl ? n + 1 : n;
         }
-        storage_big_free(s_recovered.data);
-        s_recovered.data = nullptr;
+        recovered_free();
     }
     QueueEntry e;
     while (queue_peek(e)) {
@@ -693,7 +828,8 @@ bool drain(time_t now, uint32_t budget)
             s_queue.dropped++;
             continue;
         }
-        Feed f = feed_line(w, now, e.line, e.len, budget);
+        time_t t = (e.flags & QF_PRECLOCK) ? now : line_time(e.time, now);
+        Feed f = feed_line(w, t, e.line, e.len, budget, opens);
         if (f == FEED_WAIT) {
             return true;
         }
@@ -733,6 +869,12 @@ void report_counters(time_t now)
                             " logged before the clock was set; queue " +
                             std::to_string(QUEUE_BYTES) + " bytes)");
         s_reported_queue_dropped = qd;
+    }
+    uint32_t rd = s_rtc_dropped.load();
+    if (rd != s_reported_rtc_dropped) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::to_string(rd - s_reported_rtc_dropped) +
+                            " line(s) recovered from RTC memory could not be written");
+        s_reported_rtc_dropped = rd;
     }
     for (ImageWriter *w : s_image) {
         uint32_t big = w->too_big.load(), failed = w->failed.load();
@@ -803,22 +945,34 @@ void tick_images(time_t now)
                 w->probe_wait = w->probe_backoff;
             }
         } else if (more) {
-            bool ok = st->probe_range(l, first, count);   // no mutex
+            // No mutex. A transient failure (card mutex timeout, I/O error, no memory) keeps the
+            // verified window and the same range is checked again next tick.
+            PreallocImageStore::ProbeResult r = st->probe_range_status(l, first, count);
+            bool dropped = false;
             {
                 Lock lock(LOCK_TICK_TICKS);
                 if (lock.ok()) {
-                    st->verify_done(l, first, count, ok);
+                    bool was_failed = st->layout_failed();
+                    st->verify_done(l, first, count, r);
+                    dropped = !was_failed && st->layout_failed();
                 }
             }
-            if (!ok) {
+            if (dropped) {
                 LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Image store " + w->kind +
                                     ": slot files are not in prep-tool order; each slot is resolved");
+            } else if (r == PreallocImageStore::PROBE_ERROR) {
+                ESP_LOGW(TAG, "image store %s: slot check from %u failed (card busy or I/O error), "
+                              "retried next tick", w->kind.c_str(), (unsigned)first);
             }
         }
     }
 }
 
-// One round of background work. Returns true when lines wait (tick again soon).
+// One round of background work. Returns true when lines wait (tick again soon). The mutex is
+// taken per step, each with a bounded amount of card work: the queue (at most one open step of
+// OPEN_CLEAR_BUDGET sectors, plus the few blocks its lines fill), then each log on its own
+// (a full block waiting from append(), the 60 s flush, at most preclear_sectors_per_tick
+// sectors of tomorrow's slot). Appends, image saves and readers get the mutex in between.
 bool tick_once(void)
 {
     if (!s_ready || !part_ok(STORAGE_PART_LOG)) {
@@ -832,11 +986,17 @@ bool tick_once(void)
             return true;
         }
         now = storage_now();   // after the lock
-        more = drain(now, OPEN_CLEAR_BUDGET);
-        for (TextWriter *w : s_text) {
-            w->log->tick(now);
+        more = drain(now, OPEN_CLEAR_BUDGET, 1);
+    }
+    for (TextWriter *w : s_text) {
+        Lock lock(LOCK_TICK_TICKS);
+        if (!lock.ok()) {
+            return true;
         }
-        rtc_sync();
+        w->log->tick(storage_now());
+        if (w == s_message) {
+            rtc_sync();   // right after its block write / flush, before any other log's writes
+        }
     }
     tick_images(now);
     if (PreallocTextLog::clock_valid(now)) {
@@ -848,8 +1008,16 @@ bool tick_once(void)
 void tick_task(void *)
 {
     bool more = false;
+    uint32_t waited = 0;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(more ? TICK_FAST_MS : TICK_PERIOD_MS));
+        // Wake every TICK_FAST_MS; run a round when lines wait, when an append asked for one
+        // (a full block or a queued line waits), or every TICK_PERIOD_MS.
+        vTaskDelay(pdMS_TO_TICKS(TICK_FAST_MS));
+        waited += TICK_FAST_MS;
+        if (!more && !s_kick.exchange(false) && waited < TICK_PERIOD_MS) {
+            continue;
+        }
+        waited = 0;
         more = tick_once();
     }
 }
@@ -922,6 +1090,17 @@ bool storage_service_init(void)
     }
     s_ready = ready;
     s_init_done = true;   // lines logged during init were queued and stay queued
+    if (ready && !s_tick_running) {
+        // No tick task: feed the queued lines now (if the clock is set; else the first append
+        // with a set clock does).
+        Lock lock(LOCK_IO_TICKS);
+        if (lock.ok()) {
+            time_t now = storage_now();
+            for (unsigned i = 0; i < 4 * (s_text.size() + 1) && drain(now, UINT32_MAX, 1); i++) {
+            }
+            rtc_sync();
+        }
+    }
 
     std::string kinds;
     for (TextWriter *w : s_text) {
@@ -967,8 +1146,9 @@ void storage_service_flush_all(void)
         return;
     }
     time_t now = storage_now();
-    // Feed queued lines first (a day still being opened gets a few larger steps).
-    for (unsigned i = 0; i < FLUSH_OPEN_STEPS && drain(now, FLUSH_CLEAR_BUDGET); i++) {
+    // Feed queued lines first (a day still being opened gets a few larger steps, per log).
+    const unsigned steps = FLUSH_OPEN_STEPS * (unsigned)(s_text.size() + 1);
+    for (unsigned i = 0; i < steps && drain(now, FLUSH_CLEAR_BUDGET, 1); i++) {
     }
     bool clean = true;
     for (TextWriter *w : s_text) {
@@ -992,36 +1172,55 @@ bool storage_text_append(const char *kind, const char *line, size_t len)
     if (!kind || !line || !part_ok(STORAGE_PART_LOG)) {
         return false;
     }
-    const bool clock_ok = PreallocTextLog::clock_valid(storage_now());
+    const time_t t_in = storage_now();
+    const bool clock_ok = PreallocTextLog::clock_valid(t_in);
     if (!s_init_done) {
         // Before storage_service_init(): keep the line (the card is mounted, its writers are
         // not made yet). Dropped by init if no writer can take it.
-        return queue_push(kind, line, len, !clock_ok);
+        return queue_push(kind, line, len, !clock_ok, t_in);
     }
     TextWriter *w = find_text(kind);
     if (!w) {
         return false;
     }
-    if (!s_tick_running) {
-        Lock lock(LOCK_IO_TICKS);
-        return lock.ok() && w->log->append(storage_now(), line, len);
-    }
     if (!clock_ok) {
-        return queue_push(kind, line, len, true);   // written with the first lines after sync
+        return queue_push(kind, line, len, true, t_in);   // written with the first lines after sync
+    }
+    if (!s_tick_running) {
+        // Fallback without the tick task: the logging task does the card work itself.
+        Lock lock(LOCK_IO_TICKS);
+        if (!lock.ok()) {
+            return queue_push(kind, line, len, false, t_in);   // fed in by the next append
+        }
+        time_t now = storage_now();
+        for (unsigned i = 0; i < 4 * (s_text.size() + 1) && drain(now, UINT32_MAX, 1); i++) {
+        }
+        bool ok = w->log->append(now, line, len);   // no stager: opens and writes itself
+        for (TextWriter *x : s_text) {
+            x->log->tick(now);   // the 60 s flush and tomorrow's pre-clear
+        }
+        rtc_sync();
+        return ok;
     }
     if (s_queue.pending.load() != 0) {
-        return queue_push(kind, line, len, false);  // keep the order behind queued lines
+        s_kick = true;
+        return queue_push(kind, line, len, false, t_in);  // keep the order behind queued lines
     }
     Lock lock(LOCK_APPEND_TICKS, true, false);
     if (!lock.ok()) {
         s_deferred++;
-        return queue_push(kind, line, len, false);
+        s_kick = true;
+        return queue_push(kind, line, len, false, t_in);
     }
-    // Deferred mode: RAM only, or one full block into the open day; lines that need a day
-    // opened go to the queue (the tick task opens it).
+    // Deferred mode: RAM only, never a card write (a full block waits in the log's second RAM
+    // block for the tick task); lines that need a day opened, or that find both RAM blocks
+    // full, go to the queue.
     bool ok = w->log->append(storage_now(), line, len);
     if (w == s_message) {
         rtc_sync();
+    }
+    if (s_queue.pending.load() != 0 || w->log->block_pending()) {
+        s_kick = true;   // the tick task writes the block / feeds the queue soon
     }
     return ok;
 }
@@ -1443,6 +1642,8 @@ void storage_service_stats_json(std::string &out)
     out += ',';
     json_kv_u64(out, "queue_dropped", s_queue.dropped.load() + s_queue.preclock_dropped.load());
     out += ',';
+    json_kv_u64(out, "rtc_dropped", s_rtc_dropped.load());
+    out += ',';
     json_kv_bool(out, "tick_task", s_tick_running.load());
     out += ',';
     json_kv_str(out, "log_manifest", s_log_manifest_state);
@@ -1566,14 +1767,34 @@ void storage_service_test_reset(void)
     s_lock_timeouts = 0;
     s_deferred = 0;
     s_reported_queue_dropped = 0;
+    s_reported_rtc_dropped = 0;
     s_last_report = 0;
     s_log_manifest_state = s_img_manifest_state = "not read";
     queue_discard();
     s_queue.disabled = false;
     s_queue.dropped = 0;
     s_queue.preclock_dropped = 0;
-    storage_big_free(s_recovered.data);
-    s_recovered = Recovered();
+    s_rtc_dropped = 0;
+    s_kick = false;
+    recovered_free();
     // s_rtc survives, as RTC memory does over a reset.
+}
+
+static RtcMirror s_rtc_saved;
+
+void storage_service_test_rtc_save(void)
+{
+    memcpy(&s_rtc_saved, &s_rtc, sizeof(s_rtc));
+}
+
+void storage_service_test_rtc_restore(void)
+{
+    memcpy(&s_rtc, &s_rtc_saved, sizeof(s_rtc));
+}
+
+bool storage_service_test_block_pending(const char *kind)
+{
+    TextWriter *w = find_text(kind);
+    return w && w->log->block_pending();
 }
 #endif

@@ -70,18 +70,25 @@ bool part_ok(storage_part_t part)
 }
 
 // A dying card makes every command run its full timeout while holding the mutex; without a
-// limit here the web server (FatFS readers) and the status page would wait behind it until
-// k_fail_limit errors latch s_card_failed. A take that times out fails the access with
-// ESP_ERR_TIMEOUT and is not counted as a card error (the card did not answer badly, it was
-// busy).
+// limit here the web server (FatFS readers of the web pages on partition 1) and the status page
+// would wait behind it until k_fail_limit errors latch s_card_failed. A take that times out
+// fails the access with ESP_ERR_TIMEOUT and is not counted as a card error (the card did not
+// answer badly, it was busy). Readers keep the short limit. Writers get a long one: a write
+// that fails only because the card was busy can leave a FatFS file half written (firmware
+// staging, the wlan.ini scrub on partition 2), and the raw writers would count it as an I/O
+// error. The long limit covers a few full sdmmc timeouts (about 10 s per write command on a
+// dying card) and still ends if a holder never comes back. FatFS reads on the writable
+// partitions 2 and 3 take the long limit too: FatFS reads FAT and directory sectors in the
+// middle of a write, and the diskio driver cannot tell those from a plain read.
 constexpr TickType_t k_lock_ticks = pdMS_TO_TICKS(1500);
+constexpr TickType_t k_write_lock_ticks = pdMS_TO_TICKS(30000);
 
-bool lock_card()
+bool lock_card(TickType_t ticks = k_lock_ticks)
 {
     if (!s_card_mutex) {
         return false;
     }
-    return xSemaphoreTake(s_card_mutex, k_lock_ticks) == pdTRUE;
+    return xSemaphoreTake(s_card_mutex, ticks) == pdTRUE;
 }
 
 void unlock_card()
@@ -114,13 +121,14 @@ void note_card_result(esp_err_t err)
     }
 }
 
-// Card access by absolute LBA. Caller has range-checked. Takes the card mutex.
-esp_err_t card_io(bool write, uint32_t abs_lba, void *buf, uint32_t count)
+// Card access by absolute LBA. Caller has range-checked. Takes the card mutex, waiting up to
+// k_write_lock_ticks when long_wait (writes), else k_lock_ticks.
+esp_err_t card_io(bool write, uint32_t abs_lba, void *buf, uint32_t count, bool long_wait)
 {
     if (!s_card || s_card_failed) {
         return ESP_ERR_INVALID_STATE;
     }
-    if (!lock_card()) {
+    if (!lock_card(long_wait ? k_write_lock_ticks : k_lock_ticks)) {
         return s_card_mutex ? ESP_ERR_TIMEOUT : ESP_ERR_INVALID_STATE;   // not counted
     }
     if (s_card_failed) {   // another task gave up while we waited for the mutex
@@ -194,7 +202,8 @@ DRESULT dio_read(BYTE pdrv, BYTE *buff, uint32_t sector, unsigned count)
         ESP_LOGE(TAG, "read out of range: drive %d lba %" PRIu32 " count %u", pdrv, sector, count);
         return RES_PARERR;
     }
-    esp_err_t err = card_io(false, p->info.first_lba + sector, buff, count);
+    // Partitions 2 and 3: this read may be part of a FatFS write (see k_write_lock_ticks).
+    esp_err_t err = card_io(false, p->info.first_lba + sector, buff, count, !p->read_only);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "card read failed (0x%x)", err);
         return RES_ERROR;
@@ -215,7 +224,7 @@ DRESULT dio_write(BYTE pdrv, const BYTE *buff, uint32_t sector, unsigned count)
         ESP_LOGE(TAG, "write out of range: drive %d lba %" PRIu32 " count %u", pdrv, sector, count);
         return RES_PARERR;
     }
-    esp_err_t err = card_io(true, p->info.first_lba + sector, const_cast<BYTE *>(buff), count);
+    esp_err_t err = card_io(true, p->info.first_lba + sector, const_cast<BYTE *>(buff), count, true);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "card write failed (0x%x)", err);
         return RES_ERROR;
@@ -348,7 +357,7 @@ esp_err_t parse_mbr()
     if (!mbr) {
         return ESP_ERR_NO_MEM;
     }
-    esp_err_t err = card_io(false, 0, mbr, 1);
+    esp_err_t err = card_io(false, 0, mbr, 1, false);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "reading the MBR failed (0x%x)", err);
         free(mbr);
@@ -645,7 +654,7 @@ esp_err_t sd_partitions_raw_read(storage_part_t part, uint32_t lba, void *buf, u
     if (!range_ok(p, lba, count)) {
         return ESP_ERR_INVALID_SIZE;
     }
-    return card_io(false, p.info.first_lba + lba, buf, count);
+    return card_io(false, p.info.first_lba + lba, buf, count, false);
 }
 
 esp_err_t sd_partitions_raw_write(storage_part_t part, uint32_t lba, const void *buf, uint32_t count)
@@ -660,7 +669,7 @@ esp_err_t sd_partitions_raw_write(storage_part_t part, uint32_t lba, const void 
     if (!range_ok(p, lba, count)) {
         return ESP_ERR_INVALID_SIZE;
     }
-    return card_io(true, p.info.first_lba + lba, const_cast<void *>(buf), count);
+    return card_io(true, p.info.first_lba + lba, const_cast<void *>(buf), count, true);
 }
 
 esp_err_t sd_partitions_file_extent(const char *vfs_path, storage_part_t *part,
@@ -704,7 +713,7 @@ esp_err_t sd_partitions_file_extent(const char *vfs_path, storage_part_t *part,
             }
             if (fp->clust != prev + 1) {
                 ESP_LOGE(TAG, "%s is fragmented; preallocated files must be contiguous", vfs_path);
-                ret = ESP_ERR_INVALID_STATE;
+                ret = ESP_ERR_NOT_SUPPORTED;
                 break;
             }
             prev = fp->clust;

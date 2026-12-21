@@ -195,6 +195,12 @@ Text append algorithm (PreallocTextLog, `prealloc_text.{h,cpp}`):
    one partial sector the previous flush left, with its existing bytes unchanged. This is the only
    repeated write. A line whose head reached the card in an earlier block before a write failure
    is ended with `#TRUNC\n` (unparseable, so it is never taken for a complete line).
+   Deferred mode (the device: a stager is set): `append()` never writes. A block that fills is
+   moved aside into a second RAM block and written by the tick task (`append_now()`, `tick()`,
+   `flush()`; a later write of the current block always writes it first, so blocks reach the
+   card in order); the next lines go on into the next block in RAM. Only when both RAM blocks
+   are full (the tick task has not caught up, or a write failed) are lines staged in the RAM line
+   queue. A failed write keeps the waiting block for the next try after the back-off.
 4. Day change: switch to the new slot. If it holds an older day (a reused slot), it must be
    cleared. `tick()` does this ahead of time: in the last 6 hours before local midnight it clears
    tomorrow's slot at most 128 sectors per call (both configurable), writing zero sectors from the
@@ -235,7 +241,7 @@ Thread-safety: one external mutex for each log, and the image store shares its i
 Each public call is also a try-lock on an atomic flag, so an overlapping call is refused (and an
 append counted as dropped) instead of interleaving.
 
-RAM: each text log's block, one scratch sector and a 16-sector read chunk (12.5 KiB) are in
+RAM: each text log's two blocks, one scratch sector and a 16-sector read chunk (16.5 KiB) are in
 PSRAM (`storage_alloc.h`; internal RAM only as a fallback). The card driver copies such buffers
 through its 4 KiB internal bounce buffer. The zero block used for clearing is `const` (flash).
 
@@ -254,9 +260,12 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
   check resolves 16 slot files per tick (5 s), starting at the ring position and wrapping, and
   widens the verified window. Slots outside it are resolved through FatFS without the storage
   mutex (an `f_open` in a 1000-entry directory and a FAT walk). A mismatch found by the full check
-  turns computed extents off until reboot (every save resolves its slot); a probe that fails is
-  retried after 1 min, doubling up to about 1 h; a failed image write drops the layout and it is
-  probed again (the card may have been swapped). The prep tool must keep this order; read_card.py
+  (a slot file missing, empty, fragmented or not at its computed place) turns computed extents off
+  until reboot (every save resolves its slot). A check that fails for a reason that may pass (the
+  card mutex timed out, an I/O error, no memory; `ExtentResolver::resolve_status()` tells them
+  apart) keeps the verified window and checks the same slots again next tick. A sample probe that
+  fails is retried after 1 min, doubling up to about 1 h; a failed image write drops the layout and
+  it is probed again (the card may have been swapped). The prep tool must keep this order; read_card.py
   and the tools' tests check it.
   The last sector written ends with a 20-byte trailer: `AIMG`, length (u32 LE), unix time (i64
   LE), CRC-32 of the JPEG (u32 LE); the bytes between the JPEG and the trailer are 0x00, and one
@@ -328,21 +337,33 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
 `storage_service.cpp` serialises every writer call with one recursive mutex, and keeps slow card
 work out of the tasks that log:
 
-- `storage_text_append()` waits at most ~30 ms for the mutex. It never scans slot headers,
-  resolves a file, opens a day or clears a slot: with the day open it copies the line into the RAM
-  block (and writes one full 4 KiB block when the block fills). Anything else goes to the RAM line
-  queue (8 KiB, PSRAM, lines cut at 1024 bytes): lines before `storage_service_init()`, before the
-  clock is set, while the mutex is busy, while earlier lines are queued (order), and lines whose
-  day is not open. A full queue drops and counts (`queue_dropped`); syslog and the RAM ring have
-  every line anyway. So the lwIP task (time-sync callback, 3 KB stack), httpd and MQTT never wait
-  behind card I/O.
-- The tick task (5 KiB stack, every 5 s, every 200 ms while lines wait; not created without a
-  usable card) feeds queued lines back in order. When a line needs its day opened it does that a
-  step at a time: the first-time header scan of every slot (clock-jump reference), re-checking
-  the open slot after an error, writing the previous day's block, finding the end of the text and,
-  for an expired slot, clearing at most 512 sectors per round. It also flushes blocks after 60 s,
-  pre-clears tomorrow's slot, recovers each image ring one index day per round and checks the
-  image slot layout. The mutex is taken per step and never across days or stores.
+- `storage_text_append()` waits at most ~30 ms for the mutex and never touches the card: no
+  header scan, resolve, open, clear or write. With the day open it copies the line into the RAM
+  block; a block that fills waits in the log's second RAM block for the tick task (see "Text
+  append algorithm", step 3), and the append asks the tick task to run early. Anything else goes
+  to the RAM line queue (8 KiB, PSRAM, lines cut at 1024 bytes): lines before
+  `storage_service_init()`, before the clock is set, while the mutex is busy, while earlier lines
+  are queued (order), lines whose day is not open, and lines that find both RAM blocks full. Each
+  queued line keeps the time it was logged; when it is fed back that time chooses its day, if it
+  is at most the midnight grace (120 s) before the time it is fed back (a line queued at 23:59:59
+  and fed back after midnight goes to its own day; after a clock step the feed time is used). A
+  full queue drops and counts (`queue_dropped`); syslog and the RAM ring have every line anyway.
+  So the lwIP task (time-sync callback, 3 KB stack), httpd and MQTT never wait behind card I/O.
+- The tick task (5 KiB stack; wakes every 200 ms and runs a round every 5 s, at once when an
+  append asks, and every 200 ms while lines wait; not created without a usable card) feeds queued
+  lines back in order. When a line needs its day opened it does that a step at a time: the
+  first-time header scan of every slot (clock-jump reference), re-checking the open slot after an
+  error, writing the previous day's block, finding the end of the text and, for an expired slot,
+  clearing at most 512 sectors per round. It also writes blocks that appends filled, flushes
+  blocks after 60 s, pre-clears tomorrow's slot, recovers each image ring one index day per round
+  and checks the image slot layout. The mutex is taken per step and never across days, logs or
+  stores: one hold feeds the queue with at most one open step (512 sectors of clearing, plus the
+  few blocks the fed lines fill), then each log gets its own hold (its waiting block, the 60 s
+  flush, at most 128 sectors of pre-clear). Appends, saves and readers get the mutex in between.
+- Without the tick task (it could not be created) the logging task does the card work itself:
+  each append first feeds the queue (lines from before init, before the clock was set, or while
+  the mutex was busy), then appends synchronously, runs each log's 60 s flush and pre-clear, and
+  updates the RTC copy. Init feeds the queue too when the clock is already set.
 - Image saves and the HTTP readers wait up to 2 s for the mutex (then fail and count
   `lock_timeouts`); stats wait 200 ms. A save reserves its slot under the mutex, resolves the slot
   file without it when the extent cannot be computed, and writes under it.
@@ -350,21 +371,32 @@ work out of the tasks that log:
   written, in order, to today's message log with the first lines after the time sync (followed
   by the "Start" block of `time_sntp.cpp`). With no card they are freed
   (`storage_service_discard_pending()`, called by ClassLogFile when the card is unusable).
-- The card mutex in `sd_partitions.cpp` (FatFS and raw I/O) is taken with a 1.5 s limit: a dying
-  card cannot stall httpd for the ~15 s it takes to latch "card failed"; such a timeout fails that
-  access with ESP_ERR_TIMEOUT and does not count as a card error.
+- The card mutex in `sd_partitions.cpp` (FatFS and raw I/O) is taken with a 1.5 s limit by
+  readers (raw reads, FatFS on the read-only partition 1, the card status): a dying card cannot
+  stall httpd for the ~15 s it takes to latch "card failed"; such a timeout fails that access with
+  ESP_ERR_TIMEOUT and does not count as a card error. Writers wait up to 30 s (raw writes, and
+  every FatFS access to partitions 2 and 3, whose reads may be part of a FatFS write: firmware
+  staging, the wlan.ini scrub), so a busy card does not fail a write partway.
 
 ### Crash recovery (RTC memory)
 
-The message log's RAM text that is not on the card yet (at most one 4 KiB block, normally under
-60 s of lines) is mirrored in RTC slow memory (`RTC_NOINIT`, 4,120 bytes of the ESP32's 8 KiB; the
-rest of the firmware uses 20 bytes there): day, slot position, length and a CRC-32 over them and
-the bytes. The copy is updated with each line (the new bytes and an incremental CRC; a full copy
-only when the unflushed start moves, i.e. after a block write or a flush) and cleared once
-everything is on the card, including by `storage_service_flush_all()` before planned reboots and
-OTA restarts. After a panic, watchdog or brownout reset the next boot takes a valid copy and,
-once the clock is set, writes a note line and the recovered lines into today's message log
-before anything else. A power cycle loses it (RTC memory does not survive that; the CRC rejects
+The message log's RAM text that is not on the card yet (normally under 60 s of lines; up to two
+4 KiB blocks while a full block waits for the tick task, of which the newest 4 KiB are kept) is
+mirrored in RTC slow memory (`RTC_NOINIT`, 4,124 bytes of the ESP32's 8 KiB; the rest of the
+firmware uses 20 bytes there): day, slot position, length, whether the copy starts at a line
+start, and a CRC-32 over them and the bytes. The copy is updated with each line (the new bytes
+and an incremental CRC; a full copy only when the unflushed start moves, i.e. after a block write
+or a flush), right after every write of the message log (in the tick task before any other log
+is ticked), and cleared once everything is on the card, including by
+`storage_service_flush_all()` before planned reboots and OTA restarts. After a panic, watchdog or
+brownout reset the next boot takes a valid copy and, once the clock is set, writes a note line
+and the recovered lines into today's message log before anything else. Before that it compares
+the copy with the card at the same day and position: lines already there (a reset between a
+block write and the RTC update) are skipped. A copy that does not start at a line start (a block
+write cut a line, so its head is on the card or was in a block written since) drops the bytes up
+to the first `\n` instead of writing a headless line; the note says how many. The slot header in
+a copy taken before the first write is not replayed. Lines that cannot be written are counted
+(`rtc_dropped`). Without a message log the copy is dropped at init. A power cycle loses it (RTC memory does not survive that; the CRC rejects
 what is left). Lines still in the RAM queue at a reset (e.g. before the clock was ever set) are
 not covered. Chosen over flushing on error lines: no extra card writes, and it also covers the
 watchdog / panic resets that log nothing.

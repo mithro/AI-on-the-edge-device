@@ -22,6 +22,9 @@ SdPartitionBlockDevice *sd_block_device(storage_part_t part);
 class SdExtentResolver : public ExtentResolver {
 public:
     bool resolve(const std::string &path, Extent &out) override;
+    // NONE: missing, empty, fragmented or beyond the partition end. ERROR: card busy (mutex
+    // timeout), I/O error, no memory or partition not mounted.
+    Status resolve_status(const std::string &path, Extent &out) override;
 };
 
 // Shared resolver instance.

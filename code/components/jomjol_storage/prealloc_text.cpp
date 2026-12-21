@@ -7,8 +7,11 @@
 // end when the VERIFY_SECTORS sectors after it are zero too) and readers skip them.
 //
 // Writes: the current block (block_size bytes, aligned to the slot) is held in RAM. A block is
-// written once when it fills. flush() writes only the sectors that changed since the previous
-// flush of the same block, so the only sector ever rewritten with new data is the one partial
+// written once when it fills. In deferred mode (a stager is set) append() never writes: a block
+// that fills is kept in a second RAM block until the tick task writes it (append_now(), tick(),
+// flush()), and the next lines go into the next block; only when both are full are lines
+// staged. flush() writes only the sectors that changed since the previous flush of the same
+// block, so the only sector ever rewritten with new data is the one partial
 // sector left by the previous flush (the bytes already there are written again unchanged).
 // Non-zero bytes are only ever overwritten in two cases: crash garbage after the last complete
 // line (found when a slot is reopened), and clearing a slot that holds an expired day. Clearing
@@ -233,8 +236,9 @@ struct PreallocTextLog::Impl {
     PreallocTextOptions opt;
     Extent *extents = nullptr;
     uint8_t *extent_ok = nullptr;
-    uint8_t *mem = nullptr;  // buf (one block), one scratch sector, the read chunk (PSRAM)
-    uint8_t *buf = nullptr;
+    uint8_t *mem = nullptr;  // ram (two blocks), one scratch sector, the read chunk (PSRAM)
+    uint8_t *ram = nullptr;  // RAM text: [full block if full_pending][current block]
+    uint8_t *buf = nullptr;  // the current block: ram, or ram + bs while full_pending
     uint8_t *sec = nullptr;  // scratch sector for header checks and end searches
     uint8_t *chunk = nullptr; // READ_CHUNK_SECTORS sectors: end searches and SectorReader
     PreallocTextLog::LineStager *stager = nullptr;   // deferred mode (see prealloc_text.h)
@@ -255,6 +259,13 @@ struct PreallocTextLog::Impl {
     bool pending_newline = false;
     uint64_t nl_end = 0;       // after the last '\n' before an unfinished line (pending_newline)
     uint32_t unflushed_lines = 0;
+    // Deferred mode: a full block that append() could not write (no card I/O in the logging
+    // task) waits in ram[0, bs) for the tick task; the current block is then ram + bs.
+    bool full_pending = false;
+    uint32_t full_block = 0;    // its block index (always block - 1)
+    uint32_t full_flushed = 0;  // its prefix already on the card
+    uint32_t full_lines = 0;    // lines that ended in it, not on the card yet
+    bool start_nl = true;       // the byte before ram[0] in the slot is '\n' (or ram[0] is byte 0)
     std::atomic<uint32_t> dropped{0};
     std::atomic<uint32_t> io_errors{0};
     std::atomic<bool> busy{false};
@@ -422,8 +433,9 @@ struct PreallocTextLog::Impl {
     // The open slot is gone (other file at that place, or another card): forget it.
     void lose_open()
     {
-        dropped += unflushed_lines;
+        dropped += unflushed_lines + full_lines;
         unflushed_lines = 0;
+        drop_full();
         open = false;
         dirty = false;
         pending_newline = false;
@@ -450,8 +462,10 @@ struct PreallocTextLog::Impl {
             io_failed();
             return false;
         }
+        // Before the first write the header is still in RAM (block 0, maybe moved aside).
+        uint32_t first_flushed = full_pending ? full_flushed : flushed;
         bool ok = memcmp(sec, hdr.data(), hdr.size()) == 0 ||
-                  (block == 0 && flushed == 0 && all_zero(sec, SECTOR));
+                  (ram_start() == 0 && first_flushed == 0 && all_zero(sec, SECTOR));
         if (!ok) {
             lose_open();
             return false;
@@ -481,20 +495,87 @@ struct PreallocTextLog::Impl {
         return g < blen(b) ? (uint32_t)g : blen(b);
     }
 
+    // Forget a full block waiting for the tick task (RAM back to one block at ram).
+    void drop_full()
+    {
+        full_pending = false;
+        full_lines = 0;
+        buf = ram;
+    }
+
+    // First slot byte held in RAM (the full block's start while one waits).
+    uint64_t ram_start() const
+    {
+        return (uint64_t)(full_pending ? full_block : block) * bs;
+    }
+
     void update_dirty(time_t now)
     {
         uint32_t end = fill > dirty_to ? fill : dirty_to;
-        bool d = end > flushed;
+        bool d = end > flushed || full_pending;
         if (d && !dirty) {
             dirty_since = now;
         }
         dirty = d;
     }
 
-    // Write the sectors of the current block that changed since its last write. force: ignore
-    // the retry back-off (explicit flush, destructor).
+    // Write the full block that waits for the tick task (if any), then make the current block
+    // the first one in RAM again. force: ignore the retry back-off.
+    bool write_full(bool force)
+    {
+        if (!full_pending) {
+            return true;
+        }
+        if (!force && io_blocked()) {
+            return false;
+        }
+        if (!revalidate() || !full_pending) {
+            return false;   // (lose_open() dropped it)
+        }
+        uint32_t s0 = full_flushed / SECTOR;
+        if (spb > s0 && !ext.dev->write(ext.first_lba + full_block * spb + s0, ram + s0 * SECTOR, spb - s0)) {
+            io_failed();
+            return false;
+        }
+        start_nl = ram[bs - 1] == '\n';
+        memmove(ram, ram + bs, bs);
+        memset(ram + bs, 0, bs);
+        full_pending = false;
+        full_lines = 0;
+        buf = ram;
+        update_dirty(cur_now);
+        return true;
+    }
+
+    // Move a full current block aside without writing it (deferred append(): no card I/O in
+    // the logging task). Only when no other block waits and the slot has a next block.
+    bool can_swap() const
+    {
+        return !full_pending && fill == bs && blen(block) == bs && (uint64_t)(block + 1) * bs < capacity;
+    }
+
+    void swap_full()
+    {
+        full_pending = true;
+        full_block = block;
+        full_flushed = flushed;
+        full_lines = unflushed_lines;
+        unflushed_lines = 0;
+        block++;
+        buf = ram + bs;
+        memset(buf, 0, bs);
+        fill = 0;
+        flushed = 0;
+        dirty_to = garbage_in_block(block);
+    }
+
+    // Write the sectors of the current block that changed since its last write (a full block
+    // waiting in RAM first). force: ignore the retry back-off (explicit flush, destructor).
     bool flush_block(bool force)
     {
+        if (!write_full(force)) {
+            return false;
+        }
         uint32_t end = fill > dirty_to ? fill : dirty_to;
         if (end <= flushed) {
             dirty = false;
@@ -528,6 +609,7 @@ struct PreallocTextLog::Impl {
             return false;
         }
         if ((uint64_t)(block + 1) * bs < capacity) {
+            start_nl = fill > 0 && buf[fill - 1] == '\n';
             block++;
             fill = 0;
             flushed = 0;
@@ -537,13 +619,19 @@ struct PreallocTextLog::Impl {
         return true;
     }
 
-    bool put(char c)
+    // io false: no card I/O (deferred append()); a full block is only moved aside.
+    bool put(char c, bool io)
     {
         if (!open) {
             return false;
         }
         if (fill >= blen(block)) {
-            if (!advance() || !open || fill >= blen(block)) {
+            if (!io) {
+                if (!can_swap()) {
+                    return false;
+                }
+                swap_full();
+            } else if (!advance() || !open || fill >= blen(block)) {
                 return false;
             }
         }
@@ -553,6 +641,18 @@ struct PreallocTextLog::Impl {
 
     void rollback(uint32_t start_block, uint32_t start_fill, time_t now)
     {
+        if (full_pending && start_block == full_block && block == full_block + 1) {
+            // The block was moved aside during this line (no I/O): move it back.
+            block = full_block;
+            flushed = full_flushed;
+            unflushed_lines = full_lines;
+            drop_full();
+            memset(ram + bs, 0, bs);
+            dirty_to = garbage_in_block(block);
+            if (dirty_to <= flushed) {
+                dirty_to = 0;
+            }
+        }
         if (block == start_block) {
             memset(buf + start_fill, 0, bs - start_fill);
             fill = start_fill;
@@ -649,6 +749,9 @@ struct PreallocTextLog::Impl {
             pending_newline = true;
         }
         block = (uint32_t)((pos >= capacity ? capacity - 1 : pos) / bs);
+        drop_full();
+        // Only used while nothing of this block is in RAM before pos (fill == 0).
+        start_nl = !pending_newline;
         if (!read_block(block)) {
             return false;
         }
@@ -697,6 +800,8 @@ struct PreallocTextLog::Impl {
 
     void start_empty()
     {
+        drop_full();
+        start_nl = true;
         memset(buf, 0, bs);
         memcpy(buf, hdr.data(), hdr.size());
         block = 0;
@@ -714,8 +819,9 @@ struct PreallocTextLog::Impl {
     void close_open()
     {
         if (open && dirty && !flush_block(false)) {
-            dropped += unflushed_lines;
+            dropped += unflushed_lines + full_lines;
         }
+        drop_full();
         open = false;
         dirty = false;
         pending_newline = false;
@@ -921,11 +1027,13 @@ struct PreallocTextLog::Impl {
                 }
             }
         }
-        return write_line(now, line, n);
+        return write_line(now, line, n, true) == PreallocTextLog::APPEND_OK;
     }
 
-    // Deferred mode: no scan, resolve, open or clear here (see prealloc_text.h).
-    PreallocTextLog::AppendStatus append_now(time_t now, const char *line, size_t n)
+    // Deferred mode: no scan, resolve, open or clear here (see prealloc_text.h). io false
+    // (append() from the logging task): no card I/O at all; APPEND_NEED_OPEN then also means
+    // "both RAM blocks are full" (the tick task must write first).
+    PreallocTextLog::AppendStatus append_now(time_t now, const char *line, size_t n, bool io)
     {
         cur_now = now;
         long d = PreallocTextLog::day_number(now);
@@ -943,7 +1051,7 @@ struct PreallocTextLog::Impl {
                 return PreallocTextLog::APPEND_NEED_OPEN;
             }
         }
-        return write_line(now, line, n) ? PreallocTextLog::APPEND_OK : PreallocTextLog::APPEND_DROPPED;
+        return write_line(now, line, n, io);
     }
 
     PreallocTextLog::OpenStatus open_step(time_t now, uint32_t budget)
@@ -978,7 +1086,9 @@ struct PreallocTextLog::Impl {
         return open_day_step(target, budget ? budget : 1);
     }
 
-    bool write_line(time_t now, const char *line, size_t n)
+    // io false: RAM only (see append_now()); APPEND_NEED_OPEN when the line does not fit the
+    // RAM that is free without writing.
+    PreallocTextLog::AppendStatus write_line(time_t now, const char *line, size_t n, bool io)
     {
         if (n > 0 && line[n - 1] == '\n') {
             n--;
@@ -987,34 +1097,47 @@ struct PreallocTextLog::Impl {
         uint64_t need = (uint64_t)n + 1 + (pending_newline ? sizeof(TRUNC_MARK) - 1 : 0);
         if (pos + need > capacity) {
             dropped++;
-            return false;
+            return PreallocTextLog::APPEND_DROPPED;
+        }
+        if (!io) {
+            uint64_t room = blen(block) - fill;
+            if (!full_pending && blen(block) == bs && (uint64_t)(block + 1) * bs < capacity) {
+                room += blen(block + 1);   // the current block can be moved aside once
+            }
+            if (need > room) {
+                return PreallocTextLog::APPEND_NEED_OPEN;   // the tick task writes first
+            }
         }
         const uint32_t start_block = block, start_fill = fill;
         bool ok = true;
         for (const char *p = TRUNC_MARK; ok && pending_newline && *p; p++) {
-            ok = put(*p);   // ends the unfinished line found at resume
+            ok = put(*p, io);   // ends the unfinished line found at resume
         }
         for (size_t i = 0; ok && i < n; i++) {
             char c = line[i];
-            ok = put((c == '\0' || c == '\n') ? ' ' : c);
+            ok = put((c == '\0' || c == '\n') ? ' ' : c, io);
         }
         if (ok) {
-            ok = put('\n');
+            ok = put('\n', io);
         }
         if (!ok) {
             if (open) {
                 rollback(start_block, start_fill, now);
             }
             dropped++;
-            return false;
+            return PreallocTextLog::APPEND_DROPPED;
         }
         pending_newline = false;
         unflushed_lines++;
         update_dirty(now);
         if (fill == blen(block) && dirty) {
-            advance();   // write a full block at once; on failure it stays in RAM and dirty
+            if (io) {
+                advance();   // write a full block at once; on failure it stays in RAM and dirty
+            } else if (can_swap()) {
+                swap_full();   // the tick task writes it
+            }
         }
-        return true;
+        return PreallocTextLog::APPEND_OK;
     }
 
     // Clear tomorrow's slot a bounded number of sectors per call, close to midnight.
@@ -1163,14 +1286,14 @@ struct PreallocTextLog::Impl {
             return false;
         }
         uint8_t *out = (uint8_t *)outc;
-        uint64_t card_end = live ? (uint64_t)block * bs : end;
+        uint64_t card_end = live ? ram_start() : end;
         uint64_t pos = offset;
         size_t n = 0;
         while (n < out_max && pos < end) {
             if (pos >= card_end) {
                 uint64_t avail = end - pos;
                 size_t take = avail < out_max - n ? (size_t)avail : out_max - n;
-                n += copy_skip_nul(out + n, buf + (pos - card_end), take);
+                n += copy_skip_nul(out + n, ram + (pos - card_end), take);
                 pos += take;
                 continue;
             }
@@ -1225,9 +1348,9 @@ struct PreallocTextLog::Impl {
         rd.data = chunk;
         rd.cap = READ_CHUNK_SECTORS;
         if (live) {
-            rd.ram = buf;
-            rd.ram_start = (uint64_t)block * bs;
-            rd.ram_len = fill;
+            rd.ram = ram;
+            rd.ram_start = ram_start();
+            rd.ram_len = (uint64_t)block * bs + fill - rd.ram_start;
         }
         // Step back over an unfinished line to just after the last '\n'.
         uint64_t p = end;
@@ -1305,16 +1428,17 @@ PreallocTextLog::PreallocTextLog(ExtentResolver *resolver, const std::string &di
     if (n) {
         m.extents = new (std::nothrow) Extent[n];
         m.extent_ok = new (std::nothrow) uint8_t[n];
-        m.mem = static_cast<uint8_t *>(storage_big_alloc(m.bs + (1 + READ_CHUNK_SECTORS) * SECTOR));
+        m.mem = static_cast<uint8_t *>(storage_big_alloc(2 * m.bs + (1 + READ_CHUNK_SECTORS) * SECTOR));
         if (!m.extents || !m.extent_ok || !m.mem) {
             n = 0;
         }
     }
     if (n) {
         memset(m.extent_ok, 0, n);
-        memset(m.mem, 0, m.bs + (1 + READ_CHUNK_SECTORS) * SECTOR);
-        m.buf = m.mem;
-        m.sec = m.mem + m.bs;
+        memset(m.mem, 0, 2 * m.bs + (1 + READ_CHUNK_SECTORS) * SECTOR);
+        m.ram = m.mem;
+        m.buf = m.ram;
+        m.sec = m.mem + 2 * m.bs;
         m.chunk = m.sec + SECTOR;
     }
     m.slot_count = n;
@@ -1328,7 +1452,7 @@ PreallocTextLog::~PreallocTextLog()
     Impl &m = *impl_;
     {
         BusyGuard guard(m.busy);
-        if (guard.ok && m.open && m.dirty) {
+        if (guard.ok && m.open && (m.dirty || m.full_pending)) {
             m.flush_block(true);
         }
     }
@@ -1368,14 +1492,15 @@ bool PreallocTextLog::append(time_t now, const char *line, size_t len)
     if (!m.stager) {
         return m.append(now, line, len);
     }
-    // Deferred mode: keep the order of staged lines, and leave all slow work to open_step().
+    // Deferred mode: keep the order of staged lines, and leave all card I/O to the tick task
+    // (open_step(), append_now(), tick()): RAM only here.
     if (!m.stager->pending()) {
-        AppendStatus st = m.append_now(now, line, len);
+        AppendStatus st = m.append_now(now, line, len, false);
         if (st != APPEND_NEED_OPEN) {
             return st == APPEND_OK;
         }
     }
-    if (m.slot_count == 0 || !m.stager->stage(line, len)) {
+    if (m.slot_count == 0 || !m.stager->stage(now, line, len)) {
         m.dropped++;
         return false;
     }
@@ -1403,7 +1528,7 @@ PreallocTextLog::AppendStatus PreallocTextLog::append_now(time_t now, const char
         impl_->dropped++;
         return APPEND_DROPPED;
     }
-    return impl_->append_now(now, line, len);
+    return impl_->append_now(now, line, len, true);
 }
 
 PreallocTextLog::OpenStatus PreallocTextLog::open_step(time_t now, uint32_t clear_budget)
@@ -1418,31 +1543,43 @@ PreallocTextLog::OpenStatus PreallocTextLog::open_step(time_t now, uint32_t clea
     return impl_->open_step(now, clear_budget);
 }
 
-bool PreallocTextLog::unflushed(long *day, uint64_t *pos, const uint8_t **data, size_t *len) const
+bool PreallocTextLog::unflushed(long *day, uint64_t *pos, const uint8_t **data, size_t *len,
+                                bool *line_start) const
 {
     if (!impl_ || !impl_->open || !impl_->buf) {
         return false;
     }
     const Impl &m = *impl_;
-    uint32_t from = m.flushed < m.fill ? m.flushed : m.fill;
+    // Offset in ram of the first byte not on the card. RAM is contiguous: a full block waiting
+    // for the tick task is ram[0, bs), the current block follows it.
+    uint32_t from = m.full_pending ? m.full_flushed : (m.flushed < m.fill ? m.flushed : m.fill);
+    uint32_t end = (uint32_t)((uint64_t)m.block * m.bs + m.fill - m.ram_start());
     if (day) {
         *day = m.day;
     }
     if (pos) {
-        *pos = (uint64_t)m.block * m.bs + from;
+        *pos = m.ram_start() + from;
     }
     if (data) {
-        *data = m.buf + from;
+        *data = m.ram + from;
     }
     if (len) {
-        *len = m.fill - from;
+        *len = end - from;
+    }
+    if (line_start) {
+        *line_start = from > 0 ? m.ram[from - 1] == '\n' : m.start_nl;
     }
     return true;
 }
 
 bool PreallocTextLog::dirty() const
 {
-    return impl_ && impl_->open && impl_->dirty;
+    return impl_ && impl_->open && (impl_->dirty || impl_->full_pending);
+}
+
+bool PreallocTextLog::block_pending() const
+{
+    return impl_ && impl_->open && impl_->full_pending;
 }
 
 bool PreallocTextLog::flush()
@@ -1471,6 +1608,9 @@ void PreallocTextLog::tick(time_t now)
         return;
     }
     m.cur_now = now;
+    if (m.open && m.full_pending) {
+        m.write_full(false);   // a block deferred append() filled: write it now
+    }
     if (m.open && m.dirty &&
         (now < m.dirty_since || (unsigned long long)(now - m.dirty_since) >= m.flush_seconds)) {
         m.flush_block(false);
@@ -1688,6 +1828,7 @@ void PreallocTextLog::reset()
     m.open = false;
     m.dirty = false;
     m.pending_newline = false;
+    m.drop_full();
     m.fill = m.flushed = m.dirty_to = 0;
     m.garbage_end = 0;
     m.unflushed_lines = 0;

@@ -450,19 +450,24 @@ bool PreallocImageStore::probe_layout(Layout &out) const
     return true;
 }
 
-bool PreallocImageStore::probe_range(const Layout &l, uint32_t first, uint32_t count) const
+PreallocImageStore::ProbeResult PreallocImageStore::probe_range_status(const Layout &l, uint32_t first,
+                                                                       uint32_t count) const
 {
-    if (slot_count_ == 0) {
-        return false;
+    if (slot_count_ == 0 || !resolver_) {
+        return PROBE_MISMATCH;
     }
     for (uint32_t i = 0; i < count; i++) {
         uint32_t s = (uint32_t)(((uint64_t)first + i) % slot_count_);
         Extent e;
-        if (!resolve_slot(s, e) || !layout_matches(l, s, e)) {
-            return false;
+        ExtentResolver::Status st = resolver_->resolve_status(slot_path(s), e);
+        if (st == ExtentResolver::RESOLVE_ERROR) {
+            return PROBE_ERROR;   // card busy or I/O error: says nothing about the layout
+        }
+        if (st != ExtentResolver::RESOLVE_OK || !e.dev || !layout_matches(l, s, e)) {
+            return PROBE_MISMATCH;
         }
     }
-    return true;
+    return PROBE_MATCH;
 }
 
 void PreallocImageStore::set_layout(const Layout &l)
@@ -487,14 +492,17 @@ bool PreallocImageStore::verify_range(Layout &l, uint32_t &first, uint32_t &coun
     return true;
 }
 
-void PreallocImageStore::verify_done(const Layout &l, uint32_t first, uint32_t count, bool ok)
+void PreallocImageStore::verify_done(const Layout &l, uint32_t first, uint32_t count, ProbeResult r)
 {
     if (!layout_known_ || l.dev != layout_.dev || l.first_lba != layout_.first_lba ||
         l.stride != layout_.stride ||
         first != (uint32_t)(((uint64_t)verify_from_ + verified_) % slot_count_)) {
         return;   // the layout was dropped or set again meanwhile
     }
-    if (!ok) {
+    if (r == PROBE_ERROR) {
+        return;   // nothing learnt: the window stays, verify_range() offers the range again
+    }
+    if (r != PROBE_MATCH) {
         layout_known_ = false;
         layout_failed_ = true;   // not laid out as the prep tool does: resolve every slot
         return;
