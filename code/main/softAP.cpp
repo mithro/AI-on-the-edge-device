@@ -30,6 +30,7 @@
 #include "statusled.h"
 #include "server_ota.h"
 #include "basic_auth.h"
+#include "storage_paths.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
@@ -369,7 +370,7 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     MakeDir("/sdcard/config");
     MakeDir("/sdcard/firmware");
     // html and demo are on the read-only card partition 1 now (STORAGE_HTML_DIR); not created here.
-    MakeDir("/sdcard/img_tmp");
+    MakeDir(STORAGE_IMG_TMP_DIR);   // setup work files: card partition 3
     MakeDir("/sdcard/log");
     printf("Nach Start des Post Handlers\n");
 

@@ -275,7 +275,9 @@ extern "C" void app_main(void)
     // ********************************************
     if (sd_partitions_is_mounted(STORAGE_PART_LOG)) {
         MakeDir(STORAGE_LOG_MOUNT "/firmware");  // partition 2: mandatory for OTA firmware update (upload staging)
-        MakeDir(STORAGE_LOG_MOUNT "/img_tmp");   // partition 2: mandatory for setting up alignment marks
+    }
+    if (sd_partitions_is_mounted(STORAGE_PART_IMG)) {
+        MakeDir(STORAGE_IMG_TMP_DIR);            // partition 3: work files of the setup pages (alignment marks)
     }
     if (settings_fs_mounted()) {
         MakeDir(STORAGE_SETTINGS_MOUNT "/certs"); // settings LittleFS (flash): mandatory for mqtt certificates

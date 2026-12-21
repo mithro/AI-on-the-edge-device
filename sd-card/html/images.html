@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en" xml:lang="en">
+    <head>
+        <title>Saved Images</title>
+        <meta charset="UTF-8" />
+        <style>
+            body {margin: 4px; font-family: Arial, Helvetica, sans-serif;}
+            h2 {font-size: 1.5em; margin: 0.2em 0;}
+            .controls {margin: 6px 0;}
+            .controls * {margin-right: 6px;}
+            .button {padding: 5px 10px;}
+            #status {font-size: small; color: #555; margin: 4px 0;}
+            .grid {display: flex; flex-wrap: wrap; gap: 6px;}
+            .item {border: 1px solid #ccc; padding: 3px; text-align: center; font-size: x-small; max-width: 220px;}
+            .item img {display: block; max-width: 210px; max-height: 160px; margin: auto;}
+            .item .name {word-break: break-all;}
+        </style>
+        <script type="text/javascript" src="common.js?v=$COMMIT_HASH"></script>
+    </head>
+    <body>
+        <h2>Saved Images</h2>
+        <!-- Images of each round are kept in rings of preallocated slots on the card's image
+             partition; the oldest is overwritten when a ring is full. Data comes from
+             /api/v1/images (index of one day) and /api/v1/image (one JPEG). -->
+        <div class="controls">
+            <label>Kind
+                <select id="kind">
+                    <option value="roi">ROI (digit / analog)</option>
+                    <option value="raw">Raw (source)</option>
+                </select>
+            </label>
+            <label>Day <input type="date" id="day"></label>
+            <label>Per page
+                <select id="limit">
+                    <option>24</option><option selected>48</option><option>96</option>
+                </select>
+            </label>
+            <button class="button" onclick="load(0)">Show</button>
+            <button class="button" id="prev" onclick="load(offset - limit())" disabled>Previous</button>
+            <button class="button" id="next" onclick="load(offset + limit())" disabled>Next</button>
+        </div>
+        <div id="status"></div>
+        <div class="grid" id="grid"></div>
+
+        <script>
+            var offset = 0;
+
+            function limit() {
+                return parseInt(document.getElementById("limit").value, 10);
+            }
+
+            function pad(n) {
+                return (n < 10 ? "0" : "") + n;
+            }
+
+            function setStatus(text) {
+                document.getElementById("status").textContent = text;
+            }
+
+            function load(newOffset) {
+                if (newOffset < 0) {
+                    newOffset = 0;
+                }
+                var kind = document.getElementById("kind").value;
+                var day = document.getElementById("day").value;
+                var url = getDomainname() + "/api/v1/images?kind=" + encodeURIComponent(kind) +
+                          "&offset=" + newOffset + "&limit=" + limit();
+                if (day != "") {
+                    url += "&day=" + encodeURIComponent(day);
+                }
+                setStatus("Loading...");
+                fetch(url).then(function (r) {
+                    if (!r.ok) {
+                        return r.text().then(function (t) { throw new Error(r.status + ": " + t); });
+                    }
+                    return r.json();
+                }).then(function (data) {
+                    offset = data.offset;
+                    show(data, kind);
+                }).catch(function (e) {
+                    document.getElementById("grid").replaceChildren();
+                    document.getElementById("prev").disabled = true;
+                    document.getElementById("next").disabled = true;
+                    setStatus("Cannot list images: " + e.message);
+                });
+            }
+
+            function show(data, kind) {
+                var grid = document.getElementById("grid");
+                grid.replaceChildren();
+                data.images.forEach(function (im) {
+                    var div = document.createElement("div");
+                    div.className = "item";
+                    var a = document.createElement("a");
+                    var src = getDomainname() + "/api/v1/image?kind=" + encodeURIComponent(im.kind) +
+                              "&slot=" + im.slot + "&day=" + encodeURIComponent(data.day);
+                    a.href = src;
+                    a.target = "_blank";
+                    var img = document.createElement("img");
+                    img.loading = "lazy";
+                    img.alt = im.name;
+                    img.src = src;
+                    img.onerror = function () { img.alt = "(overwritten)"; };
+                    a.appendChild(img);
+                    div.appendChild(a);
+                    var name = document.createElement("div");
+                    name.className = "name";
+                    name.textContent = im.name;
+                    div.appendChild(name);
+                    var meta = document.createElement("div");
+                    meta.textContent = im.local + " - slot " + im.slot + " - " + im.length + " bytes";
+                    div.appendChild(meta);
+                    grid.appendChild(div);
+                });
+                var last = data.offset + data.images.length;
+                setStatus(data.day + ": " + (data.images.length ? (data.offset + 1) + "-" + last : "none") +
+                          " of " + data.total + " images" + (data.complete ? "" : " (index read stopped early)"));
+                document.getElementById("prev").disabled = data.offset <= 0;
+                document.getElementById("next").disabled = !data.more;
+            }
+
+            var now = new Date();
+            document.getElementById("day").value = now.getFullYear() + "-" + pad(now.getMonth() + 1) + "-" + pad(now.getDate());
+            load(0);
+        </script>
+    </body>
+</html>

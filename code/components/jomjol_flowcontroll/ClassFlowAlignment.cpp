@@ -8,6 +8,8 @@
 
 #include "ClassLogFile.h"
 #include "psram.h"
+#include "img_tmp.h"
+#include "storage_paths.h"
 #include "../../include/defines.h"
 
 static const char *TAG = "ALIGN";
@@ -21,7 +23,7 @@ void ClassFlowAlignment::SetInitialParameter(void)
     use_antialiasing = false;
     initialflip = false;
     SaveAllFiles = false;
-    namerawimage = "/sdcard/img_tmp/raw.jpg";
+    namerawimage = STORAGE_IMG_TMP_DIR "/raw.jpg";
     FileStoreRefAlignment = "/sdcard/config/align.txt";
     ListFlowControll = NULL;
     AlignAndCutImage = NULL;
@@ -225,7 +227,7 @@ bool ClassFlowAlignment::doFlow(string time)
         }
 
         if (SaveAllFiles) {
-            AlignAndCutImage->SaveToFile(FormatFileName("/sdcard/img_tmp/rot.jpg"));
+            AlignAndCutImage->SaveToFile(FormatFileName(storage_img_tmp_path("rot.jpg")));
         }
     }
 
@@ -250,8 +252,8 @@ bool ClassFlowAlignment::doFlow(string time)
 #endif
 
     if (SaveAllFiles) {
-        AlignAndCutImage->SaveToFile(FormatFileName("/sdcard/img_tmp/alg.jpg"));
-        ImageTMP->SaveToFile(FormatFileName("/sdcard/img_tmp/alg_roi.jpg"));
+        AlignAndCutImage->SaveToFile(FormatFileName(storage_img_tmp_path("alg.jpg")));
+        ImageTMP->SaveToFile(FormatFileName(storage_img_tmp_path("alg_roi.jpg")));
     }
 
     // must be deleted to have memory space for loading tflite

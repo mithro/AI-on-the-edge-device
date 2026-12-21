@@ -2,6 +2,7 @@
 #include "syslog.h"
 
 #include <string>
+#include <cstring>
 
 #include "server_help.h"
 #include "ClassLogFile.h"
@@ -29,6 +30,7 @@
 #include "storage_paths.h"
 #include "storage_service.h"
 #include "server_log_api.h"
+#include "server_images.h"   // int-B: /api/v1/images, /api/v1/image
 
 httpd_handle_t server = NULL;   
 std::string starttime = "";
@@ -330,9 +332,14 @@ esp_err_t img_tmp_handler(httpd_req_t *req)
 
     const char *filename = get_path_from_uri(filepath, base_path,
                                              req->uri  + sizeof("/img_tmp/") - 1, sizeof(filepath));    
+    if (!filename || strstr(filename, "..")) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid file name");
+        return ESP_FAIL;
+    }
     ESP_LOGD(TAG, "1 uri: %s, filename: %s, filepath: %s", req->uri, filename, filepath);
 
-    filetosend = filetosend + "/img_tmp/" + std::string(filename);
+    // URL /img_tmp/<name> -> STORAGE_IMG_TMP_DIR (card partition 3); upstream used /sdcard/img_tmp.
+    filetosend = std::string(STORAGE_IMG_TMP_DIR "/") + std::string(filename);
     ESP_LOGD(TAG, "File to upload: %s", filetosend.c_str());
 
     esp_err_t res = send_file(req, filetosend); 
@@ -360,6 +367,10 @@ esp_err_t img_tmp_virtual_handler(httpd_req_t *req)
 
     const char *filename = get_path_from_uri(filepath, base_path,
                                              req->uri  + sizeof("/img_tmp/") - 1, sizeof(filepath));    
+    if (!filename) {
+        httpd_resp_send_err(req, HTTPD_414_URI_TOO_LONG, "File name too long");
+        return ESP_FAIL;
+    }
     ESP_LOGD(TAG, "1 uri: %s, filename: %s, filepath: %s", req->uri, filename, filepath);
 
     filetosend = std::string(filename);
@@ -543,6 +554,10 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
     };
     httpd_register_uri_handler(server, &starttime_tmp_handle);
 
+    // ---- int-B: saved round images (card partition 3 rings) -- 2 handlers ----
+    register_server_images_uri(server);   // GET /api/v1/images, GET /api/v1/image
+    // ---- end int-B ----
+
     httpd_uri_t img_tmp_handle = {
         .uri       = "/img_tmp/*",  // Match all URIs of type /path/to/file
         .method    = HTTP_GET,
@@ -573,10 +588,11 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    // 46 handlers are registered today with ENABLE_MQTT: camera 5, main flow 20, file server 7,
+    // 48 handlers are registered with ENABLE_MQTT: camera 5, main flow 20, file server 7,
     // OTA 2, MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent, /api/v1/log/stats), log API 2
-    // (/api/v1/log, /api/v1/log/days) and server_main 6 (incl. /api/v1/storage and the "/*"
-    // catch-all). Planned next: /api/v1/image, /api/v1/images (48). 52 leaves 4 spare.
+    // (/api/v1/log, /api/v1/log/days), images API 2 (/api/v1/images, /api/v1/image) and
+    // server_main 6 (incl. /api/v1/storage and the "/*" catch-all). 52 leaves 4 spare.
+    // (softAP.cpp runs its own httpd instance with its own 4 handlers.)
     // Memory usage in bytes: about 6 * max_uri_handlers.
     config.max_uri_handlers = 52;
     config.max_resp_headers = 8;                        

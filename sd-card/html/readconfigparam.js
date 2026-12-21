@@ -893,7 +893,7 @@ function getNUMBERS(_name, _type, _create = true) {
 function CopyReferenceToImgTmp(_domainname) {
     for (index = 0; index < 2; ++index) {
         _filenamevon = REFERENCES[index]["name"];
-        _filenamenach = _filenamevon.replace("/config/", "/img_tmp/");
+        _filenamenach = _filenamevon.replace("/config/", "/img/tmp/");
         FileDeleteOnServer(_filenamenach, _domainname);
         FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
      
@@ -911,7 +911,7 @@ function GetReferencesInfo(){
 function UpdateConfigReferences(_domainname){
     for (var index = 0; index < 2; ++index) {
         _filenamenach = REFERENCES[index]["name"];
-        _filenamevon = _filenamenach.replace("/config/", "/img_tmp/");
+        _filenamevon = _filenamenach.replace("/config/", "/img/tmp/");
         FileDeleteOnServer(_filenamenach, _domainname);
         FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
      
@@ -934,7 +934,7 @@ function UpdateConfigReference(_anzneueref, _domainname){
     }
 
     _filenamenach = REFERENCES[index]["name"];
-    _filenamevon = _filenamenach.replace("/config/", "/img_tmp/");
+    _filenamevon = _filenamenach.replace("/config/", "/img/tmp/");
 
     FileDeleteOnServer(_filenamenach, _domainname);
     FileCopyOnServer(_filenamevon, _filenamenach, _domainname);

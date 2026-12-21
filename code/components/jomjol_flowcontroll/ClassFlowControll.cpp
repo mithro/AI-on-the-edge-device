@@ -679,7 +679,7 @@ bool ClassFlowControll::ReadParameter(FILE* pfile, string& aktparamgraph)
 }
 
 int ClassFlowControll::CleanTempFolder() {
-    const char* folderPath = "/sdcard/img_tmp";
+    const char* folderPath = STORAGE_IMG_TMP_DIR;   // setup work files (card partition 3)
     
     ESP_LOGD(TAG, "Clean up temporary folder to avoid damage of sdcard sectors: %s", folderPath);
     DIR *dir = opendir(folderPath);

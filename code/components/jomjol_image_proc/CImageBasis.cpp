@@ -115,6 +115,87 @@ void CImageBasis::writeToMemoryAsJPG(ImageData* i, const int quality)
 }
 
 
+struct JPGGrowBuffer
+{
+    uint8_t *data;
+    size_t size;
+    size_t cap;
+    size_t max;
+    bool too_big;
+    bool no_mem;
+};
+
+
+static void writejpggrowhelp(void *context, void *data, int size)
+{
+    JPGGrowBuffer *b = (JPGGrowBuffer *) context;
+    if (b->too_big || b->no_mem || size <= 0) {
+        return;
+    }
+    size_t need = b->size + (size_t) size;
+    if (need > b->cap) {
+        if (need > b->max) {
+            b->too_big = true;
+            return;
+        }
+        size_t ncap = b->cap * 2;
+        if (ncap < need) {
+            ncap = need;
+        }
+        if (ncap > b->max) {
+            ncap = b->max;
+        }
+        uint8_t *n = (uint8_t *) heap_caps_realloc(b->data, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (n == NULL) {
+            b->no_mem = true;
+            return;
+        }
+        b->data = n;
+        b->cap = ncap;
+    }
+    std::memcpy(b->data + b->size, data, (size_t) size);
+    b->size = need;
+}
+
+
+uint8_t *CImageBasis::writeToPSRAMAsJPG(size_t max_len, size_t *out_len, bool *too_big, const int quality)
+{
+    static const size_t first_cap = 64 * 1024;
+    *out_len = 0;
+    if (too_big) {
+        *too_big = false;
+    }
+    if (max_len == 0 || rgb_image == NULL) {
+        return NULL;
+    }
+
+    JPGGrowBuffer b;
+    b.cap = max_len < first_cap ? max_len : first_cap;
+    b.data = (uint8_t *) heap_caps_malloc(b.cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    b.size = 0;
+    b.max = max_len;
+    b.too_big = false;
+    b.no_mem = (b.data == NULL);
+    if (b.no_mem) {
+        return NULL;
+    }
+
+    RGBImageLock();
+    int ok = stbi_write_jpg_to_func(writejpggrowhelp, &b, width, height, channels, rgb_image, quality);
+    RGBImageRelease();
+
+    if (!ok || b.too_big || b.no_mem || b.size == 0) {
+        if (too_big) {
+            *too_big = b.too_big;
+        }
+        heap_caps_free(b.data);
+        return NULL;
+    }
+    *out_len = b.size;
+    return b.data;
+}
+
+
 struct SendJPGHTTP
 {
     httpd_req_t *req;
