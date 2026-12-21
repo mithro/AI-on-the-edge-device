@@ -459,6 +459,9 @@ esp_err_t recent_handler(httpd_req_t *req)
     char *work = nullptr;  /* text (kTextCap) + line (kLineCap) + chunk (2048) */
     constexpr size_t kChunk = 2048;
 
+    /* Like the other /api/v1 handlers: readable from a page or script on another origin
+     * (set first, so the error replies carry it too). */
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     if (!ensure_init() || !snapshot(&snap, &snapbuf)) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "log ring not available");
         return ESP_FAIL;
@@ -528,6 +531,7 @@ esp_err_t stats_handler(httpd_req_t *req)
              (unsigned)SYSLOG_RING_BYTES, (unsigned)SYSLOG_RATE_PER_S,
              (unsigned)SYSLOG_RATE_BURST);
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, json, HTTPD_RESP_USE_STRLEN);
 }

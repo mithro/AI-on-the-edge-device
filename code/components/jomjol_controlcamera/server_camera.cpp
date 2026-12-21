@@ -12,6 +12,12 @@
 
 #include "basic_auth.h"
 #include "Helper.h"
+#include "server_help.h"      // server_path_in_img_tmp()
+#include "img_tmp.h"          // storage_img_tmp_prepare_for()
+#include "sd_partitions.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "../../include/defines.h"
 
@@ -193,90 +199,129 @@ esp_err_t handler_capture_with_light(httpd_req_t *req)
     }
 }
 
+// GET /save?filename=img/tmp/<name>.jpg|.bmp[&delay=ms]: capture into a work file on the card.
+// fork (storage split): only below /sdcard/img/tmp (setup work files, normal FatFS files on card
+// partition 3). Anywhere else a "wb" open would truncate or replace files the firmware writes
+// directly (preallocated slots: card corruption), the settings in flash or the read-only
+// partition: 403. Needs a usable card (no SDCARD_MISSING / SDCARD_CHECK_BAD, partition 3
+// mounted, card not failed): 503 otherwise. Answers 200 with the path only once the file exists.
 esp_err_t handler_capture_save_to_file(httpd_req_t *req)
 {
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("handler_capture_save_to_file - Start");
 #endif
 
-    if (Camera.getCameraInitSuccessful())
-    {
-        char _query[100];
-        char _delay[10];
-        int delay = 0;
-        char filename[100];
-        std::string fn = "/sdcard/";
-
-        if (httpd_req_get_url_query_str(req, _query, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "Query: %s", _query);
-
-            if (httpd_query_key_value(_query, "filename", filename, 100) == ESP_OK)
-            {
-                fn.append(filename);
-#ifdef DEBUG_DETAIL_ON
-                ESP_LOGD(TAG, "Filename: %s", fn.c_str());
-#endif
-            }
-            else
-            {
-                fn.append("noname.jpg");
-            }
-
-            if (httpd_query_key_value(_query, "delay", _delay, 10) == ESP_OK)
-            {
-#ifdef DEBUG_DETAIL_ON
-                ESP_LOGD(TAG, "Delay: %s", _delay);
-#endif
-                delay = atoi(_delay);
-
-                if (delay < 0)
-                {
-                    delay = 0;
-                }
-            }
-        }
-        else
-        {
-            fn.append("noname.jpg");
-        }
-
-        if (isWlanSecretFile(fn.c_str())) // Would overwrite the WiFi settings (passwords)
-        {
-            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to write wlan.ini");
-            return ESP_FAIL;
-        }
-
-        // If the camera settings were changed by creating a new reference image, they must be reset
-        if (CFstatus.changedCameraSettings)
-        {
-            Camera.setSensorDatenFromCCstatus(); // CCstatus >>> Kamera
-            Camera.SetQualityZoomSize(CCstatus.ImageQuality, CCstatus.ImageFrameSize, CCstatus.ImageZoomEnabled, CCstatus.ImageZoomOffsetX, CCstatus.ImageZoomOffsetY, CCstatus.ImageZoomSize, CCstatus.ImageVflip);
-            Camera.LedIntensity = CCstatus.ImageLedIntensity;
-            CFstatus.changedCameraSettings = false;
-        }
-
-#ifdef DEBUG_DETAIL_ON
-        ESP_LOGD(TAG, "Size: %d, Quality: %d", CCstatus.ImageFrameSize, CCstatus.ImageQuality);
-#endif        
-
-        esp_err_t result;
-        result = Camera.CaptureToFile(fn, delay);
-
-        const char *resp_str = (const char *)fn.c_str();
-        httpd_resp_send(req, resp_str, strlen(resp_str));
-
-#ifdef DEBUG_DETAIL_ON
-        LogFile.WriteHeapInfo("handler_capture_save_to_file - Done");
-#endif
-
-        return result;
-    }
-    else
+    if (!Camera.getCameraInitSuccessful())
     {
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Camera not initialized: REST API /save not available!");
         return ESP_ERR_NOT_FOUND;
     }
+
+    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD) ||
+        sd_partitions_card_failed() || !sd_partitions_is_mounted(STORAGE_PART_IMG))
+    {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_sendstr(req, "No usable SD card: /save needs card partition 3 (use /capture to get the image)");
+        return ESP_OK;
+    }
+
+    char _query[100];
+    char _delay[10];
+    int delay = 0;
+    char filename[100];
+    std::string fn = "/sdcard/";
+
+    if (httpd_req_get_url_query_str(req, _query, sizeof(_query)) == ESP_OK)
+    {
+        ESP_LOGD(TAG, "Query: %s", _query);
+
+        if (httpd_query_key_value(_query, "filename", filename, sizeof(filename)) == ESP_OK)
+        {
+            fn.append(filename);
+#ifdef DEBUG_DETAIL_ON
+            ESP_LOGD(TAG, "Filename: %s", fn.c_str());
+#endif
+        }
+        else
+        {
+            fn.append("img/tmp/noname.jpg");
+        }
+
+        if (httpd_query_key_value(_query, "delay", _delay, sizeof(_delay)) == ESP_OK)
+        {
+#ifdef DEBUG_DETAIL_ON
+            ESP_LOGD(TAG, "Delay: %s", _delay);
+#endif
+            delay = atoi(_delay);
+
+            if (delay < 0)
+            {
+                delay = 0;
+            }
+        }
+    }
+    else
+    {
+        fn.append("img/tmp/noname.jpg");
+    }
+
+    // wlan.ini, slot folders, manifests, settings in flash, partition 1, "..": all outside img/tmp
+    if (!server_path_in_img_tmp(fn.c_str()))
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "/save: refused path " + fn);
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "/save only writes below /sdcard/img/tmp/ (filename=img/tmp/<name>.jpg)");
+        return ESP_FAIL;
+    }
+
+    std::string ftype = toUpper(getFileType(fn));
+    if ((ftype != "JPG") && (ftype != "BMP"))
+    {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "File name must end in .jpg or .bmp");
+        return ESP_FAIL;
+    }
+
+    if (!storage_img_tmp_prepare_for(fn))
+    {
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_set_type(req, "text/plain");
+        httpd_resp_sendstr(req, "Cannot create /sdcard/img/tmp");
+        return ESP_OK;
+    }
+
+    // If the camera settings were changed by creating a new reference image, they must be reset
+    if (CFstatus.changedCameraSettings)
+    {
+        Camera.setSensorDatenFromCCstatus(); // CCstatus >>> Kamera
+        Camera.SetQualityZoomSize(CCstatus.ImageQuality, CCstatus.ImageFrameSize, CCstatus.ImageZoomEnabled, CCstatus.ImageZoomOffsetX, CCstatus.ImageZoomOffsetY, CCstatus.ImageZoomSize, CCstatus.ImageVflip);
+        Camera.LedIntensity = CCstatus.ImageLedIntensity;
+        CFstatus.changedCameraSettings = false;
+    }
+
+#ifdef DEBUG_DETAIL_ON
+    ESP_LOGD(TAG, "Size: %d, Quality: %d", CCstatus.ImageFrameSize, CCstatus.ImageQuality);
+#endif
+
+    // CaptureToFile() does not report a failed open/write: remove an older file of that name
+    // first, so its existence afterwards shows that this capture was written.
+    unlink(fn.c_str());
+    esp_err_t result = Camera.CaptureToFile(fn, delay);
+
+    struct stat st;
+    if ((result != ESP_OK) || (stat(fn.c_str(), &st) != 0) || (st.st_size <= 0))
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Capture or file write failed");
+        return ESP_FAIL;
+    }
+
+    const char *resp_str = (const char *)fn.c_str();
+    httpd_resp_send(req, resp_str, strlen(resp_str));
+
+#ifdef DEBUG_DETAIL_ON
+    LogFile.WriteHeapInfo("handler_capture_save_to_file - Done");
+#endif
+
+    return ESP_OK;
 }
 
 void register_server_camera_uri(httpd_handle_t server)

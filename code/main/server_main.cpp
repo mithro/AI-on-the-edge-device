@@ -618,12 +618,22 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    // 49 handlers are registered with ENABLE_MQTT: camera 5, main flow 20, file server 7,
-    // OTA 3 (/ota, /reboot, /ota_direct), MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent,
-    // /api/v1/log/stats), log API 2 (/api/v1/log, /api/v1/log/days), images API 2
-    // (/api/v1/images, /api/v1/image) and server_main 6 (incl. /api/v1/storage and the "/*"
-    // catch-all, registered last, so it is the one dropped if the table is full; failures are
-    // logged). 56 leaves 7 spare. (softAP.cpp runs its own httpd instance with its own handlers.)
+    // URI handlers on this server (recounted 21 Dec 2026 after the WiFi + storage merges, by the
+    // httpd_register_uri_handler calls; all are registered with or without a card):
+    //   server_camera.cpp   5  /lighton /lightoff /capture /capture_with_flashlight /save
+    //   MainFlowControl     20 /doinit ... /metrics
+    //   server_file.cpp     7  /fileserver* /datafileact /data /logfileact /log /upload/* /delete/*
+    //   server_ota.cpp      3  /ota /reboot /ota_direct
+    //   server_mqtt.cpp     1  /mqtt_publish_discovery (only with ENABLE_MQTT)
+    //   server_GPIO.cpp     1  /GPIO
+    //   syslog.cpp          2  /api/v1/log/recent /api/v1/log/stats
+    //   server_log_api.cpp  2  /api/v1/log /api/v1/log/days
+    //   server_images.cpp   2  /api/v1/images /api/v1/image
+    //   server_main.cpp     4  /api/v1/storage /info /sysinfo /starttime
+    //                       2  /img_tmp/* and the "/*" catch-all, registered last
+    // = 49 of 56: 7 spare (keep at least 4). If the table is full, the handlers registered last
+    // are dropped ("/*" first); every failure in register_server_main_uri() is logged.
+    // softAP.cpp runs its own httpd instance with its own handlers (not counted here).
     // Memory usage in bytes: about 6 * max_uri_handlers.
     config.max_uri_handlers = 56;
     config.max_resp_headers = 8;                        
