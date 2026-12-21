@@ -9,7 +9,8 @@ Tools to prepare and read back SD cards for this fork's storage split (see
 | `prepare_sdcard.py`     | builds a card image file (default) or writes a card (`--device`)    |
 | `read_card.py`          | `info`, `verify`, `extract` (logs and images) from a card or image  |
 | `fatfs.py`              | small FAT16/FAT32 + MBR writer and reader used by both              |
-| `test_*.py`, `hosttest/`| tests; `hosttest/` builds ESP-IDF's own FatFS on the PC to cross-check |
+| `cardfmt.py`            | the firmware's on-card formats, used by both: manifest grammar and caps, text end search, image index lines and trailers, wlan.ini names |
+| `test_*.py`, `hosttest/`| tests; `hosttest/` builds ESP-IDF's own FatFS and the firmware's storage code on the PC to cross-check |
 
 Needs Linux and Python 3.8 or newer, nothing else (no mkfs, mtools or pip packages).
 
@@ -114,7 +115,8 @@ kind=raw dir=raw slots=1530 bytes=262144 ext=jpg
   1002 entries = 32 KiB = two 16 KiB clusters to scan at most. Web pages on partition 1 keep
   their long names.
 - **Zeros.** Text slots must start all zero: the firmware finds the end of a log by binary
-  search for the first all-zero sector, so they are always zero filled. Image slots are read
+  search for the first all-zero sector that is followed by 64 more (a shorter zero run inside
+  the text is a hole from a card fault and is skipped), so they are always zero filled. Image slots are read
   only up to the length in the image index, and the firmware writes a trailer (magic number and
   CRC) after each image so leftover data is detected, so on a card they are left as they were
   by default (zeroing them is a write of nearly the whole card); `--zero-images` zeroes them.
@@ -146,7 +148,8 @@ stops if the device has another size. Give `--expect-size` on a terminal too as 
 
 It refuses a mounted device, a partition (give the whole card), a device that does not look
 removable (`--allow-fixed`; an `mmcblk` device counts as removable only if `/sys` says it is an
-SD card, not built-in eMMC) or one over 64 GiB (`--allow-large`).
+SD card, not built-in eMMC) or one over 64 GiB (`--allow-large`). An ordinary file given as
+`--device` (to test the device path) is overwritten in place only with `--force`.
 
 Write order, so an interrupted run never leaves a card that looks prepared: the old partition
 table is zeroed first, then the text slots are zero filled, then the FATs, directories and
@@ -179,14 +182,17 @@ zero blocks, or old data stays inside the slot files.
   `config.ini`, `ref*.jpg`, `reference.jpg`, `align.txt`, `prevalue.ini` and `certs/` (all of
   it) to `config_seed/`, and `*.tflite` to `models/`; it also copies the top-level `wlan.ini`
   to the top of partition 2 (`/sdcard/wlan.ini` on the device), never to `config_seed/`.
-  Nothing else is taken (old logs, images, web pages and other files are listed as "not
-  copied"). The firmware copies `config_seed/` into its flash settings partition on first boot
+  Nothing else is taken (old logs, images, web pages and other files, and copies of `wlan.ini`
+  inside `config/` or `certs/`, are listed as "not copied"). The firmware copies `config_seed/` into its flash settings partition on first boot
   (rewriting `Model = /config/...` to the models on partition 1, and importing `prevalue.ini`
   into NVS). It connects with the card's `wlan.ini`, copies it into flash only after that
   connection worked, and then deletes it from the card, so the camera keeps its WiFi settings
   and no password stays on the card (see `docs-fork/wifi-in-flash.md`). Partition 1 is read
   only, so a `wlan.ini` there could never be deleted: the firmware ignores any `wlan.ini` in
-  `config_seed/`. Prepare a new card (or an image of one), so the old card stays as a backup.
+  `config_seed/`, and the tool never puts one on partition 1 from any source (web pages and
+  models included): every path is checked with the firmware's own test (`wlan.ini`,
+  `wlan.ini.bak` and other copies, any case, FAT short names such as `WLANIN~1.BAK`, in any
+  folder), and such files are left out with a warning. Prepare a new card (or an image of one), so the old card stays as a backup.
 - `--config-dir DIR`: instead of `--from-old-card`, a config folder (`config.ini`, `ref*.jpg`,
   `reference.jpg`, `certs/`, ...). Everything in it is copied to `config_seed/` on partition 1,
   except its `*.tflite`, which go to `models/`, and `wlan.ini` (and copies such as
@@ -197,15 +203,22 @@ zero blocks, or old data stays inside the slot files.
   complete one). `--no-demo` leaves out `demo/`.
 - `--ro-mib N` (64), `--log-mib N` (256): partition 1 and 2 sizes, multiples of 4.
 - `--text KIND=COUNTxSIZE`, repeatable, replaces the three defaults
-  (`message=32x4MiB data=32x1MiB images=32x1MiB`). Up to 100 slots, sizes in 4 KiB steps.
+  (`message=32x4MiB data=32x1MiB images=32x1MiB`). Up to 100 slots, sizes in 4 KiB steps up
+  to 256 MiB (the firmware's limit), at most 8 kinds. An `images` kind (the image index) is
+  required: without it the firmware saves no images. Leaving out `message` or `data` gives a
+  warning (that log is then not kept on the card).
 - `--image KIND=SIZE@PERCENT` or `--image KIND=SIZExCOUNT`, repeatable, replaces the defaults
   (`roi=16KiB@75 raw=256KiB@25`). `--roi-percent N` changes just the split.
-  A slot must be bigger than the largest JPEG of that kind; at most 1,000,000 slots per kind.
+  A slot must be bigger than the largest JPEG of that kind plus 20 bytes (the trailer); 4 KiB
+  to 8 MiB per slot (8 MiB is the firmware's limit), at most 1,000,000 slots per kind and 8
+  kinds. The tool parses the manifests it writes with the firmware's grammar and caps
+  (`cardfmt.py`) and stops if the firmware would not read back exactly those kinds.
 - `--img-free-mib N` (32): free space kept on partition 3.
 - `--zero-images` / `--no-zero-images`: zero the image slots or leave them as they are.
   Default: zero in an image file (free), leave as they are with `--device`.
 - `--expect-size BYTES`: with `--device`, the card's exact size; must match. Needed when not
   run from a terminal.
+- `--force`: replace an existing image file; with `--device`, allow an ordinary file.
 - Sizes: `KiB`/`MiB`/`GiB` (or `K`/`M`/`G`) are binary, `KB`/`MB`/`GB` decimal.
 
 ## Read a card back
@@ -219,17 +232,27 @@ python3 tools/sdcard/read_card.py verify welland.img          # add --deep to re
 python3 tools/sdcard/read_card.py extract welland.img out/
 ```
 
-`extract` writes:
+`extract` reads everything the way the firmware does (`cardfmt.py` follows its code, and the
+tests compare the output with the firmware's own readers) and writes:
 
-- `out/logs/<kind>/<YYYY-MM-DD>.txt`: each text slot up to its first NUL byte, named from the
-  slot's header line `# aiote slot day=YYYY-MM-DD kind=<kind>` (a slot without a header is saved
-  as `slot_NN_noheader.txt`);
+- `out/logs/<kind>/<YYYY-MM-DD>.txt`: each text slot as the firmware serves it: from the start
+  up to the end its search finds (the first zero sector followed by 64 more, then back to the
+  last newline), with NUL bytes (holes left by card faults) skipped. An unfinished last line
+  is left out, as the firmware does. Named from the slot's header line
+  `# aiote slot day=YYYY-MM-DD kind=<kind>` (a slot without a header is saved as
+  `slot_NN_noheader.txt`); holes and unfinished lines are listed under "notes" in the summary;
 - `out/images/<kind>/<YYYYMMDDTHHMMSSZ>_<name>`: every image the index (`log/images`) still
-  points to, cut to the index length. When a slot was reused, only its newest index line
-  counts: the last one in day order of the index slots' headers, then position in the file
-  (not by the unix time, which can jump when the clock is set after a reboot). Older lines are
-  counted in the summary;
-- `out/summary.txt`: days, line counts, unfinished last lines, image counts and problems.
+  points to. When a slot was reused, only its newest index line counts: the last one in day
+  order of the index slots' headers, then position in the file (not by the unix time, which
+  can jump when the clock is set after a reboot). Older lines are counted in the summary.
+  Index lines the firmware does not accept (cut short by a write failure, ending in `#TRUNC`,
+  or malformed) are ignored, and so are index slots without their header. Each image is checked
+  like the firmware's `read()`: the 20-byte trailer after it (magic `AIMG`, length and time
+  equal to the index line's, CRC-32 of the JPEG) and the JPEG start and end markers. An image
+  that fails (its slot was rewritten after the index line, for example when a power cut lost
+  the newer image's index line, or a torn write) is skipped and listed under "problems";
+- `out/summary.txt`: days, line counts, unfinished last lines, holes, image counts, notes and
+  problems.
 
 A damaged FAT chain does not stop the extract: that slot is read straight from its first
 cluster for the slot size (slot files are contiguous by construction), and the damage is
@@ -239,8 +262,12 @@ listed under "problems" in the summary.
 side.
 
 `verify` checks the MBR (three partitions, types, 4 MiB alignment), each volume (label, FAT
-type, both FAT copies equal), the manifests, and that every slot file exists with the manifest
-size as one contiguous cluster run with no shared clusters. Exit status 1 on any problem.
+type, both FAT copies equal), the manifests (with the firmware's grammar and caps, and an
+`images` text kind when there are image kinds), and that every slot file exists with the
+manifest size as one contiguous cluster run with no shared clusters. `--deep` also runs the
+firmware's end search on every text slot: data after the end it finds (never read by the
+firmware) is a problem; holes and an unfinished last line, which the firmware tolerates, are
+printed as notes. Exit status 1 on any problem.
 
 ## Tests
 
@@ -259,5 +286,13 @@ touch a real device. Cross-checks, each skipped when missing (the skip message s
   `FATFS_SRC` (a `components/fatfs/src` folder), `IDF_PATH`, `../esp-idf` next to the repo,
   `~/esp/esp-idf` or `/home/user/fw/esp-idf`. Mounts each partition through the MBR and as a
   "super floppy" at the partition offset, like the firmware.
+- The firmware's own storage code (`test_firmware.py`, `hosttest/fw_harness.cpp`): needs the
+  same ESP-IDF tree, `gcc` and `g++`. Builds `jomjol_storage`'s `prealloc_text.cpp`,
+  `prealloc_image.cpp` and `manifest.cpp` with that FatFS, lets them write days of logs and
+  images onto a card made by `prepare_sdcard.py` (rings wrapping, clean reboots, power cuts
+  that lose index lines), and checks that `extract` gives byte for byte what the firmware's
+  `read_day_chunk()` and `read()` give, also with holes punched into the text; and that
+  `cardfmt.py` parses a table of manifests exactly like `parse_manifest()` (the table itself
+  is checked without a compiler too).
 - `pyfatfs` (`pip install pyfatfs`), an independent FAT reader.
 - `file(1)` for the MBR.
