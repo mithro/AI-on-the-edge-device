@@ -47,6 +47,28 @@ ClassLogFile, or the html/file server handlers except where listed.
   camera capture, so it needs no card.
 - The setup access point's file upload only writes to the settings partition (/sdcard/config) when
   the card is missing or failed the card check.
+- The card copy (and its .tmp / .bak) is only read or deleted while card partition 2 is mounted (or a
+  stock card is mounted read only at /sdcard) and the card has not stopped answering
+  (WlanCardCopyAccessible: sd_partitions state only, never a card access). It is only written (setup
+  access point form fallback, hostname / RSSI threshold change while the card settings are on trial)
+  when the card also passed the boot card check (WlanCardCopyWritable: no SDCARD_MISSING /
+  SDCARD_CHECK_BAD). On a dying card the flash copy alone changes.
+- WiFi settings never come from a ZIP: unzip_new() / unzip() skip wlan.ini and its copies (e.g.
+  config-initial/wlan.ini), which would land on the flash copy without the import rule.
+
+## Removing the password from the card
+After the import, the card copy and any leftover wlan.ini.tmp / wlan.ini.bak on the card are
+overwritten with zeros over their full length (flushed and synced) and then deleted, so undelete
+tools on a PC find no password in the freed clusters. Leftover temporary files found at boot are
+handled the same way.
+
+Limit: an SD card has its own controller with wear levelling. Overwriting a sector usually writes the
+new data to another flash block inside the card and only marks the old block free; the old content
+may stay in the card's spare blocks until the controller erases them, out of reach of the firmware
+and of normal PC tools, but readable with chip-off or vendor tools. So treat a card that ever held a
+wlan.ini as holding the WiFi password: put the WiFi settings on the card only for the first import (or
+use the setup access point, which writes to flash directly), and wipe or destroy cards before
+giving them away. Flash (LittleFS) copies are only deleted, never scrubbed: they stay in the device.
 
 ## Rules (decided by the owner, 21 Dec 2026)
 1. WiFi settings live in flash beside config.ini. Flash copy is the master.
@@ -60,8 +82,21 @@ ClassLogFile, or the html/file server handlers except where listed.
    ESP-IDF driver already keeps in NVS (default WIFI_STORAGE_FLASH;
    esp_wifi_get_config(WIFI_IF_STA) after esp_wifi_init). If that is empty too,
    behave as today (setup access point if ENABLE_SOFTAP, else status LED).
+   A wlan.ini that is there but not usable (empty, empty or too long SSID, a password
+   the parser refuses) counts as no wlan.ini here.
+   While card settings are on trial the driver keeps them in RAM (WIFI_STORAGE_RAM), so
+   its NVS copy stays the last good settings. After the import the storage goes back to
+   WIFI_STORAGE_FLASH and the running settings are given to the driver again (no
+   reconnect asked for), so NVS holds the imported settings at once, not only after the
+   next boot. (Not checked on hardware: the closed WiFi driver is assumed to write NVS
+   for an unchanged STA config in flash storage mode; if not, it does so at the next boot.)
 4. The open setup hotspot (ENABLE_SOFTAP) stays as it is today.
 5. Web UI writes (ChangeHostName, ChangeRSSIThreshold) go to the flash copy.
+   A hostname that changes with the import is applied at once: mDNS, and with DHCP a
+   lease renewal (dhcp_renew in the lwIP task) whose DHCP REQUEST carries the new name,
+   keeping the IP address. Not esp_netif_dhcpc_stop() + start: that drops the IP address
+   and every open connection. Most routers update the name on the renewal, some only on a
+   new lease (next reconnect or reboot).
 6. Never log the WiFi password or HTTP password (keep __HIDE_PASSWORD behaviour).
 
 ## No-card boot (owner's rule)
@@ -86,11 +121,19 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
 - Camera/PSRAM init, time, WiFi, web server and all URI registration still run.
   Without config.ini, NTP starts with the defaults (pool.ntp.org, default TZ string).
 - Access point (ENABLE_SOFTAP), with or without a card: only started if there are no
-  WiFi settings at all (no wlan.ini in flash or on the card, none stored by the
-  WiFi driver). A missing config.ini does not start it (the device joins WiFi, the
+  usable WiFi settings at all (no usable wlan.ini in flash or on an accessible card,
+  WlanFileConfigUsable(); none stored by the WiFi driver). A wlan.ini that exists but
+  is empty, has an empty or too long SSID or a refused password counts as none: without
+  driver settings wifi_init_sta() would stop the boot with no way back but the serial
+  port. A missing config.ini does not start it (the device joins WiFi, the
   API runs, the flow is not started). Its form writes the flash copy directly (the
-  card copy only when the settings partition is not mounted); its page no longer
-  offers the upstream "upload sd-card content" step.
+  card copy only when the settings partition is not mounted and the card is writable),
+  replacing an unusable flash copy but keeping its HTTP credentials. It refuses (400) an
+  empty SSID and a password that is not empty, 8-63 characters or exactly 64 hex digits.
+  Its page no longer offers the upstream "upload sd-card content" step.
+  Known gap: settings the parser accepts but the WiFi driver refuses at
+  esp_wifi_set_config() (none known for STA today) still stop the boot when nothing else
+  is there to fall back to.
 - Status LED: the card init (SDCARD_INIT 1/2/3) and card R/W check (SDCARD_CHECK
   1/2/3) error codes blink a finite number of times (2 rounds), because boot
   continues and later codes (WiFi errors, access point) must still be shown. The
