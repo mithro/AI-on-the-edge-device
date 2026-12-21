@@ -112,8 +112,9 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   together with SDCARD_MISSING.
 - CheckOTAUpdate still runs without a card: it does not use the card. For a
   freshly OTA-flashed firmware (state pending verify) it starts the confirm task,
-  which marks it valid once WiFi has an IP and the web server runs, on the card
-  and the no-card path alike (see "App rollback" below).
+  which marks it valid once WiFi has an IP, the web server runs and the flow
+  start settled, on the card and the no-card path alike (see "App rollback"
+  below).
 - A card that mounts but fails SDCardCheckRW (SDCARD_CHECK_BAD, the Mar-Jun 2026
   failure mode) is treated as unusable for MakeDir, CheckUpdate, the folder/file
   check, the html version check, migrateConfiguration (no rewrite of config.ini on
@@ -213,9 +214,15 @@ it answers 503 and points to /ota_direct. Respect basic auth
 - Logging until the flow is stopped uses ESP_LOG only (console + syslog), never
   LogFile: a running flow round may hold the LogFile lock on a hanging card, which
   would stall the web server task.
-- Checks before anything is stopped: image and app descriptor magic, chip id of
-  this target, same project_name as the running firmware (?force=1 skips the
-  project name check).
+- Checks before anything is stopped (ota_check_image(), shared with the card
+  path): image and app descriptor magic, chip id of this target, same
+  project_name as the running firmware, and the fork marker: a custom app
+  description (.rodata_custom_desc, right after esp_app_desc_t, kept by
+  "-u aiote_fork_app_desc") with magic "FORK" and tag "aiote-fork/storage-split/1".
+  The project name stays AI-on-the-edge (output file names unchanged), so the
+  marker is what tells this fork from stock images. ?force=1 skips the project
+  name and marker checks; the card path (update.txt at boot) has no force and
+  refuses and deletes such an image (logged).
 - A running flow is stopped at a safe point (between rounds) and parked; if no
   round ends within 60 s, the flow task is suspended and the device restarts with
   esp_restart() directly afterwards (no SD card, log or camera access). As the
@@ -233,21 +240,42 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y (anti-rollback off). The bootloader star
 an OTA-written app (/ota_direct, or /ota via the card and update.txt) in state
 pending verify. CheckOTAUpdate (early in app_main, before WiFi and the card-staged
 update) starts task_ota_confirm, which polls once a second and marks the app valid
-(esp_ota_mark_app_valid_cancel_rollback) only when both hold:
+(esp_ota_mark_app_valid_cancel_rollback, up to 5 attempts 500 ms apart, again
+after 30 s if all fail) only when all hold:
 - the WiFi station interface is up and has an IP address, and
-- register_server_ota_sdcard_uri() registered /ota_direct on a running web server.
-Both happen on the card and the no-card path, so no change in main.cpp is needed.
-If they do not hold within 5 minutes of boot (the app never joins WiFi, never
-starts httpd, app_main returned early, or the WiFi network is down at that time),
-the task marks the app invalid and restarts (RTC watchdog armed as a backstop in
-case the restart hangs): the bootloader starts the previous app. A panic or
-watchdog reset while the app is still pending verify also makes the bootloader go
-back. If there is no valid previous app, the new one is kept (marked valid).
+- register_server_ota_sdcard_uri() registered /ota_direct on a running web server,
+  and
+- the flow start settled: OtaConfirmFlowSettled() was called after the first
+  doflow() of task_autodoFlow, when autostart is off (setup mode), or from the
+  no-flow paths of app_main (no config.ini; init errors or no card, after
+  MQTTStartWithoutFlow), or else 120 s have passed since the task first saw WiFi
+  IP + web server up (flow delayed 5 min after a panic, slow or hung round).
+If they do not hold by the deadline, 5 minutes after CheckOTAUpdate or 5 minutes
+after WiFi + web server were first seen up, whichever is later (so always after
+the 120 s fallback; the app never joins WiFi, never starts httpd, app_main
+returned early, or the WiFi network is down at that time), the task marks the app
+invalid and restarts (RTC watchdog armed as a backstop in case the restart hangs):
+the bootloader starts the previous app. A panic or watchdog reset, a power cut or
+a brownout while the app is still pending verify also makes the bootloader go back
+(it turns pending verify into aborted). If there is no valid previous app, the new
+one is kept (marked valid).
+- Planned reboots while pending verify: doReboot() and doRebootOTA() first try to
+  confirm (ota_try_confirm, same conditions); if that is not possible they log
+  that the reboot rolls back. /reboot and /ota?task=update (firmware) answer 503
+  with an explanation instead, unless the conditions hold (then they confirm first
+  and go on). A mutex serialises the otadata writes of the task and these callers.
 - While the running app is pending verify, esp_ota_begin() refuses an update:
   /ota_direct answers 503 before stopping anything, and a card-staged update.txt is
-  left in place for the next boot instead of being consumed (CheckUpdate).
-- An app flashed over USB has state "undefined" (otadata written with
-  ota_data_initial.bin): nothing to confirm, no task is started.
+  left in place instead of being consumed (CheckUpdate). After the confirm task
+  confirms, it reboots once (doReboot) if update.txt is still there, so the staged
+  update is installed instead of waiting for some later reboot.
+- After a rollback, the slot the next update writes is the one that failed
+  (esp_ota_get_last_invalid_partition). Installing the same version again is
+  allowed (only logged): upstream hung in an endless loop there, before WiFi, with
+  update.txt already deleted.
+- An app flashed over USB with ota_data_initial.bin (otadata all 0xFF) is marked
+  valid by the bootloader on its first boot (set_actual_ota_seq writes ota_seq 1,
+  state VALID): nothing to confirm, no task is started.
 - Rollback is a bootloader feature: it only works once the bootloader of this
   firmware is on the camera, so bootloader.bin must be flashed at 0x1000 during
   the one USB flash (docs/FLASHING.md). The old bootloader ignores the pending

@@ -31,6 +31,7 @@ https://docs.espressif.com/projects/esp-idf/en/latest/esp32/migration-guides/rel
 
 #include <sys/stat.h>
 #include <atomic>
+#include <mutex>
 #include "esp_netif.h"
 
 #include "MainFlowControl.h"
@@ -77,13 +78,81 @@ std::string _file_name_update;
 bool initial_setup = false;
 
 
-static void infinite_loop(void)
+/* Fork marker (custom app description, ESP-IDF "Adding a Custom Structure to an Application")
+ * ========================================================================================
+ * This fork keeps the upstream project name (AI-on-the-edge, so the output files keep their names), so the project
+ * name alone cannot tell its images from stock AI-on-the-Edge-Device images. Stock firmware on a camera flashed with
+ * this fork's partition table would start its setup access point and drop off WiFi (docs/FLASHING.md), so every OTA
+ * path checks this marker. The linker puts .rodata_custom_desc right after esp_app_desc_t, at a fixed offset in the
+ * image (ota_fork_desc_offset); "-u aiote_fork_app_desc" in CMakeLists.txt keeps it in the image.
+ * Change OTA_FORK_APP_DESC_TAG only if OTA between the old and the new layout must be refused. */
+#define OTA_FORK_APP_DESC_MAGIC 0x4B524F46u                 // "FORK" (little endian)
+#define OTA_FORK_APP_DESC_TAG   "aiote-fork/storage-split/1"
+
+typedef struct {
+    uint32_t magic;     // OTA_FORK_APP_DESC_MAGIC
+    char tag[28];       // OTA_FORK_APP_DESC_TAG, zero padded
+} ota_fork_app_desc_t;
+
+static_assert(sizeof(OTA_FORK_APP_DESC_TAG) <= sizeof(((ota_fork_app_desc_t *)0)->tag), "fork tag too long");
+
+extern "C" const __attribute__((section(".rodata_custom_desc"), used)) ota_fork_app_desc_t aiote_fork_app_desc = {
+    OTA_FORK_APP_DESC_MAGIC,
+    OTA_FORK_APP_DESC_TAG,
+};
+
+static constexpr size_t ota_app_desc_offset  = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
+static constexpr size_t ota_fork_desc_offset = ota_app_desc_offset + sizeof(esp_app_desc_t);
+static constexpr size_t ota_image_check_len  = ota_fork_desc_offset + sizeof(ota_fork_app_desc_t);
+static_assert(SERVER_OTA_SCRATCH_BUFSIZE >= ota_image_check_len, "first chunk must hold the image header and both descriptions");
+
+
+/* Check the start of a firmware image (at least ota_image_check_len bytes) before writing it.
+ * hard_err: not an app image for this chip (never flashed). soft_err: an app image, but not of this fork (other
+ * project name, or no fork marker, e.g. stock AI-on-the-Edge-Device or a build of this fork from before the marker);
+ * /ota_direct flashes it only with ?force=1, the card path never. Both empty: OK. version gets the image's version. */
+static void ota_check_image(const char *buf, size_t len, std::string &hard_err, std::string &soft_err, std::string &version)
 {
-    int i = 0;
-    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "When a new firmware is available on the server, press the reset button to download it");
-    while(1) {
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Waiting for a new firmware... (" + to_string(++i) + ")");
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+    hard_err.clear();
+    soft_err.clear();
+    version.clear();
+    if (len < ota_image_check_len) {
+        hard_err = "image too small to be a firmware image";
+        return;
+    }
+    // Copies: the buffer has no alignment guarantee for the 32 bit fields
+    esp_image_header_t image_header;
+    esp_app_desc_t app_desc;
+    ota_fork_app_desc_t fork_desc;
+    memcpy(&image_header, buf, sizeof(image_header));
+    memcpy(&app_desc, buf + ota_app_desc_offset, sizeof(app_desc));
+    memcpy(&fork_desc, buf + ota_fork_desc_offset, sizeof(fork_desc));
+
+    if ((image_header.magic != ESP_IMAGE_HEADER_MAGIC) || (app_desc.magic_word != ESP_APP_DESC_MAGIC_WORD)) {
+        hard_err = "not an ESP32 app image (use the firmware .bin, not the zip)";
+        return;
+    }
+    if ((int)image_header.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID) {
+        hard_err = "image is for another chip (chip id " + std::to_string((int)image_header.chip_id) + ", this is " +
+                   std::to_string(CONFIG_IDF_FIRMWARE_CHIP_ID) + ")";
+        return;
+    }
+    version.assign(app_desc.version, strnlen(app_desc.version, sizeof(app_desc.version)));
+
+    const esp_app_desc_t *running_desc = esp_app_get_description();
+    if (strncmp(app_desc.project_name, running_desc->project_name, sizeof(app_desc.project_name)) != 0) {
+        soft_err = "image is of another project ('" +
+                   std::string(app_desc.project_name, strnlen(app_desc.project_name, sizeof(app_desc.project_name))) +
+                   "', this is '" +
+                   std::string(running_desc->project_name, strnlen(running_desc->project_name, sizeof(running_desc->project_name))) +
+                   "')";
+        return;
+    }
+    if ((fork_desc.magic != aiote_fork_app_desc.magic) ||
+        (strncmp(fork_desc.tag, aiote_fork_app_desc.tag, sizeof(fork_desc.tag)) != 0)) {
+        soft_err = "image has no '" OTA_FORK_APP_DESC_TAG "' fork marker: stock AI-on-the-Edge-Device firmware (or another "
+                   "fork layout) would not find its settings on this camera and would start its setup access point";
+        return;
     }
 }
 
@@ -107,8 +176,12 @@ void task_do_Update_ZIP(void *pvParameter)
     } else if (filetype == "BIN")
     {
        	LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Do firmware update - file: " + _file_name_update);
-        ota_update_task(_file_name_update);
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Trigger reboot due to firmware update");
+        if (ota_update_task(_file_name_update)) {
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Trigger reboot due to firmware update");
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Firmware update failed: rebooting with the current firmware");
+        }
         doRebootOTA();
     }
     else
@@ -128,7 +201,8 @@ void CheckUpdate()
     if (ota_running_app_pending_verify()) {
         // esp_ota_begin() refuses while this app is not confirmed: keep update.txt for the boot after the confirmation
         if (FileExists("/sdcard/update.txt")) {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Pending update.txt left for the next boot: this firmware is not confirmed yet");
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Pending update.txt left for later: this firmware is not confirmed yet; the "
+                                                   "camera reboots to install it once it is");
         }
         return;
     }
@@ -162,10 +236,12 @@ void CheckUpdate()
 }
 
 
+/* Install a firmware image staged on the card (update.txt path, at boot before WiFi). Returns false on any error;
+ * the caller reboots either way (update.txt is already removed), so a failure never hangs the boot. */
 static bool ota_update_task(std::string fn)
 {
     esp_err_t err;
-    /* update handle : set by esp_ota_begin(), must be freed via esp_ota_end() */
+    /* update handle : set by esp_ota_begin(), must be freed via esp_ota_end() or esp_ota_abort() */
     esp_ota_handle_t update_handle = 0 ;
     const esp_partition_t *update_partition = NULL;
 
@@ -182,99 +258,89 @@ static bool ota_update_task(std::string fn)
     ESP_LOGI(TAG, "Running partition type %d subtype %d (offset 0x%08x)",
              running->type, running->subtype, (unsigned int)running->address);
 
-
     update_partition = esp_ota_get_next_update_partition(NULL);
+    if (update_partition == NULL) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Firmware update failed: no OTA app partition to write to");
+        return false;
+    }
     ESP_LOGI(TAG, "Writing to partition subtype %d at offset 0x%x",
              update_partition->subtype, (unsigned int)update_partition->address);
-//    assert(update_partition != NULL);
 
-    int binary_file_length = 0;
-
-    // deal with all receive packet 
-    bool image_header_was_checked = false;
-
-    int data_read;     
-
-    FILE* f = fopen(fn.c_str(), "rb");     // previously only "r
-
+    FILE* f = fopen(fn.c_str(), "rb");
     if (f == NULL) { // File does not exist
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Firmware update failed: cannot open " + fn);
         return false;
     }
 
-    data_read = fread(ota_write_data, 1, SERVER_OTA_SCRATCH_BUFSIZE, f);
-
-    while (data_read > 0) {
-        if (data_read < 0) {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Error: SSL data read error");
-            return false;
-        } else if (data_read > 0) {
-            if (image_header_was_checked == false) {
-                esp_app_desc_t new_app_info;
-                if (data_read > sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t)) {
-                    // check current version with downloading
-                    memcpy(&new_app_info, &ota_write_data[sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t)], sizeof(esp_app_desc_t));
-                    ESP_LOGI(TAG, "New firmware version: %s", new_app_info.version);
-
-                    esp_app_desc_t running_app_info;
-                    if (esp_ota_get_partition_description(running, &running_app_info) == ESP_OK) {
-                        ESP_LOGI(TAG, "Running firmware version: %s", running_app_info.version);
-                    }
-
-                    const esp_partition_t* last_invalid_app = esp_ota_get_last_invalid_partition();
-                    esp_app_desc_t invalid_app_info;
-                    if (esp_ota_get_partition_description(last_invalid_app, &invalid_app_info) == ESP_OK) {
-                        ESP_LOGI(TAG, "Last invalid firmware version: %s", invalid_app_info.version);
-                    }
-
-                    // check current version with last invalid partition
-                    if (last_invalid_app != NULL) {
-                        if (memcmp(invalid_app_info.version, new_app_info.version, sizeof(new_app_info.version)) == 0) {
-                            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New version is the same as invalid version");
-                            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Previously, there was an attempt to launch the firmware with " + 
-                                    string(invalid_app_info.version) + " version, but it failed");
-                            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "The firmware has been rolled back to the previous version");
-                            infinite_loop();
-                        }
-                    }
-
-/*
-                    if (memcmp(new_app_info.version, running_app_info.version, sizeof(new_app_info.version)) == 0) {
-                        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Current running version is the same as a new. We will not continue the update");
-                        infinite_loop();
-                    }
-*/
-                    image_header_was_checked = true;
-
-                    err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle);
-                    if (err != ESP_OK) {
-                        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_ota_begin failed (" + string(esp_err_to_name(err)) + ")");
-                        return false;
-                    }
-                    ESP_LOGI(TAG, "esp_ota_begin succeeded");
-                } else {
-                    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "received package is not fit len");
-                    return false;
-                }
-            }            
-            err = esp_ota_write( update_handle, (const void *)ota_write_data, data_read);
-            if (err != ESP_OK) {
-                return false;
-            }
-            binary_file_length += data_read;
-            ESP_LOGD(TAG, "Written image length %d", binary_file_length);
-        } else if (data_read == 0) {
-           //
-           // * As esp_http_client_read never returns negative error code, we rely on
-           // * `errno` to check for underlying transport connectivity closure if any
-           //
-            if (errno == ECONNRESET || errno == ENOTCONN) {
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Connection closed, errno = " + to_string(errno));
-                break;
-            }
+    // Read the image start (header + app description + fork marker) completely before checking it
+    size_t first_len = 0;
+    while (first_len < ota_image_check_len) {
+        size_t n = fread(ota_write_data + first_len, 1, SERVER_OTA_SCRATCH_BUFSIZE - first_len, f);
+        if (n == 0) {
+            break;
         }
+        first_len += n;
+    }
+
+    std::string hard_err, soft_err, new_version;
+    ota_check_image(ota_write_data, first_len, hard_err, soft_err, new_version);
+    if (!hard_err.empty() || !soft_err.empty()) {
+        fclose(f);
+        // No force here (nobody to ask at boot): /ota_direct?force=1 is the only way to flash such an image
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Firmware update refused, " + fn + " not installed: " +
+                            (hard_err.empty() ? soft_err : hard_err));
+        DeleteFile(fn);
+        return false;
+    }
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "New firmware version: " + new_version);
+
+    esp_app_desc_t running_app_info;
+    if (esp_ota_get_partition_description(running, &running_app_info) == ESP_OK) {
+        ESP_LOGI(TAG, "Running firmware version: %s", running_app_info.version);
+    }
+
+    // After a rollback the slot written next is the one that failed. Installing the same version again is allowed
+    // (e.g. WiFi was down during the confirm window): just say so.
+    const esp_partition_t* last_invalid_app = esp_ota_get_last_invalid_partition();
+    esp_app_desc_t invalid_app_info;
+    if ((last_invalid_app != NULL) && (esp_ota_get_partition_description(last_invalid_app, &invalid_app_info) == ESP_OK)) {
+        std::string invalid_version(invalid_app_info.version, strnlen(invalid_app_info.version, sizeof(invalid_app_info.version)));
+        ESP_LOGI(TAG, "Last invalid firmware version: %s", invalid_version.c_str());
+        if (invalid_version == new_version) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Firmware version " + new_version + " was rolled back before (it was not "
+                                "confirmed in time); installing it again");
+        }
+    }
+
+    err = esp_ota_begin(update_partition, OTA_SIZE_UNKNOWN, &update_handle);
+    if (err != ESP_OK) {
+        fclose(f);
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_ota_begin failed (" + string(esp_err_to_name(err)) + ")");
+        return false;
+    }
+    ESP_LOGI(TAG, "esp_ota_begin succeeded");
+
+    int binary_file_length = 0;
+    size_t data_read = first_len;
+    while (data_read > 0) {
+        err = esp_ota_write(update_handle, (const void *)ota_write_data, data_read);
+        if (err != ESP_OK) {
+            fclose(f);
+            esp_ota_abort(update_handle);
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_ota_write failed (" + string(esp_err_to_name(err)) + ")");
+            return false;
+        }
+        binary_file_length += data_read;
+        ESP_LOGD(TAG, "Written image length %d", binary_file_length);
         data_read = fread(ota_write_data, 1, SERVER_OTA_SCRATCH_BUFSIZE, f);
     }
-    fclose(f);  
+    bool read_error = ferror(f);
+    fclose(f);
+    if (read_error) {
+        esp_ota_abort(update_handle);
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Firmware update failed: read error on " + fn);
+        return false;
+    }
 
     ESP_LOGI(TAG, "Total Write binary data length: %d", binary_file_length);
 
@@ -290,10 +356,8 @@ static bool ota_update_task(std::string fn)
     err = esp_ota_set_boot_partition(update_partition);
     if (err != ESP_OK) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "esp_ota_set_boot_partition failed (" + string(esp_err_to_name(err)) + ")!");
-
+        return false;
     }
-//    ESP_LOGI(TAG, "Prepare to restart system!");
-//    esp_restart();
 
     return true ;
 }
@@ -334,18 +398,43 @@ static void ota_arm_reset_backstop(uint32_t timeout_ms)
 /* App rollback (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, needs the bootloader of this firmware, see docs/FLASHING.md)
  * ==========================================================================================================
  * After an OTA update (/ota_direct, or /ota via the card and update.txt) the bootloader starts the new app in state
- * ESP_OTA_IMG_PENDING_VERIFY. task_ota_confirm() marks it valid only once WiFi has an IP address and the web server
- * runs (register_server_ota_sdcard_uri() was called), on both the card and the no-card path. If that does not happen
- * within OTA_ROLLBACK_CONFIRM_TIMEOUT_MS (e.g. the app panics in a loop, never joins WiFi or never starts httpd,
- * or app_main returned early), the app is marked invalid and the device restarts: the bootloader then starts the
- * previous app. A reset (panic, watchdog) while the state is still pending verify has the same effect, as the
- * bootloader marks a pending app as aborted on the next boot.
- * An app flashed over USB has state ESP_OTA_IMG_UNDEFINED (otadata erased or not changed): nothing to do. */
-#define OTA_ROLLBACK_CONFIRM_TIMEOUT_MS (5 * 60 * 1000)     // From CheckOTAUpdate() (early in app_main)
+ * ESP_OTA_IMG_PENDING_VERIFY. task_ota_confirm() marks it valid (ota_try_confirm()) only when all of these hold:
+ *   - WiFi has an IP address and the web server runs (register_server_ota_sdcard_uri() was called), and
+ *   - the flow start has settled (OtaConfirmFlowSettled(): first flow round finished, flow autostart off, or the
+ *     no-flow start path of app_main finished), or OTA_CONFIRM_FALLBACK_MS passed since WiFi + web server were first
+ *     seen up (flow delayed, slow or hung: the camera can still be updated over WiFi).
+ * If that does not happen by the rollback deadline (OTA_ROLLBACK_CONFIRM_TIMEOUT_MS after CheckOTAUpdate(), or after
+ * WiFi + web server were first seen up, whichever is later; so always after the fallback), e.g. the app never joins
+ * WiFi, never starts httpd or app_main returned early, the app is marked invalid and the device restarts: the
+ * bootloader then starts the previous app. Any reset while the state is still pending verify (panic, watchdog,
+ * doReboot(), power loss, brownout) has the same effect, as the bootloader marks a pending app as aborted on the next
+ * boot: doReboot() / doRebootOTA() confirm first if the conditions hold, else log that the reboot rolls back, and
+ * /reboot and /ota (firmware) answer 503 while the app is pending verify and the conditions do not hold.
+ * An app flashed over USB together with ota_data_initial.bin (otadata all 0xFF) is set to ESP_OTA_IMG_VALID by the
+ * bootloader on its first boot (set_actual_ota_seq()): nothing to confirm. */
+#define OTA_ROLLBACK_CONFIRM_TIMEOUT_MS (5 * 60 * 1000)     // From CheckOTAUpdate() and from WiFi + web server first up
+#define OTA_CONFIRM_FALLBACK_MS         (120 * 1000)        // Confirm without a settled flow this long after WiFi + httpd
 #define OTA_ROLLBACK_POLL_MS            1000
 #define OTA_ROLLBACK_TASK_STACK_SIZE    4096
+#define OTA_CONFIRM_MARK_TRIES          5                   // esp_ota_mark_app_valid_cancel_rollback() attempts in a row
+#define OTA_CONFIRM_MARK_RETRY_MS       500
+#define OTA_CONFIRM_RETRY_AFTER_FAIL_MS (30 * 1000)         // Next round of attempts after all of them failed
+
+static_assert(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS > OTA_CONFIRM_FALLBACK_MS + 60 * 1000,
+              "the rollback deadline must come well after the confirm fallback");
 
 static std::atomic<bool> ota_httpd_started(false);         // Set by register_server_ota_sdcard_uri()
+static std::atomic<bool> ota_flow_settled(false);          // Set by OtaConfirmFlowSettled()
+static std::atomic<bool> ota_up_seen(false);               // WiFi IP + web server seen up by task_ota_confirm
+static std::atomic<uint32_t> ota_up_since_tick(0);         // xTaskGetTickCount() when ota_up_seen was set
+static std::mutex ota_confirm_mutex;                       // One otadata write at a time (confirm task, reboot, handlers)
+
+typedef enum {
+    OTA_CONFIRM_NOT_PENDING,    // Nothing to confirm (confirmed earlier, USB flash, no otadata)
+    OTA_CONFIRM_DONE_NOW,       // Confirmed by this call
+    OTA_CONFIRM_NOT_READY,      // Pending verify, the confirm conditions do not hold yet
+    OTA_CONFIRM_FAILED,         // Conditions hold, but writing otadata failed (all attempts)
+} ota_confirm_result_t;
 
 
 /* True if the running app waits to be confirmed (ESP_OTA_IMG_PENDING_VERIFY). esp_ota_begin() refuses an update
@@ -371,34 +460,172 @@ static bool ota_sta_has_ip(void)
 }
 
 
+void OtaConfirmFlowSettled(const char *why)
+{
+    if (!ota_flow_settled.exchange(true) && ota_running_app_pending_verify()) {
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, std::string("New firmware: flow start settled (") + why + ")");
+    }
+}
+
+
+/* True if the confirm conditions hold now (see "App rollback" above). why_not (optional) gets what is missing. */
+static bool ota_confirm_conditions_hold(std::string *why_not)
+{
+    std::string missing;
+    if (!ota_sta_has_ip()) {
+        missing = "WiFi has no IP address";
+    }
+    else if (!ota_httpd_started) {
+        missing = "web server not started";
+    }
+    else if (!ota_flow_settled) {
+        if (!ota_up_seen) {
+            missing = "first flow round not finished";
+        }
+        else {
+            uint32_t up_ms = pdTICKS_TO_MS(xTaskGetTickCount() - ota_up_since_tick.load());
+            if (up_ms < OTA_CONFIRM_FALLBACK_MS) {
+                missing = "first flow round not finished (or " + std::to_string((OTA_CONFIRM_FALLBACK_MS - up_ms + 999) / 1000) +
+                          " s more with WiFi and web server up)";
+            }
+        }
+    }
+    if (why_not != NULL) {
+        *why_not = missing;
+    }
+    return missing.empty();
+}
+
+
+/* esp_ota_mark_app_valid_cancel_rollback() with a few retries (an otadata flash write can fail once) */
+static esp_err_t ota_mark_valid_with_retries(void)
+{
+    esp_err_t err = ESP_FAIL;
+    for (int i = 1; i <= OTA_CONFIRM_MARK_TRIES; i++) {
+        err = esp_ota_mark_app_valid_cancel_rollback();
+        if (err == ESP_OK) {
+            break;
+        }
+        ESP_LOGW(TAG, "Marking the firmware valid failed (%s), attempt %d of %d", esp_err_to_name(err), i, OTA_CONFIRM_MARK_TRIES);
+        if (i < OTA_CONFIRM_MARK_TRIES) {
+            vTaskDelay(pdMS_TO_TICKS(OTA_CONFIRM_MARK_RETRY_MS));
+        }
+    }
+    return err;
+}
+
+
+/* Confirm the running app if it is pending verify and the confirm conditions hold. context: who asks (log). */
+static ota_confirm_result_t ota_try_confirm(const char *context, std::string *why_not = NULL)
+{
+    std::lock_guard<std::mutex> lock(ota_confirm_mutex);
+    if (!ota_running_app_pending_verify()) {
+        return OTA_CONFIRM_NOT_PENDING;
+    }
+    if (!ota_confirm_conditions_hold(why_not)) {
+        return OTA_CONFIRM_NOT_READY;
+    }
+    esp_err_t err = ota_mark_valid_with_retries();
+    if (err != ESP_OK) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Confirming the new firmware failed (") + esp_err_to_name(err) + ", " +
+                                                context + "): a restart now goes back to the previous firmware");
+        if (why_not != NULL) {
+            *why_not = std::string("marking the firmware valid failed (") + esp_err_to_name(err) + ")";
+        }
+        return OTA_CONFIRM_FAILED;
+    }
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, std::string("New firmware confirmed (WiFi, web server and flow start are up; ") + context +
+                                           "), rollback cancelled");
+    return OTA_CONFIRM_DONE_NOW;
+}
+
+
+/* Before a planned reboot: confirm the app if it is pending verify and the conditions hold, else say that the reboot
+ * makes the bootloader go back to the previous firmware. */
+static void ota_before_reboot(const char *context)
+{
+    std::string why_not;
+    ota_confirm_result_t r = ota_try_confirm(context, &why_not);
+    if ((r == OTA_CONFIRM_NOT_READY) || (r == OTA_CONFIRM_FAILED)) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("Reboot (") + context + ") while the new firmware is not confirmed (" +
+                                               why_not + "): the bootloader goes back to the previous firmware");
+    }
+}
+
+
+/* For handlers that would reboot (/reboot, /ota firmware): true if the app is not pending verify (any more).
+ * Otherwise the reply text for a 503 goes to msg. */
+static bool ota_reboot_allowed(const char *context, std::string &msg)
+{
+    std::string why_not;
+    ota_confirm_result_t r = ota_try_confirm(context, &why_not);
+    if ((r == OTA_CONFIRM_NOT_PENDING) || (r == OTA_CONFIRM_DONE_NOW)) {
+        return true;
+    }
+    msg = "The running firmware was just updated and is not confirmed yet (" + why_not + "). A reboot now would make the "
+          "bootloader go back to the previous firmware, so it is refused. Try again in a minute or two (the log says "
+          "\"New firmware confirmed\" once it is). If it is never confirmed, the previous firmware comes back by itself "
+          "within " + std::to_string(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS / 60000) + " minutes.\n";
+    return false;
+}
+
+
 static void task_ota_confirm(void *pvParameter)
 {
     const TickType_t start = xTaskGetTickCount();
+    TickType_t next_try = start;
 
     while (true) {
-        if (ota_httpd_started && ota_sta_has_ip()) {
-            esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
-            if (err == ESP_OK) {
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "New firmware confirmed (WiFi and web server are up), rollback cancelled");
+        const TickType_t now = xTaskGetTickCount();
+        if (!ota_up_seen && ota_httpd_started && ota_sta_has_ip()) {
+            ota_up_since_tick = now;
+            ota_up_seen = true;
+            if (!ota_flow_settled) {
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "New firmware: WiFi and web server are up, confirmed once the first flow "
+                                                       "round finishes (at most " + std::to_string(OTA_CONFIRM_FALLBACK_MS / 1000) +
+                                                       " s from now)");
             }
-            else {
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Confirming the new firmware failed (" + std::string(esp_err_to_name(err)) +
-                                                        "): the next restart goes back to the previous firmware");
-            }
-            break;
         }
 
-        if ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS)) {
+        // Conditions first: ota_try_confirm() reads otadata from flash. Nothing else can confirm before they hold.
+        if (((int32_t)(now - next_try) >= 0) && ota_confirm_conditions_hold(NULL)) {
+            ota_confirm_result_t r = ota_try_confirm("confirm task");
+            if (r == OTA_CONFIRM_NOT_PENDING) {
+                break; // Confirmed by a reboot or a handler in the meantime
+            }
+            if (r == OTA_CONFIRM_DONE_NOW) {
+                // An update staged on the card before (update.txt) waits for a boot of a confirmed firmware (CheckUpdate()):
+                // nothing else reboots, so reboot now to install it
+                if (!isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && FileExists("/sdcard/update.txt")) {
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "A card update (update.txt) was left for the boot after the "
+                                                           "confirmation: rebooting to install it");
+                    doReboot();
+                }
+                break;
+            }
+            if (r == OTA_CONFIRM_FAILED) {
+                next_try = now + pdMS_TO_TICKS(OTA_CONFIRM_RETRY_AFTER_FAIL_MS);
+            }
+        }
+
+        TickType_t deadline = start + pdMS_TO_TICKS(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS);
+        if (ota_up_seen) {
+            TickType_t up_deadline = ota_up_since_tick.load() + pdMS_TO_TICKS(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS);
+            if ((int32_t)(up_deadline - deadline) > 0) {
+                deadline = up_deadline;
+            }
+        }
+        if ((int32_t)(now - deadline) >= 0) {
             if (!esp_ota_check_rollback_is_possible()) {
                 // No other valid app to go back to: restarting would not help, keep this one
-                ESP_LOGE(TAG, "New firmware not confirmed in time (no WiFi IP or web server), but no previous firmware "
-                              "to roll back to: keeping it");
-                esp_ota_mark_app_valid_cancel_rollback();
+                ESP_LOGE(TAG, "New firmware not confirmed in time, but no previous firmware to roll back to: keeping it");
+                std::lock_guard<std::mutex> lock(ota_confirm_mutex);
+                ota_mark_valid_with_retries();
                 break;
             }
             // ESP_LOG only: no card or LogFile lock that could hang the restart
-            ESP_LOGE(TAG, "New firmware not confirmed within %d s (no WiFi IP or web server): rolling back to the "
-                          "previous firmware", OTA_ROLLBACK_CONFIRM_TIMEOUT_MS / 1000);
+            ESP_LOGE(TAG, "New firmware not confirmed in time (no WiFi IP, no web server, or a write error): rolling back "
+                          "to the previous firmware");
             esp_rom_printf("%s: rollback to the previous firmware\n", TAG);
             ota_arm_reset_backstop(OTA_DIRECT_BACKSTOP_RESTART_MS); // The restart may hang on a lock (WiFi, card)
             esp_ota_mark_app_invalid_rollback_and_reboot(); // Only returns on failure
@@ -438,16 +665,19 @@ void CheckOTAUpdate(void)
     print_sha256(sha_256, "SHA-256 for current firmware: ");
 
     if (!ota_running_app_pending_verify()) {
-        return; // Confirmed earlier, flashed over USB (ESP_OTA_IMG_UNDEFINED) or no otadata: nothing to do
+        return; // Confirmed earlier, flashed over USB (made valid by the bootloader) or no otadata: nothing to do
     }
 
-    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New firmware: confirmed once WiFi has an IP address and the web server runs, "
-                                           "else back to the previous firmware in " +
-                                           std::to_string(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS / 1000) + " s");
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New firmware: confirmed once WiFi has an IP address, the web server runs and the first "
+                                           "flow round finished (or " + std::to_string(OTA_CONFIRM_FALLBACK_MS / 1000) +
+                                           " s after WiFi and web server are up), else back to the previous firmware after " +
+                                           std::to_string(OTA_ROLLBACK_CONFIRM_TIMEOUT_MS / 1000) + " s. Do not reboot or "
+                                           "power it off until then: that also goes back");
     if (xTaskCreate(&task_ota_confirm, "ota_confirm", OTA_ROLLBACK_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 2, NULL) != pdPASS) {
         // Without the task nothing confirms the app: the next restart would roll back. Keep the running app.
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cannot create the firmware confirm task: confirming the new firmware now");
-        esp_ota_mark_app_valid_cancel_rollback();
+        std::lock_guard<std::mutex> lock(ota_confirm_mutex);
+        ota_mark_valid_with_retries();
     }
 }
 
@@ -629,6 +859,14 @@ esp_err_t handler_ota_update(httpd_req_t *req)
 
         if (filetype == "BIN")
         {
+            // The web page reboots after this to install the update: refuse while this firmware is not confirmed, as that
+            // reboot would go back to the previous firmware (and CheckUpdate() would not install it before the confirmation)
+            std::string pending_msg;
+            if (!ota_reboot_allowed("/ota", pending_msg)) {
+                DeleteFile(fn);
+                return ota_send_error(req, "503 Service Unavailable", "Update refused: " + pending_msg);
+            }
+
            	FILE *pfile;
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Update for reboot");
             pfile = fopen("/sdcard/update.txt", "w");
@@ -808,6 +1046,7 @@ void task_reboot(void *DeleteMainFlow)
 
 void doReboot()
 {
+    ota_before_reboot("reboot"); // A not yet confirmed firmware: confirm now if possible, else the reboot rolls back
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Reboot triggered by Software (5s)");
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Reboot in 5sec");
 
@@ -823,6 +1062,7 @@ void doReboot()
 
 void doRebootOTA()
 {
+    ota_before_reboot("OTA reboot"); // A not yet confirmed firmware: confirm now if possible, else the reboot rolls back
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Reboot in 5sec");
 
     Camera.LightOnOff(false);
@@ -846,6 +1086,12 @@ esp_err_t handler_reboot(httpd_req_t *req)
     #endif    
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "handler_reboot");
+
+    std::string pending_msg;
+    if (!ota_reboot_allowed("/reboot", pending_msg)) {
+        return ota_send_error(req, "503 Service Unavailable", "Reboot refused: " + pending_msg);
+    }
+
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "!!! System will restart within 5 sec!!!");
 
     std::string response = 
@@ -877,12 +1123,13 @@ esp_err_t handler_reboot(httpd_req_t *req)
  *   curl -H "Content-Type: application/octet-stream" --data-binary @firmware.bin http://<host>/ota_direct
  * - Content-Type must be application/octet-stream. A web page on another site can only send that with a CORS
  *   preflight, which this server does not answer, so it cannot flash the device (basic auth is off by default).
- * - The image must be an app for this chip and of this project (same project_name as the running firmware);
- *   ?force=1 skips the project name check (e.g. to go back to the upstream firmware).
+ * - The image must be an app for this chip, of this project (same project_name) and carry this fork's marker
+ *   (aiote_fork_app_desc, see ota_check_image()); ?force=1 skips the project name and marker checks (e.g. to go back
+ *   to the upstream firmware, which then needs the stock partition table and card: see docs/FLASHING.md).
  * - The Host header must be the device's IP address or hostname (basic_auth_host_ok(): no DNS rebinding).
- * - The new app is confirmed only once WiFi has an IP address and the web server runs, else the bootloader goes
- *   back to the previous app (see "App rollback" above). While the running app is not confirmed yet, an update
- *   is refused (503).
+ * - The new app is confirmed only once WiFi has an IP address, the web server runs and the flow start settled (or
+ *   OTA_CONFIRM_FALLBACK_MS later), else the bootloader goes back to the previous app (see "App rollback" above).
+ *   While the running app is not confirmed yet, an update is refused (503).
  */
 #define OTA_DIRECT_BUFSIZE              SERVER_OTA_SCRATCH_BUFSIZE  // Chunk size; reuses ota_write_data (see handler)
 #define OTA_DIRECT_MAX_RECV_TIMEOUTS    6               // Consecutive recv timeouts (recv_wait_timeout each) before giving up
@@ -1040,10 +1287,8 @@ static bool ota_direct_force(httpd_req_t *req)
  * concurrently: httpd runs one handler at a time and no handler here is asynchronous. */
 static esp_err_t handler_ota_direct(httpd_req_t *req)
 {
-    const size_t app_desc_offset = sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t);
-    const size_t image_min_len = app_desc_offset + sizeof(esp_app_desc_t);
-    static_assert(OTA_DIRECT_BUFSIZE >= sizeof(esp_image_header_t) + sizeof(esp_image_segment_header_t) + sizeof(esp_app_desc_t),
-                  "first chunk must hold the image header and app descriptor");
+    const size_t image_min_len = ota_image_check_len;
+    static_assert(OTA_DIRECT_BUFSIZE >= ota_image_check_len, "first chunk must hold the image header and both descriptions");
 
     ota_direct_log(ESP_LOG_INFO, "ota_direct: firmware upload, " + std::to_string(req->content_len) + " bytes");
 
@@ -1061,7 +1306,9 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
 
     if (ota_running_app_pending_verify()) { // esp_ota_begin() would refuse (ESP_ERR_OTA_ROLLBACK_INVALID_STATE)
         return ota_direct_fail(req, "503 Service Unavailable", "the running firmware is not confirmed yet (it is once WiFi "
-                "and the web server are up, within a few seconds); try again in a minute", req->content_len, false);
+                "and the web server are up and the first flow round finished, at most " +
+                std::to_string(OTA_CONFIRM_FALLBACK_MS / 1000) + " s after WiFi and the web server are up); try again in a "
+                "minute or two", req->content_len, false);
     }
 
     const esp_partition_t *update_partition = esp_ota_get_next_update_partition(NULL);
@@ -1094,34 +1341,20 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
     }
     remaining -= filled;
 
-    // Copies: the buffer has no alignment guarantee for the 32 bit fields of esp_app_desc_t
-    esp_image_header_t image_header;
-    esp_app_desc_t app_desc;
-    memcpy(&image_header, buf, sizeof(image_header));
-    memcpy(&app_desc, buf + app_desc_offset, sizeof(app_desc));
-
-    if ((image_header.magic != ESP_IMAGE_HEADER_MAGIC) || (app_desc.magic_word != ESP_APP_DESC_MAGIC_WORD)) {
-        return ota_direct_fail(req, "400 Bad Request", "not an ESP32 app image (use firmware.bin, not the zip)", remaining, false);
+    std::string hard_err, soft_err, new_version;
+    ota_check_image(buf, filled, hard_err, soft_err, new_version);
+    if (!hard_err.empty()) {
+        return ota_direct_fail(req, "400 Bad Request", hard_err, remaining, false);
     }
-
-    if ((int)image_header.chip_id != CONFIG_IDF_FIRMWARE_CHIP_ID) {
-        return ota_direct_fail(req, "400 Bad Request", "image is for another chip (chip id " + std::to_string((int)image_header.chip_id) +
-                ", this is " + std::to_string(CONFIG_IDF_FIRMWARE_CHIP_ID) + ")", remaining, false);
-    }
-
-    std::string new_project(app_desc.project_name, strnlen(app_desc.project_name, sizeof(app_desc.project_name)));
-    const esp_app_desc_t *running_desc = esp_app_get_description();
-    if (strncmp(app_desc.project_name, running_desc->project_name, sizeof(app_desc.project_name)) != 0) {
+    if (!soft_err.empty()) {
         if (!ota_direct_force(req)) {
-            return ota_direct_fail(req, "400 Bad Request", "image is of another project ('" + new_project + "', this is '" +
-                    std::string(running_desc->project_name, strnlen(running_desc->project_name, sizeof(running_desc->project_name))) +
-                    "'); add ?force=1 to flash it anyway", remaining, false);
+            return ota_direct_fail(req, "400 Bad Request", soft_err + "; add ?force=1 to flash it anyway (then the camera "
+                    "may need a USB flash to come back)", remaining, false);
         }
-        ota_direct_log(ESP_LOG_WARN, "ota_direct: flashing project '" + new_project + "' (force=1)");
+        ota_direct_log(ESP_LOG_WARN, "ota_direct: flashing it anyway (force=1): " + soft_err);
     }
 
-    ota_direct_log(ESP_LOG_INFO, "ota_direct: new firmware version: " +
-            std::string(app_desc.version, strnlen(app_desc.version, sizeof(app_desc.version))));
+    ota_direct_log(ESP_LOG_INFO, "ota_direct: new firmware version: " + new_version);
 
     // Stop the flow at a safe point, so no round / camera / SD card access runs during the flash write.
     // If a round does not finish in time (e.g. hangs on a failing card), the flow task is suspended instead.
