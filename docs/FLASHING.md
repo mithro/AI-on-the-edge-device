@@ -37,7 +37,8 @@ Stock firmware has ota_0 at 0x10000 (1900K) and ota_1 at 0x1EB000. If the camera
 went to ota_1, the old otadata (0xD000) says "boot ota_1". With the new table, ota_1 starts at
 0x1D0000, which now holds stale bytes from the old ota_0: the bootloader would try to boot them.
 Writing `ota_data_initial.bin` (all 0xFF) at 0xD000 makes the bootloader start the new image in
-ota_0. Erasing the region does the same: `esptool.py ... erase_region 0xD000 0x2000`.
+ota_0, and on that first boot the bootloader of this firmware records ota_0 as valid in otadata (so
+a USB-flashed firmware needs no confirmation and is never rolled back). Erasing the region does the same: `esptool.py ... erase_region 0xD000 0x2000`.
 
 ## Commands
 
@@ -133,13 +134,42 @@ finds no prevalue in NVS. After the import is committed the file is renamed to
 ## Updates over WiFi
 
 Every OTA update is checked by the camera itself (app rollback): the new firmware starts as
-"pending verify" and is confirmed only once WiFi has an IP address and the web server runs. If that
-does not happen within 5 minutes of boot (it crashes in a loop, never joins WiFi, never starts the
-web server), the camera restarts into the previous firmware by itself. The log says "New firmware
-confirmed" on success. Note: a WiFi network that is down for those 5 minutes after the update also
-makes it go back to the previous firmware; just update again. While a new firmware is not confirmed
-yet (the first seconds after boot), `/ota_direct` answers 503 and a staged card update waits for the
-next boot. This needs the bootloader of this firmware (flashed over USB, see above).
+"pending verify" and is confirmed only once all of these hold:
+
+- WiFi has an IP address and the web server runs, and
+- the first flow round (camera + AI reading, MQTT) has finished, or the flow is not started at all
+  (no `config.ini`, no usable card, init errors, autostart off), or 120 s have passed since WiFi
+  and the web server were up (a flow that is delayed, slow or stuck does not block the
+  confirmation: the camera can still be updated over WiFi).
+
+The log says "New firmware confirmed" on success. If it is not confirmed within 5 minutes of boot,
+or within 5 minutes of WiFi and the web server first coming up, whichever is later (it crashes in a
+loop, never joins WiFi, never starts the web server), the camera restarts into the previous firmware
+by itself. Note: a WiFi network that is down for those 5 minutes after the update also makes it go
+back to the previous firmware; just update again (the same version can be installed again after a
+rollback). This needs the bootloader of this firmware (flashed over USB, see above).
+
+**Any reset before the confirmation goes back to the previous firmware**: a crash or watchdog
+reset, a reboot, and also a power cut or a brownout (a weak supply when WiFi and the camera start
+together) during those first minutes. The bootloader cannot tell these apart from a broken
+firmware. Keep the power stable until the log says "New firmware confirmed"; after a rollback by
+a power problem, just update again. While the new firmware is not confirmed yet:
+
+- `/ota_direct` answers 503;
+- `/reboot` and a firmware update through `/ota` answer 503 (a reboot would go back), unless the
+  conditions above hold by then, in which case the firmware is confirmed first;
+- a reboot from the firmware itself (camera failure, the flow changing the WiFi settings) confirms
+  first if the conditions hold, else logs "Reboot ... while the new firmware is not confirmed ...:
+  the bootloader goes back to the previous firmware";
+- a card update staged before (`update.txt`) is left in place, and the camera reboots once right
+  after the confirmation to install it.
+
+Every update path checks that the image is a firmware of this fork: an ESP32 app image, project
+`AI-on-the-edge`, and the fork marker `aiote-fork/storage-split/1` (a custom app description right
+after the ESP-IDF app description, `aiote_fork_app_desc` in `server_ota.cpp`). Stock
+AI-on-the-Edge-Device images have no marker and are refused: by `/ota_direct` unless `?force=1` is
+added, and always by the card path (`/ota`, logged at boot). Builds of this fork from before the
+marker are refused the same way (use `?force=1` once).
 
 The update endpoints (`/ota_direct`, `/ota`, `/reboot` and the other endpoints that change state)
 only accept requests whose `Host` is the camera's IP address or hostname (`hostname`,
@@ -149,7 +179,8 @@ from web pages, since basic auth is off by default). Use the IP or the hostname 
 - Firmware without a card, or with any card: `POST /ota_direct` streams the `.bin` straight into
   the inactive OTA slot (no card involved):
   `curl -H "Content-Type: application/octet-stream" --data-binary @AI-on-the-edge.bin http://<host>/ota_direct`
-  (add `-u user:pass` with basic auth). Only between builds of this firmware (see above).
+  (add `-u user:pass` with basic auth). Only between builds of this firmware (see above); other
+  images are refused unless `?force=1` is added.
 - `/ota` (the web page's update) stages every upload in `/sdcard/firmware` and writes
   `/sdcard/update.txt`, both on card partition 2, so it needs a usable card; without one it answers
   503 and points to `/ota_direct`. `.zip` (web page) updates are refused: the web pages are on the

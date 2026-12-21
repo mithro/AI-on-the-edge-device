@@ -389,7 +389,8 @@ extern "C" void app_main(void)
 
     // Check for updates
     // CheckOTAUpdate does not use the SD card, so it always runs: for a freshly flashed firmware it starts task_ota_confirm,
-    // which marks it valid only once WiFi has an IP address and the web server runs (otherwise the bootloader rolls back)
+    // which marks it valid only once WiFi has an IP address, the web server runs and the flow start settled (first round
+    // finished, or OtaConfirmFlowSettled() from the no-flow paths below; else 120 s later). Otherwise the bootloader rolls back.
     // ********************************************
     CheckOTAUpdate();
     if (bSDCardUsable) {
@@ -685,6 +686,7 @@ extern "C" void app_main(void)
     if (bConfigMissing && ((getSystemStatus() & 0xFF) == 0)) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "No " + std::string(CONFIG_FILE) + ": flow (scheduled capture + AI reading) not started. "
                                                 "WiFi and the API run; upload config.ini to /config/ and reboot");
+        OtaConfirmFlowSettled("no config.ini, no flow");
     }
     else if (getSystemStatus() == 0) { // No error flag is set
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Initialization completed successfully");
@@ -701,6 +703,7 @@ extern "C" void app_main(void)
         #ifdef ENABLE_MQTT
             MQTTStartWithoutFlow(); // The flow normally owns MQTT: start it from config.ini so Home Assistant sees the state
         #endif //ENABLE_MQTT
+        OtaConfirmFlowSettled("no flow (init errors or no card)");
         // TODO(fork): /capture, /capture_with_flashlight, /stream and /img_tmp/raw.jpg use the built-in camera defaults here
         // (VGA, quality 12, LED intensity 4096): the [TakeImage] camera settings are only applied by ClassFlowTakeImage::ReadParameter,
         // which also allocates the raw image buffer and may switch to demo mode from card files. Applying them without the flow

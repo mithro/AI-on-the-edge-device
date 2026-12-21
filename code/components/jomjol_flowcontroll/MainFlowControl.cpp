@@ -24,6 +24,7 @@
 #include "server_GPIO.h"
 
 #include "server_file.h"
+#include "server_ota.h"
 
 #include "read_wlanini.h"
 #include "connect_wlan.h"
@@ -1875,6 +1876,7 @@ void task_autodoFlow(void *pvParameter)
 #endif
             flowisrunning = true;
             doflow();
+            OtaConfirmFlowSettled("first flow round finished"); // A just updated firmware may now be confirmed
             // fork (storage split): no old log / data files to remove any more; the message log
             // and the data CSV are rings of preallocated day slots on card partition 2.
         }
@@ -1917,6 +1919,7 @@ void task_autodoFlow(void *pvParameter)
         }
     }
 
+    OtaConfirmFlowSettled("flow autostart off"); // No rounds: a just updated firmware is confirmed without one
     flowEnterIdle(); // Idle loop below holds nothing and is never left
     while (1)
     {
