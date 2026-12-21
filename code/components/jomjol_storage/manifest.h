@@ -4,10 +4,14 @@
 // Blank lines and '#' comments (whole line or from a token starting with '#') are ignored,
 // and so are unknown keys. Anything else that is wrong rejects the whole manifest.
 //
-// Sanity caps (so a bad manifest cannot make the firmware allocate huge tables and crash-loop):
+// Sanity caps (so a bad manifest cannot make the firmware allocate huge tables and crash-loop;
+// STORAGE_DESIGN.md "Manifests" lists them for the prep tool, which must enforce the same):
+//   every line: bytes a multiple of 512
 //   ext=txt: slots 1..400 (PreallocTextLog::MAX_SLOTS), bytes 4096..256 MiB
 //   ext=jpg: slots 1..1000000, bytes 1024..8 MiB (PreallocImageStore::MAX_SLOT_BYTES)
-//   no ext:  slots 1..1000000, bytes 512..256 MiB (the writers check their own caps again)
+//   no ext:  takes default_ext (and its caps) when given; otherwise slots 1..1000000 and bytes
+//            512..256 MiB (the writers check their own caps again)
+// The firmware parses the log manifest with default_ext "txt" and the image manifest with "jpg".
 #pragma once
 #include <cstdint>
 #include <string>
@@ -23,6 +27,6 @@ struct ManifestEntry {
 
 // Returns false (and clears out) on any error; error then says which line and why.
 bool parse_manifest(const std::string &text, std::vector<ManifestEntry> &out,
-                    std::string *error = nullptr);
+                    std::string *error = nullptr, const char *default_ext = nullptr);
 const ManifestEntry *manifest_find(const std::vector<ManifestEntry> &entries,
                                    const std::string &kind);

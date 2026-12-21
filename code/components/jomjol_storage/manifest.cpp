@@ -91,8 +91,12 @@ bool fail(std::string *error, unsigned line, const char *why, std::vector<Manife
 }  // namespace
 
 bool parse_manifest(const std::string &text, std::vector<ManifestEntry> &out,
-                    std::string *error)
+                    std::string *error, const char *default_ext)
 {
+    const std::string def = default_ext ? default_ext : "";
+    if (!def.empty() && def != "txt" && def != "jpg") {
+        return fail(error, 0, "bad default ext", out);
+    }
     out.clear();
     if (error) {
         error->clear();
@@ -188,6 +192,9 @@ bool parse_manifest(const std::string &text, std::vector<ManifestEntry> &out,
         }
         if (!have_kind || !have_dir || !have_slots || !have_bytes) {
             return fail(error, line_no, "missing kind, dir, slots or bytes", out);
+        }
+        if (!have_ext) {
+            e.ext = def;
         }
         if (e.ext == "txt") {
             if (e.slots > MAX_TEXT_SLOTS) {

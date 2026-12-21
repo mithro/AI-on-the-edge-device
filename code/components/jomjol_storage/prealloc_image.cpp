@@ -195,42 +195,73 @@ bool PreallocImageStore::begin(time_t now)
     return begin_locked(now);
 }
 
+PreallocImageStore::BeginStatus PreallocImageStore::begin_step(time_t now)
+{
+    BusyGuard guard(busy_);
+    if (!guard.ok) {
+        return BEGIN_NOT_READY;
+    }
+    return begin_step_locked(now);
+}
+
 bool PreallocImageStore::begin_locked(time_t now)
 {
+    begin_active_ = false;   // a whole begin() starts afresh
+    BeginStatus st;
+    do {
+        st = begin_step_locked(now);
+    } while (st == BEGIN_MORE);
+    return st == BEGIN_DONE && begin_found_;
+}
+
+PreallocImageStore::BeginStatus PreallocImageStore::begin_step_locked(time_t now)
+{
     if (!PreallocTextLog::clock_valid(now)) {
-        return false;   // images and index days need a set clock; call again after sync
+        return BEGIN_NOT_READY;   // images and index days need a set clock; call again after sync
     }
     unsigned days = index_ ? index_->slot_count() : 0;
     if (slot_count_ == 0 || days == 0) {
         next_slot_ = 0;
         started_ = slot_count_ != 0;
-        return false;
+        begin_found_ = false;
+        begin_active_ = false;
+        return started_ ? BEGIN_DONE : BEGIN_NOT_READY;
     }
-    long today = PreallocTextLog::day_number(now);
+    if (!begin_active_) {
+        begin_active_ = true;
+        begin_today_ = PreallocTextLog::day_number(now);
+        begin_back_ = 0;
+        begin_error_ = false;
+    }
     MatchCtx ctx = {&kind_, slot_count_, 0};
     std::string line;
-    bool error = false, found = false;
-    uint32_t slot = 0;
-    for (unsigned back = 0; back < days && !found; back++) {
-        switch (index_->find_last_status(today - (long)back, match_kind, &ctx, line)) {
-        case PreallocTextLog::FIND_FOUND:
-            found = true;
-            slot = ctx.slot;
-            break;
-        case PreallocTextLog::FIND_ERROR:
-            error = true;   // a newer line may be in that day: keep looking, but do not trust
-            break;
-        default:
-            break;
-        }
+    bool found = false;
+    switch (index_->find_last_status(begin_today_ - (long)begin_back_, match_kind, &ctx, line)) {
+    case PreallocTextLog::FIND_FOUND:
+        found = true;
+        break;
+    case PreallocTextLog::FIND_ERROR:
+        begin_error_ = true;   // a newer line may be in that day: keep looking, but do not trust
+        break;
+    default:
+        break;
     }
-    if (error && ++begin_errors_ < MAX_BEGIN_ERRORS) {
-        return false;
+    begin_back_++;
+    if (!found && begin_back_ < days) {
+        return BEGIN_MORE;
+    }
+    begin_active_ = false;
+    // A found line is the newest of this kind only if no newer day failed to read (and with
+    // nothing found, a day that failed may hold one): retry; after MAX_BEGIN_ERRORS rounds go
+    // with what was found.
+    if (begin_error_ && ++begin_errors_ < MAX_BEGIN_ERRORS) {
+        return BEGIN_NOT_READY;
     }
     begin_errors_ = 0;
-    next_slot_ = found ? (slot + 1) % slot_count_ : 0;
+    begin_found_ = found;
+    next_slot_ = found ? (ctx.slot + 1) % slot_count_ : 0;
     started_ = true;
-    return found;
+    return BEGIN_DONE;
 }
 
 std::string PreallocImageStore::slot_path(uint32_t slot) const
@@ -240,6 +271,11 @@ std::string PreallocImageStore::slot_path(uint32_t slot) const
     return root_ + "/" + dir_ + name;
 }
 
+bool PreallocImageStore::check_jpeg(const uint8_t *jpeg, size_t len) const
+{
+    return slot_count_ != 0 && jpeg && len <= max_image_bytes() && is_jpeg(jpeg, len);
+}
+
 bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t *jpeg,
                               size_t len, uint32_t *slot_out)
 {
@@ -247,7 +283,7 @@ bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t
     if (!guard.ok) {
         return false;
     }
-    if (!resolver_ || slot_count_ == 0 || !jpeg || len > max_image_bytes() || !is_jpeg(jpeg, len)) {
+    if (!resolver_ || !check_jpeg(jpeg, len)) {
         return false;
     }
     if (!PreallocTextLog::clock_valid(now)) {
@@ -261,12 +297,64 @@ bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t
     }
     uint32_t slot = next_slot_ % slot_count_;
     Extent e;
-    if (!resolver_->resolve(slot_path(slot), e) || !e.dev) {
+    if (!slot_extent(slot, e) && !resolve_slot(slot, e)) {
         return false;
     }
     next_slot_ = (slot + 1) % slot_count_;
     if (slot_out) {
         *slot_out = slot;
+    }
+    return write_locked(now, slot, e, name, jpeg, len);
+}
+
+bool PreallocImageStore::reserve(time_t now, const uint8_t *jpeg, size_t len, uint32_t *slot)
+{
+    BusyGuard guard(busy_);
+    if (!guard.ok || !slot || !check_jpeg(jpeg, len) || !PreallocTextLog::clock_valid(now) ||
+        !started_) {
+        return false;
+    }
+    *slot = next_slot_ % slot_count_;
+    next_slot_ = (*slot + 1) % slot_count_;
+    return true;
+}
+
+bool PreallocImageStore::write_reserved(time_t now, uint32_t slot, const Extent &e,
+                                        const std::string &name, const uint8_t *jpeg, size_t len)
+{
+    BusyGuard guard(busy_);
+    if (!guard.ok || slot >= slot_count_ || !check_jpeg(jpeg, len) ||
+        !PreallocTextLog::clock_valid(now)) {
+        return false;
+    }
+    return write_locked(now, slot, e, name, jpeg, len);
+}
+
+bool PreallocImageStore::resolve_slot(uint32_t slot, Extent &e) const
+{
+    return resolver_ && slot < slot_count_ && resolver_->resolve(slot_path(slot), e) && e.dev;
+}
+
+bool PreallocImageStore::slot_extent(uint32_t slot, Extent &e) const
+{
+    if (!layout_known_ || slot >= slot_count_) {
+        return false;
+    }
+    uint32_t rel = slot >= verify_from_ ? slot - verify_from_ : slot + slot_count_ - verify_from_;
+    if (rel >= verified_) {
+        return false;
+    }
+    e.dev = layout_.dev;
+    e.first_lba = layout_.first_lba + slot * layout_.stride;   // probe_layout() checked the range
+    e.sector_count = slot_sectors();
+    return true;
+}
+
+bool PreallocImageStore::write_locked(time_t now, uint32_t slot, const Extent &e,
+                                      const std::string &name, const uint8_t *jpeg, size_t len)
+{
+    if (!e.dev) {
+        return false;
     }
     const uint32_t sectors = (uint32_t)((len + TRAILER_BYTES + SECTOR - 1) / SECTOR);
     if (sectors > e.sector_count) {
@@ -276,6 +364,7 @@ bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t
     for (uint32_t s = 0; s < full;) {
         uint32_t n = full - s < IO_CHUNK_SECTORS ? full - s : IO_CHUNK_SECTORS;
         if (!e.dev->write(e.first_lba + s, jpeg + (size_t)s * SECTOR, n)) {
+            layout_known_ = false;   // re-probe before computing extents again
             return false;
         }
         s += n;
@@ -297,6 +386,7 @@ bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t
             put_le(t + 16, crc32(jpeg, len), 4);
         }
         if (!e.dev->write(e.first_lba + s, tail, 1)) {
+            layout_known_ = false;
             return false;
         }
     }
@@ -310,6 +400,111 @@ bool PreallocImageStore::save(time_t now, const std::string &name, const uint8_t
     char nums[32];
     snprintf(nums, sizeof(nums), ",%u,%u,", (unsigned)slot, (unsigned)len);
     return index_->append(now, std::string(head) + kind_ + nums + n);
+}
+
+// ---- computed layout ---------------------------------------------------------------------
+
+bool PreallocImageStore::layout_matches(const Layout &l, uint32_t slot, const Extent &e) const
+{
+    return e.dev == l.dev && e.sector_count >= slot_sectors() &&
+           (uint64_t)e.first_lba == (uint64_t)l.first_lba + (uint64_t)slot * l.stride;
+}
+
+bool PreallocImageStore::probe_layout(Layout &out) const
+{
+    if (!resolver_ || slot_count_ == 0) {
+        return false;
+    }
+    Extent e0;
+    if (!resolve_slot(0, e0) || e0.sector_count < slot_sectors()) {
+        return false;
+    }
+    Layout l;
+    l.dev = e0.dev;
+    l.first_lba = e0.first_lba;
+    l.stride = slot_sectors();
+    if (slot_count_ > 1) {
+        Extent e1;
+        if (!resolve_slot(1, e1) || e1.dev != e0.dev || e1.first_lba <= e0.first_lba ||
+            e1.first_lba - e0.first_lba < slot_sectors()) {
+            return false;
+        }
+        l.stride = e1.first_lba - e0.first_lba;
+    }
+    // The last slot's sectors must stay in 32-bit LBAs (slot_extent() computes in 32 bits).
+    const uint64_t last_end = (uint64_t)l.first_lba + (uint64_t)(slot_count_ - 1) * l.stride + slot_sectors();
+    if (last_end > 0xffffffffULL) {
+        return false;
+    }
+    const uint32_t samples[3] = {1, slot_count_ / 2, slot_count_ - 1};
+    for (uint32_t s : samples) {
+        if (s == 0 || s >= slot_count_) {
+            continue;
+        }
+        Extent e;
+        if (!resolve_slot(s, e) || !layout_matches(l, s, e)) {
+            return false;
+        }
+    }
+    out = l;
+    return true;
+}
+
+bool PreallocImageStore::probe_range(const Layout &l, uint32_t first, uint32_t count) const
+{
+    if (slot_count_ == 0) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t s = (uint32_t)(((uint64_t)first + i) % slot_count_);
+        Extent e;
+        if (!resolve_slot(s, e) || !layout_matches(l, s, e)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void PreallocImageStore::set_layout(const Layout &l)
+{
+    if (layout_failed_ || slot_count_ == 0 || !l.dev || l.stride < slot_sectors()) {
+        return;
+    }
+    layout_ = l;
+    layout_known_ = true;
+    verify_from_ = next_slot_ % slot_count_;
+    verified_ = 0;
+}
+
+bool PreallocImageStore::verify_range(Layout &l, uint32_t &first, uint32_t &count, uint32_t max) const
+{
+    if (!layout_known_ || verified_ >= slot_count_ || max == 0) {
+        return false;
+    }
+    l = layout_;
+    first = (uint32_t)(((uint64_t)verify_from_ + verified_) % slot_count_);
+    count = slot_count_ - verified_ < max ? slot_count_ - verified_ : max;
+    return true;
+}
+
+void PreallocImageStore::verify_done(const Layout &l, uint32_t first, uint32_t count, bool ok)
+{
+    if (!layout_known_ || l.dev != layout_.dev || l.first_lba != layout_.first_lba ||
+        l.stride != layout_.stride ||
+        first != (uint32_t)(((uint64_t)verify_from_ + verified_) % slot_count_)) {
+        return;   // the layout was dropped or set again meanwhile
+    }
+    if (!ok) {
+        layout_known_ = false;
+        layout_failed_ = true;   // not laid out as the prep tool does: resolve every slot
+        return;
+    }
+    verified_ = verified_ + count > slot_count_ ? slot_count_ : verified_ + count;
+}
+
+void PreallocImageStore::drop_layout()
+{
+    layout_known_ = false;
 }
 
 bool PreallocImageStore::read(uint32_t slot, size_t len, std::vector<uint8_t> &out,
@@ -338,13 +533,32 @@ bool PreallocImageStore::read(uint32_t slot, size_t len, uint8_t *buf, size_t bu
     return read_locked(slot, len, buf, unix_time);
 }
 
+bool PreallocImageStore::read_extent(uint32_t slot, const Extent &e, size_t len, uint8_t *buf,
+                                     size_t buf_len, long long unix_time)
+{
+    BusyGuard guard(busy_);
+    if (!guard.ok || !buf || buf_len < len || slot >= slot_count_ || len < 4 ||
+        len > max_image_bytes()) {
+        return false;
+    }
+    return read_extent_locked(e, len, buf, unix_time);
+}
+
 bool PreallocImageStore::read_locked(uint32_t slot, size_t len, uint8_t *buf, long long unix_time)
 {
     if (!resolver_ || slot >= slot_count_ || len < 4 || len > max_image_bytes()) {
         return false;
     }
     Extent e;
-    if (!resolver_->resolve(slot_path(slot), e) || !e.dev) {
+    if (!slot_extent(slot, e) && !resolve_slot(slot, e)) {
+        return false;
+    }
+    return read_extent_locked(e, len, buf, unix_time);
+}
+
+bool PreallocImageStore::read_extent_locked(const Extent &e, size_t len, uint8_t *buf, long long unix_time)
+{
+    if (!e.dev || len < 4 || len > max_image_bytes()) {
         return false;
     }
     const uint32_t sectors = (uint32_t)((len + TRAILER_BYTES + SECTOR - 1) / SECTOR);

@@ -45,7 +45,9 @@ esp_err_t sd_partitions_init_error(void);
 // row). From then on until reboot every partition reads as unmounted, FatFS gets
 // STA_NOINIT and raw I/O fails at once with ESP_ERR_INVALID_STATE. Cheap: no card access.
 bool sd_partitions_card_failed(void);
-// Ask the card for its status (CMD13). ESP_OK if it answers.
+// Ask the card for its status (CMD13). ESP_OK if it answers. ESP_ERR_TIMEOUT if another card
+// access held the card for more than 1.5 s (not counted as a card error); raw I/O and the
+// FatFS driver fail the same way instead of waiting without limit.
 esp_err_t sd_partitions_card_status(void);
 // VFS mount point of a card partition (STORAGE_RO_MOUNT etc.).
 const char *sd_partitions_mount_point(storage_part_t part);

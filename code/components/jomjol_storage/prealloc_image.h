@@ -16,6 +16,19 @@
 // - The class is no longer copyable (it holds a std::atomic); keep it by pointer or in place.
 // - slot_count above MAX_SLOTS or slot_bytes above MAX_SLOT_BYTES (or below 1024) disables the
 //   store instead of clamping.
+// - Round 2 (r2-A), for storage_service:
+//   - begin_step() recovers the ring one index day per call (begin() still does all at once).
+//   - Slot layout: the prep tool lays every kind's slot files out back to back, in slot order.
+//     probe_layout() checks that on a few samples (slots 0, 1, the middle and the last) and
+//     set_layout() then lets slot_extent() compute a slot's sectors (first + slot * stride)
+//     instead of resolving the file through FatFS. Only slots in the verified window (from the
+//     ring position on) are computed; verify_range()/probe_range()/verify_done() extend the
+//     window a few slots at a time (the tick task, without the external mutex while probing).
+//     A mismatch disables computed extents until reboot; a failed write drops the layout so
+//     it is probed again.
+//   - save() is also available in steps (reserve(), slot_extent() or resolve_slot(),
+//     write_reserved()), so a slot that must be resolved can be resolved without the mutex.
+//   - read_extent(): read() with an extent already known.
 //
 // Thread-safety: one external mutex must serialize every call on this store AND every call on
 // its index PreallocTextLog (other users of the index log included, such as HTTP readers):
@@ -49,6 +62,11 @@ public:
     // Returns false without starting when the clock is not set or an index day could not be
     // read (save() then tries again; after 3 such failures it starts with what it found).
     bool begin(time_t now);
+    enum BeginStatus { BEGIN_DONE, BEGIN_MORE, BEGIN_NOT_READY };
+    // One index day of begin() per call (newest first). BEGIN_MORE: call again; BEGIN_DONE:
+    // started() is now true; BEGIN_NOT_READY: clock not set, or an index day could not be read
+    // (after 3 such rounds it starts with what it found, as begin()).
+    BeginStatus begin_step(time_t now);
     // Write the JPEG to the next slot and append an index line
     // "<unix_time>,<kind>,<slot>,<length>,<name>". Skips (returns false) if too big, empty, not
     // a JPEG, or the clock is not set. The ring advances once the slot was resolved, even if a
@@ -61,6 +79,42 @@ public:
     // Same into a caller buffer of at least len bytes.
     bool read(uint32_t slot, size_t len, uint8_t *buf, size_t buf_len, long long unix_time = -1);
     std::string slot_path(uint32_t slot) const;
+
+    // ---- Steps of save() (storage_service) ----
+    // Check the JPEG and take the next slot of the ring (advances it). Needs started().
+    bool reserve(time_t now, const uint8_t *jpeg, size_t len, uint32_t *slot);
+    // Sectors of a slot computed from the verified layout; false when not verified for it.
+    bool slot_extent(uint32_t slot, Extent &e) const;
+    // Resolve a slot file through the resolver. Touches no member state: may run without the
+    // external mutex.
+    bool resolve_slot(uint32_t slot, Extent &e) const;
+    // Write a reserved slot and append its index line. A failed write drops the layout.
+    bool write_reserved(time_t now, uint32_t slot, const Extent &e, const std::string &name,
+                        const uint8_t *jpeg, size_t len);
+    // read() with the slot's extent already known.
+    bool read_extent(uint32_t slot, const Extent &e, size_t len, uint8_t *buf, size_t buf_len,
+                     long long unix_time = -1);
+
+    // ---- Computed slot layout ----
+    struct Layout {
+        BlockDevice *dev = nullptr;
+        uint32_t first_lba = 0;   // slot 0
+        uint32_t stride = 0;      // sectors from one slot to the next
+    };
+    // Resolve slots 0, 1, the middle and the last and check they lie at first + slot * stride
+    // with room for a slot each. No member state touched: may run without the external mutex.
+    bool probe_layout(Layout &out) const;
+    // Resolve count slots from first (wrapping) and compare with l. No member state touched.
+    bool probe_range(const Layout &l, uint32_t first, uint32_t count) const;
+    void set_layout(const Layout &l);   // verified window starts at the ring position
+    // Next range to verify (at most max slots); false when there is nothing to verify.
+    bool verify_range(Layout &l, uint32_t &first, uint32_t &count, uint32_t max) const;
+    // Result of probe_range() for that range (ignored if the layout changed in between).
+    void verify_done(const Layout &l, uint32_t first, uint32_t count, bool ok);
+    void drop_layout();
+    bool layout_known() const { return layout_known_; }
+    bool layout_failed() const { return layout_failed_; }   // fragmented: resolve every slot
+    uint32_t layout_verified() const { return layout_known_ ? verified_ : 0; }
     uint32_t slot_count() const { return slot_count_; }
     uint32_t slot_bytes() const { return slot_bytes_; }
     uint32_t next_slot() const { return next_slot_; }
@@ -74,7 +128,14 @@ public:
 
 private:
     bool begin_locked(time_t now);
+    BeginStatus begin_step_locked(time_t now);
     bool read_locked(uint32_t slot, size_t len, uint8_t *buf, long long unix_time);
+    bool read_extent_locked(const Extent &e, size_t len, uint8_t *buf, long long unix_time);
+    bool write_locked(time_t now, uint32_t slot, const Extent &e, const std::string &name,
+                      const uint8_t *jpeg, size_t len);
+    bool check_jpeg(const uint8_t *jpeg, size_t len) const;
+    uint32_t slot_sectors() const { return (slot_bytes_ + 511) / 512; }
+    bool layout_matches(const Layout &l, uint32_t slot, const Extent &e) const;
 
     ExtentResolver *resolver_;
     std::string root_, kind_;
@@ -84,5 +145,15 @@ private:
     std::string dir_;
     bool started_ = false;
     unsigned begin_errors_ = 0;
+    bool begin_active_ = false;
+    bool begin_error_ = false;
+    long begin_today_ = 0;
+    unsigned begin_back_ = 0;
+    bool begin_found_ = false;
+    Layout layout_;
+    bool layout_known_ = false;
+    bool layout_failed_ = false;
+    uint32_t verify_from_ = 0;
+    uint32_t verified_ = 0;
     std::atomic<bool> busy_{false};
 };

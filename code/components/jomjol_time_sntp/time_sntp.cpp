@@ -67,7 +67,9 @@ void time_sync_notification_cb(struct timeval *tv)
     if (timeWasNotSetAtBoot_PrintStartBlock) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "=================================================");
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "==================== Start ======================");
-        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "== Logs before time sync -> log_1970-01-01.txt ==");
+        // fork (jomjol_storage): lines logged before the sync waited in RAM (8 KiB) and are
+        // written to today's message log just before this block (times 1970-01-01 = uptime).
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "== Lines above with 1970-01-01 times: logged before the time sync ==");
         timeWasNotSetAtBoot_PrintStartBlock = false;
     }
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Time is synced with NTP Server " +

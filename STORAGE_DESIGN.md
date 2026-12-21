@@ -175,10 +175,15 @@ Text append algorithm (PreallocTextLog, `prealloc_text.{h,cpp}`):
    tomorrow's slot at most 128 sectors per call (both configurable), writing zero sectors from the
    old end backwards, 8 sectors per write, and sector 0 (the header) alone and last. So a crash
    mid-clear still leaves "header, text, zeros" (a torn 8-sector write leaves at most a short hole,
-   which step 2 handles), and a re-run finds the remaining end. If `tick()` was not called enough,
-   the day change clears what is left synchronously. The pre-clear costs the oldest retained day
-   its last hours of data (32 slots keep 31 full days). A slot whose header is for a later day
-   (the clock went back) is never pre-cleared.
+   which step 2 handles), and a re-run finds the remaining end. If `tick()` was not called enough
+   (e.g. a power cut across midnight), what is left is cleared when the day is opened: on the
+   device by the tick task, at most 512 sectors per round while the day's lines wait in the RAM
+   line queue (see "storage_service"); without a stager (host tools) synchronously. The pre-clear
+   costs the oldest retained day its last hours of data (32 slots keep 31 full days). A slot whose
+   header is for a later day (the clock went back) is never pre-cleared.
+   Midnight grace: a line whose clock is at most 120 s before the open day's midnight (a clock a
+   second behind, or a line that waited across midnight) goes into the open day instead of
+   reopening yesterday's slot.
 5. If a slot is full, drop further lines for that day, count them, and report the count in the
    log once per hour (syslog still gets everything).
 6. Card failure: after a resolve or I/O error the log stops touching the card for 30 s
@@ -194,7 +199,10 @@ Text append algorithm (PreallocTextLog, `prealloc_text.{h,cpp}`):
    timestamp therefore cannot wipe a retained day. After a long power-off the first 10 minutes of
    lines go into the last day used before it.
 8. Reading: `read_day_chunk()` streams a day through a fixed caller buffer (RAM lines included for
-   the open day), skipping 0x00 bytes (holes). `read_day()` is a convenience capped at 16 KiB.
+   the open day), skipping 0x00 bytes (holes), and always stops after a complete line (for the
+   open day too: while an unfinished line kept at resume is not yet ended with `#TRUNC`, readers
+   stop before it). `read_day()` is a convenience capped at 16 KiB. End searches and
+   `find_last()` (backwards) read 16 sectors per card command.
 9. Limits: at most 400 text slots per kind and 64 KiB blocks; more disables the log instead of
    allocating huge tables (a bad manifest must not crash-loop the device).
 
@@ -202,13 +210,29 @@ Thread-safety: one external mutex for each log, and the image store shares its i
 Each public call is also a try-lock on an atomic flag, so an overlapping call is refused (and an
 append counted as dropped) instead of interleaving.
 
+RAM: each text log's block, one scratch sector and a 16-sector read chunk (12.5 KiB) are in
+PSRAM (`storage_alloc.h`; internal RAM only as a fallback). The card driver copies such buffers
+through its 4 KiB internal bounce buffer. The zero block used for clearing is `const` (flash).
+
 ### Partition 3: images (all preallocated)
 
 - Slot files `/sdcard/img/<kind>/DDD/NNNNNN.jpg`, 1000 files per directory. Kinds and sizes are
   chosen by the prep script from the card size; defaults: `roi` slots of 16 KiB, `raw` slots of
   256 KiB. A slot size must exceed the largest JPEG; if an image does not fit, skip it and log.
-- Write: compute the slot path from the slot number, open via FatFS to get its first cluster,
-  verify contiguity, close, then raw-write the JPEG from the start of the slot in whole sectors.
+- Write: find the slot's sectors (below), then raw-write the JPEG from the start of the slot in
+  whole sectors.
+- Slot sectors: the prep tool allocates each kind's slot files back to back in slot order
+  (directories first), so slot k starts at `first(0) + k * stride`. Once the ring is recovered the
+  tick task resolves slots 0, 1, the middle and the last through FatFS (without the storage
+  mutex) and, if they fit that rule (same device, stride >= the slot's sectors, all within 32-bit
+  LBAs), computes extents from then on. Only slots already verified are computed: a lazy full
+  check resolves 16 slot files per tick (5 s), starting at the ring position and wrapping, and
+  widens the verified window. Slots outside it are resolved through FatFS without the storage
+  mutex (an `f_open` in a 1000-entry directory and a FAT walk). A mismatch found by the full check
+  turns computed extents off until reboot (every save resolves its slot); a probe that fails is
+  retried after 1 min, doubling up to about 1 h; a failed image write drops the layout and it is
+  probed again (the card may have been swapped). The prep tool must keep this order; read_card.py
+  and the tools' tests check it.
   The last sector written ends with a 20-byte trailer: `AIMG`, length (u32 LE), unix time (i64
   LE), CRC-32 of the JPEG (u32 LE); the bytes between the JPEG and the trailer are 0x00, and one
   extra sector is used when the JPEG's last sector has no room. Everything is written once, front
@@ -217,8 +241,11 @@ append counted as dropped) instead of interleaving.
   with FF D9 is refused.
 - Ring: next slot = (last slot + 1) mod count. The last slot used is recovered at boot from the
   newest index line of that kind, searching every day the index retains, newest day first (a day
-  without captures does not restart the ring at 0). If an index day cannot be read, `begin()`
-  does not start (`save()` retries) and after three failures starts with what it found. Each saved
+  without captures does not restart the ring at 0). The tick task does one index day per round
+  (`begin_step()`, mutex taken per day); a save before that finished does the remaining days
+  itself, still one day per mutex hold. If an index day cannot be read, the store does not start
+  (it retries) and after three failed rounds starts with what it found. The ring advances when a
+  slot is reserved, even if resolving or writing it then fails. Each saved
   image appends an index line: `<unix_time>,<kind>,<slot>,<length>,<name>\n` where name is the
   upstream file name (e.g. `20261221-083000_dig1.jpg`). A line ending in `#TRUNC` is ignored.
 - No image is written and no index line appended while the clock is before 2020-01-01; `save()`
@@ -227,6 +254,11 @@ append counted as dropped) instead of interleaving.
 - Readers must use the index length and ignore the tail. The firmware's `read()` checks the
   trailer (magic, length, the index line's time, CRC) and FF D8 / FF D9, so a stale index line
   (slot reused after the ring wrapped) or a torn write never serves the wrong image.
+  `storage_image_read_known()` reads with the time and length a listing already gave (no index
+  search); `storage_image_find()` without a day searches today and yesterday only.
+- Too big: `storage_image_save()` counts a JPEG larger than `storage_image_max_bytes()`; an
+  encoder that skips the save itself calls `storage_image_note_too_big(kind)`. Both show as
+  `too_big` in `/api/v1/storage` and in the hourly log report.
 - Limits: at most 1,000,000 slots and 8 MiB per slot (at least 1 KiB); more disables the store.
 
 ### Things that still write through FatFS (rare, accepted)
@@ -248,6 +280,60 @@ append counted as dropped) instead of interleaving.
   folders are made and nothing is deleted; `*ImagesRetention` is parsed and ignored (logged once).
   Readers: `GET /api/v1/images?kind=&day=&offset=&limit=` and `GET /api/v1/image?kind=&slot=[&day=]`
   (`code/main/server_images.h`), and the page `images.html`.
+
+## storage_service: who touches the card when
+
+`storage_service.cpp` serialises every writer call with one recursive mutex, and keeps slow card
+work out of the tasks that log:
+
+- `storage_text_append()` waits at most ~30 ms for the mutex. It never scans slot headers,
+  resolves a file, opens a day or clears a slot: with the day open it copies the line into the RAM
+  block (and writes one full 4 KiB block when the block fills). Anything else goes to the RAM line
+  queue (8 KiB, PSRAM, lines cut at 1024 bytes): lines before `storage_service_init()`, before the
+  clock is set, while the mutex is busy, while earlier lines are queued (order), and lines whose
+  day is not open. A full queue drops and counts (`queue_dropped`); syslog and the RAM ring have
+  every line anyway. So the lwIP task (time-sync callback, 3 KB stack), httpd and MQTT never wait
+  behind card I/O.
+- The tick task (5 KiB stack, every 5 s, every 200 ms while lines wait; not created without a
+  usable card) feeds queued lines back in order. When a line needs its day opened it does that a
+  step at a time: the first-time header scan of every slot (clock-jump reference), re-checking
+  the open slot after an error, writing the previous day's block, finding the end of the text and,
+  for an expired slot, clearing at most 512 sectors per round. It also flushes blocks after 60 s,
+  pre-clears tomorrow's slot, recovers each image ring one index day per round and checks the
+  image slot layout. The mutex is taken per step and never across days or stores.
+- Image saves and the HTTP readers wait up to 2 s for the mutex (then fail and count
+  `lock_timeouts`); stats wait 200 ms. A save reserves its slot under the mutex, resolves the slot
+  file without it when the extent cannot be computed, and writes under it.
+- Pre-clock lines: ClassLogFile's text keeps the uptime marker and the 1970 time; the lines are
+  written, in order, to today's message log with the first lines after the time sync (followed
+  by the "Start" block of `time_sntp.cpp`). With no card they are freed
+  (`storage_service_discard_pending()`, called by ClassLogFile when the card is unusable).
+- The card mutex in `sd_partitions.cpp` (FatFS and raw I/O) is taken with a 1.5 s limit: a dying
+  card cannot stall httpd for the ~15 s it takes to latch "card failed"; such a timeout fails that
+  access with ESP_ERR_TIMEOUT and does not count as a card error.
+
+### Crash recovery (RTC memory)
+
+The message log's RAM text that is not on the card yet (at most one 4 KiB block, normally under
+60 s of lines) is mirrored in RTC slow memory (`RTC_NOINIT`, 4,120 bytes of the ESP32's 8 KiB; the
+rest of the firmware uses 20 bytes there): day, slot position, length and a CRC-32 over them and
+the bytes. The copy is updated with each line (the new bytes and an incremental CRC; a full copy
+only when the unflushed start moves, i.e. after a block write or a flush) and cleared once
+everything is on the card, including by `storage_service_flush_all()` before planned reboots and
+OTA restarts. After a panic, watchdog or brownout reset the next boot takes a valid copy and,
+once the clock is set, writes a note line and the recovered lines into today's message log
+before anything else. A power cycle loses it (RTC memory does not survive that; the CRC rejects
+what is left). Lines still in the RAM queue at a reset (e.g. before the clock was ever set) are
+not covered. Chosen over flushing on error lines: no extra card writes, and it also covers the
+watchdog / panic resets that log nothing.
+
+### Paths the file handlers must not change
+
+`storage_path_protected(vfs_path)` is the rule for the web file handlers (upload, delete, save):
+true for `/sdcard/ro/**`, `/sdcard/log/**` (text slots and the log manifest), `/sdcard/img/**`
+except the work files under `/sdcard/img/tmp/`, any `ALIGNPAD.SYS`, the card root, and any path
+that is not absolute or has a `..` component. Case-insensitive (FAT). `/sdcard/config/**`
+(settings in flash) and other card paths are not protected.
 
 ## Remote syslog
 
@@ -298,8 +384,8 @@ New component `code/components/jomjol_storage/`:
 - `storage_service.{h,cpp}` (integration glue): at boot reads both manifests, makes one
   PreallocTextLog per text kind and one PreallocImageStore per image kind (index = text kind
   `images`), serialises every call with one recursive mutex, runs a low-priority tick task
-  (every 5 s: tick() for block flush and pre-midnight clearing, begin() for the image rings once
-  the clock is set) and flushes before planned reboots and OTA restarts. Its thread-safe C-style
+  (see "storage_service: who touches the card when") and flushes before planned reboots and OTA
+  restarts. Its thread-safe C-style
   API (`storage_text_append`, `storage_text_read_chunk`, `storage_image_save`,
   `storage_image_find`, `storage_image_read`, `storage_day_*`, `storage_service_stats_json`) is
   what ClassLogFile, the data CSV writer, image saving and the /api/v1 handlers use; every call
@@ -326,7 +412,27 @@ the owner will decide licensing for the fork and its tools.
 Example (partition 2): `kind=message dir=log/message slots=32 bytes=4194304 ext=txt`.
 Example (partition 3): `kind=roi dir=roi slots=65536 bytes=16384 ext=jpg`.
 Text slot file name: `slot_NN.txt` (NN two digits, zero based).
-Sanity caps checked by the parser: `ext=txt` slots 1..400 and bytes 4 KiB..256 MiB; `ext=jpg`
-slots 1..1,000,000 and bytes 1 KiB..8 MiB; without ext slots 1..1,000,000 and bytes up to 256 MiB. Image slot file name:
-`<dir>/DDD/NNNNNN.jpg` where DDD = slot / 1000 (three digits) and NNNNNN = slot (six digits).
+Image slot file name: `<dir>/DDD/NNNNNN.jpg` where DDD = slot / 1000 (three digits) and NNNNNN =
+slot (six digits).
+
+Caps (firmware `manifest.cpp`; the prep tool must refuse to write anything outside them, or the
+firmware disables that manifest or kind):
+
+| Item                         | Cap                                                          |
+|------------------------------|--------------------------------------------------------------|
+| manifest file                | at most 4096 bytes, at most 8 kinds, kind names unique        |
+| kind                         | 1..32 chars `[A-Za-z0-9_-]`                                   |
+| dir                          | 1..64 chars `[A-Za-z0-9_.-]` and `/`, relative, no `.`/`..`/empty parts |
+| bytes (every kind)           | a multiple of 512                                             |
+| text kind (log manifest)     | slots 1..400, bytes 4096..268,435,456 (256 MiB)               |
+| image kind (img manifest)    | slots 1..1,000,000, bytes 1024..8,388,608 (8 MiB)             |
+
+- The firmware reads the log manifest as text kinds and the image manifest as image kinds: a line
+  without `ext=` takes the manifest's kind and its caps; a line with the other `ext` is ignored
+  (logged). Any line outside the caps rejects that whole manifest (state shown in
+  `/api/v1/storage` as `log_manifest` / `img_manifest`).
+- Image kinds need the text kind `images` in the log manifest (their index). Without it the
+  firmware logs an error and disables only the image stores; the text logs keep working.
+- Image slot files of a kind must be allocated back to back in slot order (see "Slot sectors");
+  text slot files must each be contiguous.
 The headers in code/components/jomjol_storage/*.h are the contract between work packages.

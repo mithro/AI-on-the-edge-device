@@ -1,4 +1,5 @@
-// Device-side glue between the firmware and the preallocated card writers. See storage_service.h.
+// Device-side glue between the firmware and the preallocated card writers. See storage_service.h
+// and STORAGE_DESIGN.md ("storage_service: who touches the card when").
 #include "storage_service.h"
 
 #include <atomic>
@@ -11,10 +12,7 @@
 #include <new>
 #include <vector>
 
-#include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
-#include "freertos/task.h"
-#include "esp_log.h"
+#include "storage_port.h"
 
 #include "ClassLogFile.h"
 #include "manifest.h"
@@ -22,6 +20,7 @@
 #include "prealloc_text.h"
 #include "sd_block_device.h"
 #include "sd_partitions.h"
+#include "storage_alloc.h"
 #include "storage_paths.h"
 
 static const char *TAG = "STORAGE_SVC";
@@ -29,21 +28,236 @@ static const char *TAG = "STORAGE_SVC";
 namespace {
 
 const char INDEX_KIND[] = "images";             // text kind that indexes every image store
+const char MESSAGE_KIND[] = "message";          // mirrored in RTC memory (crash recovery)
 const size_t MANIFEST_MAX_BYTES = 4096;
 const size_t MAX_KINDS = 8;                     // per manifest
+// Waits for the global storage mutex. Appends wait only briefly: a line that cannot get the
+// mutex at once goes to the RAM queue (the syslog / RAM ring have it anyway), so no task that
+// logs (httpd, MQTT, lwIP's time-sync callback) waits behind card I/O. Image saves and the HTTP
+// readers wait longer (they need the card).
+const TickType_t LOCK_APPEND_TICKS = pdMS_TO_TICKS(30);
 const TickType_t LOCK_IO_TICKS = pdMS_TO_TICKS(2000);
 const TickType_t LOCK_STATS_TICKS = pdMS_TO_TICKS(200);
 const TickType_t LOCK_FLUSH_TICKS = pdMS_TO_TICKS(5000);
 const TickType_t LOCK_TICK_TICKS = pdMS_TO_TICKS(1000);
 const uint32_t TICK_PERIOD_MS = 5000;
+const uint32_t TICK_FAST_MS = 200;              // while lines wait for a day to be opened
+const uint32_t OPEN_CLEAR_BUDGET = 512;         // sectors cleared per tick when a day opens
+const uint32_t FLUSH_CLEAR_BUDGET = 2048;       // per step in flush_all()
+const unsigned FLUSH_OPEN_STEPS = 4;           // up to 8192 sectors (a 4 MiB slot) before a reboot
+const uint32_t VERIFY_SLOTS_PER_TICK = 16;      // image slot files resolved per tick (lazy check)
+const unsigned BEGIN_MAX_STEPS = PreallocTextLog::MAX_SLOTS + 1;
+const long FIND_ANY_DAY_DAYS = 2;               // storage_image_find(LONG_MIN): today, yesterday
 const time_t REPORT_SECONDS = 3600;             // dropped / too-big reports at most hourly
 const uint32_t TICK_TASK_STACK = 5120;
 const UBaseType_t TICK_TASK_PRIO = tskIDLE_PRIORITY + 1;
+
+// ---- RAM line queue -------------------------------------------------------------------------
+// Lines that cannot go into a text log right now: logged before the clock was set, before
+// storage_service_init(), while the mutex was busy, or while their day is not open yet. FIFO,
+// fed back by the tick task. Entries are contiguous: [u16 line_len][u8 kind_len][u8 flags]
+// [kind][line]; a kind_len of 0xFF (or fewer than 4 bytes left) marks the wrap to offset 0.
+const size_t QUEUE_BYTES = 8192;
+const size_t QUEUE_MAX_LINE = 1024;             // longer lines are cut (" [cut]")
+const size_t QUEUE_HDR = 4;
+const uint8_t QUEUE_WRAP = 0xFF;
+const uint8_t QF_PRECLOCK = 1;
+const char CUT_MARK[] = " [cut]";
+
+struct LineQueue {
+    StorageSpinLock lock;
+    uint8_t *buf = nullptr;
+    size_t head = 0, tail = 0;
+    uint32_t count = 0;
+    std::atomic<uint32_t> pending{0};    // == count, readable without the lock
+    std::atomic<bool> disabled{false};
+    std::atomic<uint32_t> dropped{0};    // no room (or disabled after being used)
+    std::atomic<uint32_t> preclock_dropped{0};
+};
+LineQueue s_queue;
+
+struct QueueEntry {
+    const char *kind = nullptr;
+    size_t kind_len = 0;
+    const char *line = nullptr;
+    size_t len = 0;
+    uint8_t flags = 0;
+    size_t next = 0;    // head after this entry
+};
+
+bool queue_push(const char *kind, const char *line, size_t len, bool preclock)
+{
+    if (s_queue.disabled) {
+        return false;
+    }
+    if (!s_queue.buf) {
+        // First use: allocate outside the spin lock (PSRAM), install once.
+        uint8_t *b = static_cast<uint8_t *>(storage_big_alloc(QUEUE_BYTES));
+        if (!b) {
+            s_queue.dropped++;
+            return false;
+        }
+        s_queue.lock.lock();
+        bool installed = !s_queue.buf && !s_queue.disabled;
+        if (installed) {
+            s_queue.buf = b;
+        }
+        s_queue.lock.unlock();
+        if (!installed) {
+            storage_big_free(b);
+        }
+    }
+    size_t kl = strlen(kind);
+    if (kl == 0 || kl > 64) {
+        return false;
+    }
+    if (len > 0 && line[len - 1] == '\n') {
+        len--;
+    }
+    bool cut = len > QUEUE_MAX_LINE;
+    size_t body = cut ? QUEUE_MAX_LINE + sizeof(CUT_MARK) - 1 : len;
+    size_t need = QUEUE_HDR + kl + body;
+    bool ok = false;
+    s_queue.lock.lock();
+    uint8_t *b = s_queue.buf;
+    if (b) {
+        size_t at = SIZE_MAX;
+        if (s_queue.count == 0) {
+            s_queue.head = s_queue.tail = 0;
+        }
+        if (s_queue.tail >= s_queue.head) {
+            if (QUEUE_BYTES - s_queue.tail >= need) {
+                at = s_queue.tail;
+            } else if (s_queue.head > need) {   // wrap; keep tail != head
+                if (QUEUE_BYTES - s_queue.tail >= QUEUE_HDR) {
+                    b[s_queue.tail + 2] = QUEUE_WRAP;
+                }
+                at = 0;
+            }
+        } else if (s_queue.head - s_queue.tail > need) {
+            at = s_queue.tail;
+        }
+        if (at != SIZE_MAX) {
+            uint8_t *p = b + at;
+            p[0] = (uint8_t)(body & 0xff);
+            p[1] = (uint8_t)(body >> 8);
+            p[2] = (uint8_t)kl;
+            p[3] = preclock ? QF_PRECLOCK : 0;
+            memcpy(p + QUEUE_HDR, kind, kl);
+            memcpy(p + QUEUE_HDR + kl, line, cut ? QUEUE_MAX_LINE : len);
+            if (cut) {
+                memcpy(p + QUEUE_HDR + kl + QUEUE_MAX_LINE, CUT_MARK, sizeof(CUT_MARK) - 1);
+            }
+            s_queue.tail = at + need;
+            s_queue.count++;
+            s_queue.pending.store(s_queue.count);
+            ok = true;
+        }
+    }
+    s_queue.lock.unlock();
+    if (!ok) {
+        (preclock ? s_queue.preclock_dropped : s_queue.dropped)++;
+    }
+    return ok;
+}
+
+// Front entry, read in place (only the tick task / flush_all consume, under the storage mutex;
+// producers never write into the used region).
+bool queue_peek(QueueEntry &e)
+{
+    s_queue.lock.lock();
+    bool ok = s_queue.buf && s_queue.count > 0;
+    size_t head = s_queue.head;
+    uint8_t *b = s_queue.buf;
+    s_queue.lock.unlock();
+    if (!ok) {
+        return false;
+    }
+    if (QUEUE_BYTES - head < QUEUE_HDR || b[head + 2] == QUEUE_WRAP) {
+        head = 0;
+    }
+    const uint8_t *p = b + head;
+    e.len = (size_t)p[0] | ((size_t)p[1] << 8);
+    e.kind_len = p[2];
+    e.flags = p[3];
+    e.kind = reinterpret_cast<const char *>(p + QUEUE_HDR);
+    e.line = e.kind + e.kind_len;
+    e.next = head + QUEUE_HDR + e.kind_len + e.len;
+    return true;
+}
+
+void queue_pop(const QueueEntry &e)
+{
+    s_queue.lock.lock();
+    if (s_queue.count > 0) {
+        s_queue.head = e.next;
+        s_queue.count--;
+        if (s_queue.count == 0) {
+            s_queue.head = s_queue.tail = 0;
+        }
+        s_queue.pending.store(s_queue.count);
+    }
+    s_queue.lock.unlock();
+}
+
+// No card (or no usable writer): free the queue and stop queueing.
+void queue_discard()
+{
+    s_queue.lock.lock();
+    uint8_t *b = s_queue.buf;
+    uint32_t lost = s_queue.count;
+    s_queue.buf = nullptr;
+    s_queue.count = 0;
+    s_queue.head = s_queue.tail = 0;
+    s_queue.pending.store(0);
+    s_queue.disabled = true;
+    s_queue.lock.unlock();
+    s_queue.dropped += lost;
+    storage_big_free(b);
+}
+
+// ---- RTC mirror of the message log's RAM block (crash recovery, STORAGE_DESIGN.md) --------
+const uint32_t RTC_MAGIC = 0x41494C47;   // "AILG"
+struct RtcMirror {
+    uint32_t magic;
+    uint32_t len;
+    int32_t day;
+    uint32_t pos_lo, pos_hi;
+    uint32_t crc;                        // over day, pos_lo, pos_hi, then data[0..len)
+    uint8_t data[STORAGE_BLOCK_SIZE];
+};
+STORAGE_RTC_NOINIT RtcMirror s_rtc;
+
+uint32_t rtc_header_crc(const RtcMirror &m)
+{
+    uint8_t h[12];
+    memcpy(h, &m.day, 4);
+    memcpy(h + 4, &m.pos_lo, 4);
+    memcpy(h + 8, &m.pos_hi, 4);
+    return PreallocImageStore::crc32(h, sizeof(h));
+}
+
+struct Recovered {
+    uint8_t *data = nullptr;
+    size_t len = 0, off = 0;
+    long day = LONG_MIN;
+    bool header_done = false;
+};
+Recovered s_recovered;
+
+// ---- writers --------------------------------------------------------------------------------
+class QueueStager : public PreallocTextLog::LineStager {
+public:
+    const char *kind = nullptr;
+    bool pending() override { return s_queue.pending.load() != 0; }
+    bool stage(const char *line, size_t len) override { return queue_push(kind, line, len, false); }
+};
 
 struct TextWriter {
     std::string kind;
     std::string dir;
     PreallocTextLog *log = nullptr;
+    QueueStager stager;
     uint32_t reported_dropped = 0;
 };
 
@@ -56,26 +270,34 @@ struct ImageWriter {
     std::atomic<uint32_t> too_big{0};
     uint32_t reported_too_big = 0;
     uint32_t reported_failed = 0;
+    unsigned probe_wait = 0;      // ticks to wait before probing the slot layout again
+    unsigned probe_backoff = 0;
 };
 
 SemaphoreHandle_t s_mutex = nullptr;
 std::atomic<bool> s_ready{false};
+std::atomic<bool> s_init_started{false};
+std::atomic<bool> s_init_done{false};            // writers made (or none): queue no longer pre-init
+std::atomic<bool> s_tick_running{false};
 std::atomic<uint32_t> s_lock_timeouts{0};
-bool s_init_done = false;
+std::atomic<uint32_t> s_deferred{0};             // appends that went to the queue (mutex busy)
+uint32_t s_reported_queue_dropped = 0;
+time_t s_last_report = 0;
 // Fixed after init (only written before s_ready is set), so lookups need no lock.
 std::vector<TextWriter *> s_text;
 std::vector<ImageWriter *> s_image;
 TextWriter *s_index = nullptr;
+TextWriter *s_message = nullptr;
 std::string s_log_manifest_state = "not read";
 std::string s_img_manifest_state = "not read";
 
 class Lock {
 public:
     // take = false makes an empty guard (ok() false, nothing counted).
-    explicit Lock(TickType_t ticks, bool take = true)
+    explicit Lock(TickType_t ticks, bool take = true, bool count = true)
         : ok_(take && s_mutex && xSemaphoreTakeRecursive(s_mutex, ticks) == pdTRUE)
     {
-        if (take && !ok_) {
+        if (take && count && !ok_) {
             s_lock_timeouts++;
         }
     }
@@ -106,6 +328,19 @@ TextWriter *find_text(const char *kind)
     }
     for (TextWriter *w : s_text) {
         if (w->kind == kind) {
+            return w;
+        }
+    }
+    return nullptr;
+}
+
+TextWriter *find_text_n(const char *kind, size_t n)
+{
+    if (!kind || !s_ready) {
+        return nullptr;
+    }
+    for (TextWriter *w : s_text) {
+        if (w->kind.size() == n && memcmp(w->kind.data(), kind, n) == 0) {
             return w;
         }
     }
@@ -198,32 +433,46 @@ void json_kv_bool(std::string &out, const char *key, bool value)
     out += value ? "true" : "false";
 }
 
-// Reads a whole manifest (FatFS read only). Returns false if missing or too big.
-bool read_manifest(const char *path, std::vector<ManifestEntry> &entries, std::string &state)
+#ifndef STORAGE_HOST_TEST
+// Whole file (FatFS read only). False with state set if missing, unreadable or too big.
+bool storage_read_file(const char *path, std::string &out, size_t max, std::string &state)
 {
     FILE *f = fopen(path, "rb");
     if (!f) {
         state = "missing";
         return false;
     }
-    char *buf = static_cast<char *>(malloc(MANIFEST_MAX_BYTES + 1));
+    char *buf = static_cast<char *>(malloc(max + 1));
     if (!buf) {
         fclose(f);
         state = "no memory";
         return false;
     }
-    size_t got = fread(buf, 1, MANIFEST_MAX_BYTES + 1, f);
+    size_t got = fread(buf, 1, max + 1, f);
     bool read_error = ferror(f) != 0;
     fclose(f);
-    if (read_error || got > MANIFEST_MAX_BYTES) {
+    if (read_error || got > max) {
         free(buf);
         state = read_error ? "read error" : "too big";
         return false;
     }
-    std::string text(buf, got);
+    out.assign(buf, got);
     free(buf);
+    return true;
+}
+#endif
+
+// Reads and parses a manifest. ext: the kind every line must be ("txt" or "jpg"; lines
+// without ext= take it and its caps, see manifest.h).
+bool read_manifest(const char *path, const char *ext, std::vector<ManifestEntry> &entries,
+                   std::string &state)
+{
+    std::string text;
+    if (!storage_read_file(path, text, MANIFEST_MAX_BYTES, state)) {
+        return false;
+    }
     std::string err;
-    if (!parse_manifest(text, entries, &err)) {
+    if (!parse_manifest(text, entries, &err, ext)) {
         state = "invalid: " + err;
         return false;
     }
@@ -239,11 +488,11 @@ bool read_manifest(const char *path, std::vector<ManifestEntry> &entries, std::s
 void create_text_writers(void)
 {
     std::vector<ManifestEntry> entries;
-    if (!read_manifest(STORAGE_LOG_MANIFEST, entries, s_log_manifest_state)) {
+    if (!read_manifest(STORAGE_LOG_MANIFEST, "txt", entries, s_log_manifest_state)) {
         return;
     }
     for (const ManifestEntry &e : entries) {
-        if (!e.ext.empty() && e.ext != "txt") {
+        if (e.ext != "txt") {
             ESP_LOGW(TAG, "log manifest: kind %s has ext=%s, ignored", e.kind.c_str(), e.ext.c_str());
             continue;
         }
@@ -262,8 +511,12 @@ void create_text_writers(void)
             continue;
         }
         s_text.push_back(w);
+        w->stager.kind = w->kind.c_str();   // the string is fixed from here on
         if (e.kind == INDEX_KIND) {
             s_index = w;
+        }
+        if (e.kind == MESSAGE_KIND) {
+            s_message = w;
         }
     }
 }
@@ -271,15 +524,20 @@ void create_text_writers(void)
 void create_image_writers(void)
 {
     std::vector<ManifestEntry> entries;
-    if (!read_manifest(STORAGE_IMG_MANIFEST, entries, s_img_manifest_state)) {
+    if (!read_manifest(STORAGE_IMG_MANIFEST, "jpg", entries, s_img_manifest_state)) {
         return;
     }
     if (!s_index) {
-        s_img_manifest_state = "no \"images\" text log on partition 2 (image index)";
+        if (!entries.empty()) {
+            // Text logs keep working; only the image stores are off.
+            s_img_manifest_state = "image kinds present, but no \"images\" text kind in "
+                                   STORAGE_LOG_MANIFEST " (the image index): image saving disabled";
+            ESP_LOGE(TAG, "%s", s_img_manifest_state.c_str());
+        }
         return;
     }
     for (const ManifestEntry &e : entries) {
-        if (!e.ext.empty() && e.ext != "jpg") {
+        if (e.ext != "jpg") {
             ESP_LOGW(TAG, "img manifest: kind %s has ext=%s, ignored", e.kind.c_str(), e.ext.c_str());
             continue;
         }
@@ -301,10 +559,158 @@ void create_image_writers(void)
     }
 }
 
+// ---- RTC mirror -----------------------------------------------------------------------------
+
+// Make the RTC copy equal to the message log's RAM text that is not on the card yet. Called
+// with the mutex held after every change of that log (append, flush, tick). Mostly a short
+// copy of the new line; a full copy only when the unflushed start moved (block write, flush).
+void rtc_sync(void)
+{
+    if (!s_message) {
+        return;
+    }
+    long day = LONG_MIN;
+    uint64_t pos = 0;
+    const uint8_t *p = nullptr;
+    size_t n = 0;
+    if (!s_message->log->unflushed(&day, &pos, &p, &n) || n == 0) {
+        if (s_rtc.magic != 0) {
+            s_rtc.magic = 0;
+        }
+        return;
+    }
+    if (n > sizeof(s_rtc.data)) {   // cannot happen (one block), but never overflow RTC memory
+        p += n - sizeof(s_rtc.data);
+        pos += n - sizeof(s_rtc.data);
+        n = sizeof(s_rtc.data);
+    }
+    if (s_rtc.magic == RTC_MAGIC && s_rtc.day == (int32_t)day && s_rtc.pos_lo == (uint32_t)pos &&
+        s_rtc.pos_hi == (uint32_t)(pos >> 32) && n >= s_rtc.len && s_rtc.len <= sizeof(s_rtc.data)) {
+        if (n == s_rtc.len) {
+            return;
+        }
+        // Same start: append the new bytes (the RAM text only grows between flushes).
+        size_t old = s_rtc.len;
+        memcpy(s_rtc.data + old, p + old, n - old);
+        uint32_t crc = PreallocImageStore::crc32(s_rtc.data + old, n - old, s_rtc.crc);
+        s_rtc.len = (uint32_t)n;   // a reset between these two writes fails the CRC: dropped
+        s_rtc.crc = crc;
+        return;
+    }
+    s_rtc.magic = 0;
+    s_rtc.day = (int32_t)day;
+    s_rtc.pos_lo = (uint32_t)pos;
+    s_rtc.pos_hi = (uint32_t)(pos >> 32);
+    memcpy(s_rtc.data, p, n);
+    s_rtc.len = (uint32_t)n;
+    s_rtc.crc = PreallocImageStore::crc32(s_rtc.data, n, rtc_header_crc(s_rtc));
+    s_rtc.magic = RTC_MAGIC;
+}
+
+// At init: take a valid RTC copy left by the previous run (reset before the 60 s flush).
+void rtc_take(void)
+{
+    if (s_rtc.magic != RTC_MAGIC) {
+        return;
+    }
+    s_rtc.magic = 0;
+    if (s_rtc.len == 0 || s_rtc.len > sizeof(s_rtc.data) ||
+        PreallocImageStore::crc32(s_rtc.data, s_rtc.len, rtc_header_crc(s_rtc)) != s_rtc.crc) {
+        return;
+    }
+    s_recovered.data = static_cast<uint8_t *>(storage_big_alloc(s_rtc.len));
+    if (!s_recovered.data) {
+        return;
+    }
+    memcpy(s_recovered.data, s_rtc.data, s_rtc.len);
+    s_recovered.len = s_rtc.len;
+    s_recovered.off = 0;
+    s_recovered.day = s_rtc.day;
+    s_recovered.header_done = false;
+}
+
+// ---- feeding lines back (tick task, flush_all) ---------------------------------------------
+
+enum Feed { FEED_DONE, FEED_WAIT, FEED_DROP };
+
+// One line into its log, opening its day (budgeted) when needed. Mutex held.
+Feed feed_line(TextWriter *w, time_t now, const char *line, size_t len, uint32_t budget)
+{
+    PreallocTextLog::AppendStatus st = w->log->append_now(now, line, len);
+    if (st == PreallocTextLog::APPEND_NEED_OPEN) {
+        PreallocTextLog::OpenStatus os = w->log->open_step(now, budget);
+        if (os == PreallocTextLog::OPEN_BUSY) {
+            return FEED_WAIT;
+        }
+        if (os == PreallocTextLog::OPEN_FAILED) {
+            return FEED_DROP;
+        }
+        st = w->log->append_now(now, line, len);
+    }
+    if (w == s_message) {
+        rtc_sync();
+    }
+    return st == PreallocTextLog::APPEND_OK ? FEED_DONE : FEED_DROP;
+}
+
+// Recovered RTC lines first (they are older than anything of this run), then the queue.
+// Returns true while lines still wait (a day is being opened). Mutex held.
+bool drain(time_t now, uint32_t budget)
+{
+    if (!PreallocTextLog::clock_valid(now)) {
+        return false;
+    }
+    if (s_recovered.data && s_message) {
+        if (!s_recovered.header_done) {
+            std::string note = "[" + std::string(TAG) + "] " + std::to_string(s_recovered.len) +
+                               " bytes of log lines of " + storage_day_format(s_recovered.day) +
+                               " were not on the card at the last reset; kept in RTC memory:";
+            Feed f = feed_line(s_message, now, note.data(), note.size(), budget);
+            if (f == FEED_WAIT) {
+                return true;
+            }
+            s_recovered.header_done = true;
+        }
+        while (s_recovered.off < s_recovered.len) {
+            const char *p = reinterpret_cast<const char *>(s_recovered.data) + s_recovered.off;
+            size_t left = s_recovered.len - s_recovered.off;
+            const char *nl = static_cast<const char *>(memchr(p, '\n', left));
+            size_t n = nl ? (size_t)(nl - p) : left;
+            Feed f = feed_line(s_message, now, p, n, budget);
+            if (f == FEED_WAIT) {
+                return true;
+            }
+            s_recovered.off += nl ? n + 1 : n;
+        }
+        storage_big_free(s_recovered.data);
+        s_recovered.data = nullptr;
+    }
+    QueueEntry e;
+    while (queue_peek(e)) {
+        TextWriter *w = find_text_n(e.kind, e.kind_len);
+        if (!w) {
+            queue_pop(e);
+            s_queue.dropped++;
+            continue;
+        }
+        Feed f = feed_line(w, now, e.line, e.len, budget);
+        if (f == FEED_WAIT) {
+            return true;
+        }
+        if (f == FEED_DROP) {
+            s_queue.dropped++;
+        }
+        queue_pop(e);
+    }
+    return false;
+}
+
 void report_counters(time_t now)
 {
     // Counters only (atomics / plain reads), no card access; LogFile is called with no lock held.
-    static time_t s_last_report = 0;
+    if (now < s_last_report) {
+        s_last_report = 0;   // the clock went back: start a new hour now
+    }
     if (s_last_report != 0 && now - s_last_report < REPORT_SECONDS) {
         return;
     }
@@ -319,6 +725,15 @@ void report_counters(time_t now)
             w->reported_dropped = d;
         }
     }
+    uint32_t qd = s_queue.dropped.load() + s_queue.preclock_dropped.load();
+    if (qd != s_reported_queue_dropped) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::to_string(qd - s_reported_queue_dropped) +
+                            " line(s) not kept by the RAM line queue (" +
+                            std::to_string(s_queue.preclock_dropped.load()) +
+                            " logged before the clock was set; queue " +
+                            std::to_string(QUEUE_BYTES) + " bytes)");
+        s_reported_queue_dropped = qd;
+    }
     for (ImageWriter *w : s_image) {
         uint32_t big = w->too_big.load(), failed = w->failed.load();
         if (big != w->reported_too_big || failed != w->reported_failed) {
@@ -332,35 +747,110 @@ void report_counters(time_t now)
     }
 }
 
-void tick_task(void *)
+// Ring recovery (one index day per tick) and the computed slot layout of each image store.
+// The mutex is taken per step; slot files are resolved (FatFS) without it.
+void tick_images(time_t now)
 {
-    for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(TICK_PERIOD_MS));
-        if (!s_ready || !part_ok(STORAGE_PART_LOG)) {
-            continue;
-        }
-        time_t now = time(nullptr);
+    if (!images_ok() || !PreallocTextLog::clock_valid(now)) {
+        return;
+    }
+    for (ImageWriter *w : s_image) {
+        PreallocImageStore *st = w->store;
+        bool started;
         {
             Lock lock(LOCK_TICK_TICKS);
             if (!lock.ok()) {
+                return;
+            }
+            if (!st->started()) {
+                st->begin_step(storage_now());
+            }
+            started = st->started();
+        }
+        if (!started || st->layout_failed()) {
+            continue;
+        }
+        PreallocImageStore::Layout l;
+        uint32_t first = 0, count = 0;
+        bool known, more;
+        {
+            Lock lock(LOCK_TICK_TICKS);
+            if (!lock.ok()) {
+                return;
+            }
+            known = st->layout_known();
+            more = known && st->verify_range(l, first, count, VERIFY_SLOTS_PER_TICK);
+        }
+        if (!known) {
+            if (w->probe_wait > 0) {
+                w->probe_wait--;
                 continue;
             }
-            for (TextWriter *w : s_text) {
-                w->log->tick(now);
+            if (st->probe_layout(l)) {   // resolves a few sample slots, no mutex
+                Lock lock(LOCK_TICK_TICKS);
+                if (lock.ok() && !st->layout_known()) {
+                    st->set_layout(l);
+                }
+                w->probe_backoff = 0;
+            } else {
+                // Not laid out by the prep tool, or a read error: every save resolves its slot
+                // (without the mutex). Probe again later: 1 min, doubling up to about 1 h.
+                if (w->probe_backoff == 0) {
+                    ESP_LOGW(TAG, "image store %s: slot layout not confirmed, resolving each slot",
+                             w->kind.c_str());
+                }
+                w->probe_backoff = w->probe_backoff ? std::min(w->probe_backoff * 2, 720u) : 12u;
+                w->probe_wait = w->probe_backoff;
             }
-            // Recover each ring position once the clock is set (save() would do it too, but
-            // here it does not delay the first image of the flow).
-            if (images_ok() && PreallocTextLog::clock_valid(now)) {
-                for (ImageWriter *w : s_image) {
-                    if (!w->store->started()) {
-                        w->store->begin(now);
-                    }
+        } else if (more) {
+            bool ok = st->probe_range(l, first, count);   // no mutex
+            {
+                Lock lock(LOCK_TICK_TICKS);
+                if (lock.ok()) {
+                    st->verify_done(l, first, count, ok);
                 }
             }
+            if (!ok) {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Image store " + w->kind +
+                                    ": slot files are not in prep-tool order; each slot is resolved");
+            }
         }
-        if (PreallocTextLog::clock_valid(now)) {
-            report_counters(now);
+    }
+}
+
+// One round of background work. Returns true when lines wait (tick again soon).
+bool tick_once(void)
+{
+    if (!s_ready || !part_ok(STORAGE_PART_LOG)) {
+        return false;
+    }
+    bool more;
+    time_t now;
+    {
+        Lock lock(LOCK_TICK_TICKS);
+        if (!lock.ok()) {
+            return true;
         }
+        now = storage_now();   // after the lock
+        more = drain(now, OPEN_CLEAR_BUDGET);
+        for (TextWriter *w : s_text) {
+            w->log->tick(now);
+        }
+        rtc_sync();
+    }
+    tick_images(now);
+    if (PreallocTextLog::clock_valid(now)) {
+        report_counters(now);
+    }
+    return more;
+}
+
+void tick_task(void *)
+{
+    bool more = false;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(more ? TICK_FAST_MS : TICK_PERIOD_MS));
+        more = tick_once();
     }
 }
 
@@ -379,17 +869,24 @@ bool match_image_line(const char *line, size_t len, void *ctx)
            slot == c->slot && kind == c->kind;
 }
 
+bool same_extent(const Extent &a, const Extent &b)
+{
+    return a.dev == b.dev && a.first_lba == b.first_lba && a.sector_count == b.sector_count;
+}
+
 }  // namespace
 
 bool storage_service_init(void)
 {
-    if (s_init_done) {
+    bool expected = false;
+    if (!s_init_started.compare_exchange_strong(expected, true)) {
         return s_ready;
     }
-    s_init_done = true;
     s_mutex = xSemaphoreCreateRecursiveMutex();
     if (!s_mutex) {
         ESP_LOGE(TAG, "no memory for the storage mutex");
+        queue_discard();
+        s_init_done = true;
         return false;
     }
 
@@ -403,11 +900,28 @@ bool storage_service_init(void)
     } else {
         s_img_manifest_state = "partition 3 not mounted";
     }
-    s_ready = !s_text.empty();
 
-    if (xTaskCreate(tick_task, "storage_tick", TICK_TASK_STACK, nullptr, TICK_TASK_PRIO, nullptr) != pdPASS) {
-        ESP_LOGE(TAG, "cannot start the storage tick task (no block flush / pre-clear)");
+    bool ready = !s_text.empty();
+    if (ready) {
+        // Without the tick task nothing would feed staged lines back: then the logs open
+        // their days themselves (round-1 behaviour).
+        s_tick_running = xTaskCreate(tick_task, "storage_tick", TICK_TASK_STACK, nullptr,
+                                     TICK_TASK_PRIO, nullptr) == pdPASS;
+        if (!s_tick_running) {
+            ESP_LOGE(TAG, "cannot start the storage tick task: logs open days themselves, no "
+                          "block flush / pre-clear / image ring recovery in the background");
+        }
+        for (TextWriter *w : s_text) {
+            if (s_tick_running) {
+                w->log->set_stager(&w->stager);
+            }
+        }
+        rtc_take();
+    } else {
+        queue_discard();   // nothing will take the queued lines; no tick task either (no card)
     }
+    s_ready = ready;
+    s_init_done = true;   // lines logged during init were queued and stay queued
 
     std::string kinds;
     for (TextWriter *w : s_text) {
@@ -422,12 +936,24 @@ bool storage_service_init(void)
                         s_log_manifest_state + "); image stores:" +
                         (ikinds.empty() ? std::string(" none") : ikinds) + " (img manifest: " +
                         s_img_manifest_state + ")");
+    if (s_recovered.data) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Found " + std::to_string(s_recovered.len) +
+                            " bytes of message log lines in RTC memory that did not reach the card "
+                            "before the last reset; they are added to the log once the clock is set");
+    }
     return s_ready;
 }
 
 bool storage_service_ready(void)
 {
     return s_ready && part_ok(STORAGE_PART_LOG);
+}
+
+void storage_service_discard_pending(void)
+{
+    if (!s_init_done && s_queue.buf) {
+        queue_discard();
+    }
 }
 
 void storage_service_flush_all(void)
@@ -440,8 +966,19 @@ void storage_service_flush_all(void)
         ESP_LOGW(TAG, "flush_all: storage busy, RAM log lines not written");
         return;
     }
+    time_t now = storage_now();
+    // Feed queued lines first (a day still being opened gets a few larger steps).
+    for (unsigned i = 0; i < FLUSH_OPEN_STEPS && drain(now, FLUSH_CLEAR_BUDGET); i++) {
+    }
+    bool clean = true;
     for (TextWriter *w : s_text) {
         w->log->flush();
+        clean = clean && !w->log->dirty();
+    }
+    if (clean) {
+        s_rtc.magic = 0;   // everything is on the card: nothing to recover after this reboot
+    } else {
+        rtc_sync();
     }
 }
 
@@ -452,16 +989,41 @@ bool storage_text_available(const char *kind)
 
 bool storage_text_append(const char *kind, const char *line, size_t len)
 {
-    if (!line || !part_ok(STORAGE_PART_LOG)) {
+    if (!kind || !line || !part_ok(STORAGE_PART_LOG)) {
         return false;
+    }
+    const bool clock_ok = PreallocTextLog::clock_valid(storage_now());
+    if (!s_init_done) {
+        // Before storage_service_init(): keep the line (the card is mounted, its writers are
+        // not made yet). Dropped by init if no writer can take it.
+        return queue_push(kind, line, len, !clock_ok);
     }
     TextWriter *w = find_text(kind);
     if (!w) {
         return false;
     }
-    time_t now = time(nullptr);
-    Lock lock(LOCK_IO_TICKS);
-    return lock.ok() && w->log->append(now, line, len);
+    if (!s_tick_running) {
+        Lock lock(LOCK_IO_TICKS);
+        return lock.ok() && w->log->append(storage_now(), line, len);
+    }
+    if (!clock_ok) {
+        return queue_push(kind, line, len, true);   // written with the first lines after sync
+    }
+    if (s_queue.pending.load() != 0) {
+        return queue_push(kind, line, len, false);  // keep the order behind queued lines
+    }
+    Lock lock(LOCK_APPEND_TICKS, true, false);
+    if (!lock.ok()) {
+        s_deferred++;
+        return queue_push(kind, line, len, false);
+    }
+    // Deferred mode: RAM only, or one full block into the open day; lines that need a day
+    // opened go to the queue (the tick task opens it).
+    bool ok = w->log->append(storage_now(), line, len);
+    if (w == s_message) {
+        rtc_sync();
+    }
+    return ok;
 }
 
 bool storage_text_read_chunk(const char *kind, long day, uint64_t offset, char *buf,
@@ -494,9 +1056,8 @@ bool storage_text_last_line(const char *kind, std::string &out)
     if (!w) {
         return false;
     }
-    time_t now = time(nullptr);
     Lock lock(LOCK_IO_TICKS);
-    return lock.ok() && w->log->last_line(now, out);
+    return lock.ok() && w->log->last_line(storage_now(), out);
 }
 
 storage_day_status_t storage_text_day_end(const char *kind, long day, uint64_t *end)
@@ -584,6 +1145,14 @@ size_t storage_image_max_bytes(const char *kind)
     return w ? w->store->max_image_bytes() : 0;
 }
 
+void storage_image_note_too_big(const char *kind)
+{
+    ImageWriter *w = find_image(kind);
+    if (w) {
+        w->too_big++;   // reported in the log at most hourly by the tick task
+    }
+}
+
 bool storage_image_save(const char *kind, const std::string &name, const uint8_t *jpeg,
                         size_t len, uint32_t *slot_out)
 {
@@ -598,14 +1167,51 @@ bool storage_image_save(const char *kind, const std::string &name, const uint8_t
         w->too_big++;   // reported in the log at most hourly by the tick task
         return false;
     }
-    time_t now = time(nullptr);
+    // Ring recovery if the tick task has not finished it yet: one index day per mutex hold.
+    for (unsigned i = 0; i < BEGIN_MAX_STEPS; i++) {
+        Lock lock(LOCK_IO_TICKS);
+        if (!lock.ok()) {
+            w->failed++;
+            return false;
+        }
+        if (w->store->started()) {
+            break;
+        }
+        PreallocImageStore::BeginStatus st = w->store->begin_step(storage_now());
+        if (st == PreallocImageStore::BEGIN_NOT_READY) {
+            w->failed++;
+            return false;
+        }
+    }
+    uint32_t slot = 0;
+    Extent e;
+    bool computed;
+    {
+        Lock lock(LOCK_IO_TICKS);
+        if (!lock.ok() || !w->store->reserve(storage_now(), jpeg, len, &slot)) {
+            w->failed++;
+            return false;
+        }
+        computed = w->store->slot_extent(slot, e);
+    }
+    // FatFS f_open of the slot file (1000-entry directory, FAT walk) without the mutex.
+    if (!computed && !w->store->resolve_slot(slot, e)) {
+        w->failed++;
+        return false;
+    }
     bool ok;
     {
         Lock lock(LOCK_IO_TICKS);
-        ok = lock.ok() && w->store->save(now, name, jpeg, len, slot_out);
+        Extent now_e;
+        // A computed extent must still be what the layout says (it may have been dropped).
+        ok = lock.ok() && (!computed || (w->store->slot_extent(slot, now_e) && same_extent(now_e, e))) &&
+             w->store->write_reserved(storage_now(), slot, e, name, jpeg, len);
     }
     if (ok) {
         w->saved++;
+        if (slot_out) {
+            *slot_out = slot;
+        }
     } else {
         w->failed++;
     }
@@ -631,7 +1237,8 @@ bool storage_image_find(const char *kind, uint32_t slot, long day, storage_image
         if (first == LONG_MIN) {
             return false;
         }
-        last = first - (long)s_index->log->slot_count() + 1;
+        long n = std::min<long>(FIND_ANY_DAY_DAYS, (long)s_index->log->slot_count());
+        last = first - n + 1;
     }
     FindCtx ctx = {w->kind.c_str(), slot};
     for (long d = first; d >= last; d--) {
@@ -686,16 +1293,40 @@ bool storage_image_read(const char *kind, uint32_t slot, size_t len, long long u
         return false;
     }
     ImageWriter *w = find_image(kind);
-    if (!w) {
+    if (!w || slot >= w->store->slot_count()) {
+        return false;
+    }
+    Extent e;
+    {
+        Lock lock(LOCK_IO_TICKS);
+        if (!lock.ok()) {
+            return false;
+        }
+        if (w->store->slot_extent(slot, e)) {   // computed: read in the same hold
+            return w->store->read_extent(slot, e, len, buf, buf_len, unix_time);
+        }
+    }
+    // FatFS f_open of the slot file without the mutex (the trailer check catches a slot that
+    // was rewritten meanwhile).
+    if (!w->store->resolve_slot(slot, e)) {
         return false;
     }
     Lock lock(LOCK_IO_TICKS);
-    return lock.ok() && w->store->read(slot, len, buf, buf_len, unix_time);
+    return lock.ok() && w->store->read_extent(slot, e, len, buf, buf_len, unix_time);
+}
+
+bool storage_image_read_known(const char *kind, uint32_t slot, long long unix_time, size_t length,
+                              uint8_t *buf, size_t buf_len)
+{
+    if (unix_time < 0) {
+        return false;   // the time is part of what identifies the image
+    }
+    return storage_image_read(kind, slot, length, unix_time, buf, buf_len);
 }
 
 long storage_day_today(void)
 {
-    time_t now = time(nullptr);
+    time_t now = storage_now();
     return PreallocTextLog::clock_valid(now) ? PreallocTextLog::day_number(now) : LONG_MIN;
 }
 
@@ -737,12 +1368,79 @@ std::string storage_day_format(long day)
     return buf;
 }
 
+namespace {
+// Lower-case path components of a VFS path; false if a component is "..".
+bool split_path(const char *p, std::vector<std::string> &parts)
+{
+    parts.clear();
+    std::string cur;
+    for (const char *c = p;; c++) {
+        if (*c == '/' || *c == '\0') {
+            if (cur == "..") {
+                return false;
+            }
+            if (!cur.empty() && cur != ".") {
+                parts.push_back(cur);
+            }
+            cur.clear();
+            if (*c == '\0') {
+                break;
+            }
+        } else {
+            char ch = *c;
+            cur += (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool storage_path_protected(const char *vfs_path)
+{
+    if (!vfs_path || vfs_path[0] != '/') {
+        return true;   // not a path we can judge: refuse
+    }
+    std::vector<std::string> p;
+    if (!split_path(vfs_path, p)) {
+        return true;   // ".." anywhere: refuse
+    }
+    if (p.empty() || p[0] != "sdcard") {
+        return false;  // not on the card
+    }
+    if (p.size() == 1) {
+        return true;   // the card root itself
+    }
+    if (p.back() == "alignpad.sys") {
+        return true;   // the prep tool's alignment pad (keeps every slot on a 4 MiB boundary)
+    }
+    const std::string &top = p[1];
+    if (top == "config") {
+        return false;  // settings LittleFS in flash, not the card
+    }
+    if (top == "ro" || top == "log") {
+        return true;   // partition 1 (read only); text slots and their manifest
+    }
+    if (top == "img") {
+        // Image slots and the manifest; only the setup pages' work files may change.
+        return !(p.size() >= 4 && p[2] == "tmp");
+    }
+    return false;
+}
+
 void storage_service_stats_json(std::string &out)
 {
     out += '{';
     json_kv_bool(out, "ready", storage_service_ready());
     out += ',';
     json_kv_u64(out, "lock_timeouts", s_lock_timeouts.load());
+    out += ',';
+    json_kv_u64(out, "deferred", s_deferred.load());
+    out += ',';
+    json_kv_u64(out, "queued", s_queue.pending.load());
+    out += ',';
+    json_kv_u64(out, "queue_dropped", s_queue.dropped.load() + s_queue.preclock_dropped.load());
+    out += ',';
+    json_kv_bool(out, "tick_task", s_tick_running.load());
     out += ',';
     json_kv_str(out, "log_manifest", s_log_manifest_state);
     out += ',';
@@ -756,6 +1454,10 @@ void storage_service_stats_json(std::string &out)
         json_kv_bool(out, "busy", true);
     }
     const bool live = s_ready && lock.ok();
+    if (live) {
+        out += ',';
+        json_kv_u64(out, "rtc_recovery_pending", s_recovered.data ? s_recovered.len - s_recovered.off : 0);
+    }
 
     out += ",\"text\":[";
     for (size_t i = 0; s_ready && i < s_text.size(); i++) {
@@ -808,6 +1510,11 @@ void storage_service_stats_json(std::string &out)
             json_kv_bool(out, "started", w->store->started());
             out += ',';
             json_kv_u64(out, "next_slot", w->store->next_slot());
+            out += ',';
+            json_kv_str(out, "layout", w->store->layout_failed() ? "resolve each slot"
+                                       : w->store->layout_known() ? "computed" : "probing");
+            out += ',';
+            json_kv_u64(out, "layout_verified", w->store->layout_verified());
         }
         out += ',';
         json_kv_u64(out, "saved", w->saved.load());
@@ -819,3 +1526,51 @@ void storage_service_stats_json(std::string &out)
     }
     out += "]}";
 }
+
+#ifdef STORAGE_HOST_TEST
+bool storage_service_test_tick(void)
+{
+    return tick_once();
+}
+
+SemaphoreHandle_t storage_service_test_mutex(void)
+{
+    return s_mutex;
+}
+
+void storage_service_test_reset(void)
+{
+    for (ImageWriter *w : s_image) {
+        delete w->store;
+        delete w;
+    }
+    for (TextWriter *w : s_text) {
+        w->log->reset();   // a reset, not a shutdown: RAM lines are lost (RTC keeps its copy)
+        delete w->log;
+        delete w;
+    }
+    s_image.clear();
+    s_text.clear();
+    s_index = s_message = nullptr;
+    if (s_mutex) {
+        vSemaphoreDelete(s_mutex);
+    }
+    s_mutex = nullptr;
+    s_ready = false;
+    s_init_started = false;
+    s_init_done = false;
+    s_tick_running = false;
+    s_lock_timeouts = 0;
+    s_deferred = 0;
+    s_reported_queue_dropped = 0;
+    s_last_report = 0;
+    s_log_manifest_state = s_img_manifest_state = "not read";
+    queue_discard();
+    s_queue.disabled = false;
+    s_queue.dropped = 0;
+    s_queue.preclock_dropped = 0;
+    storage_big_free(s_recovered.data);
+    s_recovered = Recovered();
+    // s_rtc survives, as RTC memory does over a reset.
+}
+#endif
