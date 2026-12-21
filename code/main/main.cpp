@@ -259,11 +259,9 @@ extern "C" void app_main(void)
         Init_Syslog_From_Config(); // remote syslog with or without a card
     }
 
-    // SD card: Create log directories (if not already existing; partition 2)
-    // ********************************************
-    if (!bSDCardMissing && sd_partitions_is_mounted(STORAGE_PART_LOG)) {
-        LogFile.CreateLogDirectories(); // mandatory for logging + image saving
-    }
+    // fork (storage split): no log directories are created any more. The message log and the
+    // data CSV are preallocated slot files on partition 2 (made by tools/sdcard/prepare_sdcard.py).
+    // storage_service_init() runs below, once the card check says the card is usable.
 
     // ********************************************
     // Highlight start of logfile logging
@@ -316,7 +314,7 @@ extern "C" void app_main(void)
     // ********************************************
     if (bSDCardUsable) {
         MakeDir(STORAGE_LOG_MOUNT "/firmware");  // partition 2: mandatory for OTA firmware update (upload staging)
-        MakeDir(STORAGE_LOG_MOUNT "/img_tmp");   // partition 2: mandatory for setting up alignment marks
+        MakeDir(STORAGE_IMG_TMP_DIR);            // partition 3: work files of the setup pages (alignment marks)
     }
     if (settings_fs_mounted()) {
         MakeDir(STORAGE_SETTINGS_MOUNT "/certs"); // settings LittleFS (flash): mandatory for mqtt certificates

@@ -133,6 +133,7 @@
     <li><a>Data<i class="arrow down"></i></a>
         <ul class="submenu">
             <li><a href="#" onclick="loadPage(getDomainname() + '/value?full');">Recognition</a></li>
+            <li><a href="#" onclick="loadPage('images.html?v=$COMMIT_HASH');">Saved Images</a></li>
             <li><a>Livestream <i class="arrow right"></i></a>
                 <ul>
                     <li><a href="#" onclick="start_livestream(false);">Live Stream (Light off)</a></li>
@@ -141,7 +142,6 @@
             </li>
             <li><a href="#" onclick="loadPage('graph.html?v=$COMMIT_HASH');">Data Graph</a></li>
             <li><a href="#" onclick="loadPage('data.html?v=$COMMIT_HASH');">Data Table</a></li>
-            <li><a href="#" onclick="loadPage(getDomainname() + '/fileserver/log/data/');">Data Files</a></li>
             <li><a href="#" onclick="loadPage('data_export.html?v=$COMMIT_HASH');">Data Export</a></li>
         </ul>
     </li>

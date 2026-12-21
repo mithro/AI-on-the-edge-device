@@ -234,6 +234,20 @@ append counted as dropped) instead of interleaving.
 - img_tmp work files used during manual alignment and reference image setup in the web UI: these
   move to RAM where upstream allows, otherwise to `/sdcard/img/tmp/` as normal files. Only happen
   when a human is configuring the camera.
+  - Implemented (int-B): `STORAGE_IMG_TMP_DIR` (`img_tmp.h`). The URL stays `/img_tmp/<name>`:
+    raw.jpg, alg.jpg, alg_roi.jpg and the ROI pictures are served from RAM, anything else from
+    `/sdcard/img/tmp/`. The setup pages use `/img/tmp/...` as file paths (editflow copy/cutref,
+    upload, delete, /fileserver); editflow also maps an old page's `/img_tmp/...` there.
+  - Written only by: the reference/alignment setup pages (copy, cutref, upload), `SaveAllFiles`
+    (raw.jpg, rot.jpg, alg.jpg, alg_roi.jpg, ROI crops) and `/save?filename=` (a path the client
+    names). Upstream also wrote every ROI picture to img_tmp each time the Recognition page loaded
+    one; that write is gone (they are served from RAM).
+- Saved round images (int-B): `ClassFlowImage::LogImage` encodes the JPEG into a PSRAM buffer
+  (`CImageBasis::writeToPSRAMAsJPG`, 64 KiB first, doubling up to the slot's largest image) and
+  calls `storage_image_save("roi"|"raw", "<location label>/<upstream file name>", ...)`. No
+  folders are made and nothing is deleted; `*ImagesRetention` is parsed and ignored (logged once).
+  Readers: `GET /api/v1/images?kind=&day=&offset=&limit=` and `GET /api/v1/image?kind=&slot=[&day=]`
+  (`code/main/server_images.h`), and the page `images.html`.
 
 ## Remote syslog
 
@@ -256,9 +270,19 @@ append counted as dropped) instead of interleaving.
 - The catch-all file handler (`/*`) returns a small built-in HTML page saying which partition is
   missing, with links to /sysinfo and /capture, when `/sdcard/ro` is unavailable.
 - New read endpoints: `GET /api/v1/storage` (JSON: each partition's state, size, slot counts,
-  current slots, dropped line counts), `GET /api/v1/log?kind=message|data|images&day=YYYY-MM-DD`
-  (text/plain, trimmed at the first NUL), `GET /api/v1/image?slot=N&kind=roi|raw` (image/jpeg,
-  trimmed to the index length).
+  current slots, dropped line counts),
+  `GET /api/v1/log?kind=message|data|images[&day=YYYY-MM-DD][&offset=N][&tail=N]` (text/plain,
+  streamed through a 4 KiB buffer; default day today, default offset 512 = after the slot header;
+  `tail` = about the last N bytes from a line start; headers `X-Log-Day`, `X-Log-Next-Offset`;
+  404 day not on the card, 503 card/partition/kind unavailable),
+  `GET /api/v1/log/days?kind=...` (JSON `{"kind","slots","today","days":[newest first]}` from the
+  slot headers), `GET /api/v1/image?slot=N&kind=roi|raw` (image/jpeg, trimmed to the index
+  length). Upstream's `/log`, `/logfileact`, `/data`, `/datafileact` stay as today's tail / whole
+  day of the same streams, and `/editflow?task=data` lists the data days as
+  `data_YYYY-MM-DD.csv` names for the graph page.
+- The message log and the data CSV (ClassLogFile) go only to `storage_text_append()`; no FatFS
+  file, directory or deletion on the card. `LogfilesRetention` and `DataFilesRetention` are still
+  parsed but not used (the slot count is the retention); a differing value is logged once.
 - Upstream web pages that list or read `/log/...` files (log.html, data.html, graph.html,
   file server) switch to these endpoints.
 

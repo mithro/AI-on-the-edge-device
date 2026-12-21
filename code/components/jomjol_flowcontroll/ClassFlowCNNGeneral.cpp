@@ -8,6 +8,7 @@
 #include "CTfLiteClass.h"
 #include "ClassLogFile.h"
 #include "settings_fs.h"
+#include "img_tmp.h"
 #include "esp_log.h"
 #include "../../include/defines.h"
 
@@ -329,7 +330,9 @@ bool ClassFlowCNNGeneral::ReadParameter(FILE* pfile, string& aktparamgraph) {
     while (this->getNextLine(pfile, &aktparamgraph) && !this->isNewParagraph(aktparamgraph)) {
         splitted = ZerlegeZeile(aktparamgraph);
         if ((toUpper(splitted[0]) == "ROIIMAGESLOCATION") && (splitted.size() > 1)) {
-            this->imagesLocation = "/sdcard" + splitted[1];
+            // ROI images go to the "roi" image ring on card partition 3; the location only
+            // names them in the image index (e.g. "digit/3_main_dig1_20261221-083000.jpg").
+            SetImagesLocation(splitted[1]);
             this->isLogImage = true;
         }
         
@@ -341,6 +344,7 @@ bool ClassFlowCNNGeneral::ReadParameter(FILE* pfile, string& aktparamgraph) {
         if ((toUpper(splitted[0]) == "ROIIMAGESRETENTION") && (splitted.size() > 1)) {
             if (isStringNumeric(splitted[1])) {
                 this->imagesRetention = std::stoi(splitted[1]);
+                NoteRetentionIgnored("ROIImagesRetention", this->imagesRetention);
             }
         }
 
@@ -490,8 +494,6 @@ bool ClassFlowCNNGeneral::doFlow(string time) {
 
     doNeuralNetwork(time);
 
-    RemoveOldLogs();
-
 #ifdef HEAP_TRACING_CLASS_FLOW_CNN_GENERAL_DO_ALING_AND_CUT
     ESP_ERROR_CHECK( heap_trace_stop() );
     heap_trace_dump(); 
@@ -514,20 +516,20 @@ bool ClassFlowCNNGeneral::doAlignAndCut(string time) {
             caic->CutAndSave(GENERAL[_ana]->ROI[i]->posx, GENERAL[_ana]->ROI[i]->posy, GENERAL[_ana]->ROI[i]->deltax, GENERAL[_ana]->ROI[i]->deltay, GENERAL[_ana]->ROI[i]->image_org);
             if (SaveAllFiles) {
                 if (GENERAL[_ana]->name == "default") {
-                    GENERAL[_ana]->ROI[i]->image_org->SaveToFile(FormatFileName("/sdcard/img_tmp/" + GENERAL[_ana]->ROI[i]->name + ".jpg"));
+                    GENERAL[_ana]->ROI[i]->image_org->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->ROI[i]->name + ".jpg")));
                 }
                 else {
-                    GENERAL[_ana]->ROI[i]->image_org->SaveToFile(FormatFileName("/sdcard/img_tmp/" + GENERAL[_ana]->name + "_" + GENERAL[_ana]->ROI[i]->name + ".jpg"));
+                    GENERAL[_ana]->ROI[i]->image_org->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->name + "_" + GENERAL[_ana]->ROI[i]->name + ".jpg")));
                 }
             } 
 
             GENERAL[_ana]->ROI[i]->image_org->Resize(modelxsize, modelysize, GENERAL[_ana]->ROI[i]->image);
             if (SaveAllFiles) {
                 if (GENERAL[_ana]->name == "default") {
-                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName("/sdcard/img_tmp/" + GENERAL[_ana]->ROI[i]->name + ".jpg"));
+                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->ROI[i]->name + ".jpg")));
                 }
                 else {
-                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName("/sdcard/img_tmp/" + GENERAL[_ana]->name + "_" + GENERAL[_ana]->ROI[i]->name + ".jpg"));
+                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->name + "_" + GENERAL[_ana]->ROI[i]->name + ".jpg")));
                 }
             } 
         }
@@ -639,8 +641,6 @@ bool ClassFlowCNNGeneral::doNeuralNetwork(string time) {
         return true;
     }
 
-    string logPath = CreateLogFolder(time);
-
     CTfLiteClass *tflite = new CTfLiteClass;  
     string zwcnn = settings_fs_resolve_model(cnnmodelfile);
     zwcnn = FormatFileName(zwcnn);
@@ -692,7 +692,7 @@ bool ClassFlowCNNGeneral::doNeuralNetwork(string time) {
                               
                         ESP_LOGD(TAG, "General result (Analog)%i - CCW: %d -  %f", roi, GENERAL[n]->ROI[roi]->CCW, GENERAL[n]->ROI[roi]->result_float);
                         if (isLogImage) {
-                            LogImage(logPath, GENERAL[n]->ROI[roi]->name, &GENERAL[n]->ROI[roi]->result_float, NULL, time, GENERAL[n]->ROI[roi]->image_org);
+                            LogImage(GENERAL[n]->ROI[roi]->name, &GENERAL[n]->ROI[roi]->result_float, NULL, time, GENERAL[n]->ROI[roi]->image_org);
                         }
                     } break;
 
@@ -707,11 +707,11 @@ bool ClassFlowCNNGeneral::doNeuralNetwork(string time) {
                             string _imagename = GENERAL[n]->name +  "_" + GENERAL[n]->ROI[roi]->name;
                             if (isLogImageSelect) {
                                 if (LogImageSelect.find(GENERAL[n]->ROI[roi]->name) != std::string::npos) {
-                                    LogImage(logPath, _imagename, NULL, &GENERAL[n]->ROI[roi]->result_klasse, time, GENERAL[n]->ROI[roi]->image_org);
+                                    LogImage(_imagename, NULL, &GENERAL[n]->ROI[roi]->result_klasse, time, GENERAL[n]->ROI[roi]->image_org);
                                 }
                             }
                             else {
-                                LogImage(logPath, _imagename, NULL, &GENERAL[n]->ROI[roi]->result_klasse, time, GENERAL[n]->ROI[roi]->image_org);
+                                LogImage(_imagename, NULL, &GENERAL[n]->ROI[roi]->result_klasse, time, GENERAL[n]->ROI[roi]->image_org);
                             }
                         }
                     } break;
@@ -780,11 +780,11 @@ bool ClassFlowCNNGeneral::doNeuralNetwork(string time) {
                             string _imagename = GENERAL[n]->name +  "_" + GENERAL[n]->ROI[roi]->name;
                             if (isLogImageSelect) {
                                 if (LogImageSelect.find(GENERAL[n]->ROI[roi]->name) != std::string::npos) {
-                                    LogImage(logPath, _imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
+                                    LogImage(_imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
                                 }
                             }
                             else {
-                                LogImage(logPath, _imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
+                                LogImage(_imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
                             }
                         }
                     } break;
@@ -817,11 +817,11 @@ bool ClassFlowCNNGeneral::doNeuralNetwork(string time) {
                             string _imagename = GENERAL[n]->name +  "_" + GENERAL[n]->ROI[roi]->name;
                             if (isLogImageSelect) {
                                 if (LogImageSelect.find(GENERAL[n]->ROI[roi]->name) != std::string::npos) {
-                                    LogImage(logPath, _imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
+                                    LogImage(_imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
                                 }
                             }
                             else {
-                                LogImage(logPath, _imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
+                                LogImage(_imagename, &_result_save_file, NULL, time, GENERAL[n]->ROI[roi]->image_org);
                             }
                         }
 
@@ -851,15 +851,9 @@ std::vector<HTMLInfo*> ClassFlowCNNGeneral::GetHTMLInfo() {
 
     for (int _ana = 0; _ana < GENERAL.size(); ++_ana) {
         for (int i = 0; i < GENERAL[_ana]->ROI.size(); ++i) {
-            ESP_LOGD(TAG, "Image: %d", (int) GENERAL[_ana]->ROI[i]->image);
-            if (GENERAL[_ana]->ROI[i]->image) {
-                if (GENERAL[_ana]->name == "default") {
-                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName("/sdcard/img_tmp/" + GENERAL[_ana]->ROI[i]->name + ".jpg"));
-                }
-                else {
-                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName("/sdcard/img_tmp/" + GENERAL[_ana]->name + "_" + GENERAL[_ana]->ROI[i]->name + ".jpg"));
-                }
-            }
+            // Upstream also wrote every ROI to /sdcard/img_tmp here, on every call (each ROI
+            // picture the Recognition page loads). The pictures are served from RAM
+            // (ClassFlowControll::GetJPGStream), so nothing is written to the card any more.
 
             HTMLInfo *zw = new HTMLInfo;
             if (GENERAL[_ana]->name == "default") {

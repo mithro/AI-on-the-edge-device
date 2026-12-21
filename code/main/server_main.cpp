@@ -2,6 +2,7 @@
 #include "syslog.h"
 
 #include <string>
+#include <cstring>
 
 #include "server_help.h"
 #include "ClassLogFile.h"
@@ -28,6 +29,8 @@
 #include "settings_fs.h"
 #include "storage_paths.h"
 #include "storage_service.h"
+#include "server_log_api.h"
+#include "server_images.h"   // int-B: /api/v1/images, /api/v1/image
 
 httpd_handle_t server = NULL;   
 std::string starttime = "";
@@ -286,7 +289,8 @@ esp_err_t hello_main_handler(httpd_req_t *req)
                 // /ota stages the update on the card and the log viewer reads the card: only offer what works
                 // without a usable card. Card state and the recent log lines (RAM) are in the API.
                 message += "<br>Card and partition state: <a href=\"/api/v1/storage\">/api/v1/storage</a>, "
-                           "recent log lines: <a href=\"/api/v1/log/recent\">/api/v1/log/recent</a>";
+                           "recent log lines: <a href=\"/api/v1/log/recent\">/api/v1/log/recent</a> "
+                           "(the day logs on the card, /api/v1/log, need a usable card)";
                 message += "<br>Please check <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
                 message += "<br>Firmware update without SD card: POST the firmware .bin to /ota_direct, e.g. curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://&lt;host&gt;/ota_direct";
                 message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
@@ -347,9 +351,14 @@ esp_err_t img_tmp_handler(httpd_req_t *req)
 
     const char *filename = get_path_from_uri(filepath, base_path,
                                              req->uri  + sizeof("/img_tmp/") - 1, sizeof(filepath));    
+    if (!filename || strstr(filename, "..")) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid file name");
+        return ESP_FAIL;
+    }
     ESP_LOGD(TAG, "1 uri: %s, filename: %s, filepath: %s", req->uri, filename, filepath);
 
-    filetosend = filetosend + "/img_tmp/" + std::string(filename);
+    // URL /img_tmp/<name> -> STORAGE_IMG_TMP_DIR (card partition 3); upstream used /sdcard/img_tmp.
+    filetosend = std::string(STORAGE_IMG_TMP_DIR "/") + std::string(filename);
     ESP_LOGD(TAG, "File to upload: %s", filetosend.c_str());
 
     esp_err_t res = send_file(req, filetosend); 
@@ -377,6 +386,10 @@ esp_err_t img_tmp_virtual_handler(httpd_req_t *req)
 
     const char *filename = get_path_from_uri(filepath, base_path,
                                              req->uri  + sizeof("/img_tmp/") - 1, sizeof(filepath));    
+    if (!filename) {
+        httpd_resp_send_err(req, HTTPD_414_URI_TOO_LONG, "File name too long");
+        return ESP_FAIL;
+    }
     ESP_LOGD(TAG, "1 uri: %s, filename: %s, filepath: %s", req->uri, filename, filepath);
 
     filetosend = std::string(filename);
@@ -537,6 +550,7 @@ static void registerMainUriHandler(httpd_handle_t server, const httpd_uri_t *uri
 void register_server_main_uri(httpd_handle_t server, const char *base_path)
 {
     register_syslog_uri(server); // GET /api/v1/log/recent (RAM log ring, works with no card)
+    register_log_api_uri(server); // GET /api/v1/log, /api/v1/log/days (card text slots, 503 with no card)
 
     httpd_uri_t storage_api_handle = {
         .uri       = "/api/v1/storage",
@@ -570,6 +584,10 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
     };
     registerMainUriHandler(server, &starttime_tmp_handle);
 
+    // ---- int-B: saved round images (card partition 3 rings) -- 2 handlers ----
+    register_server_images_uri(server);   // GET /api/v1/images, GET /api/v1/image
+    // ---- end int-B ----
+
     httpd_uri_t img_tmp_handle = {
         .uri       = "/img_tmp/*",  // Match all URIs of type /path/to/file
         .method    = HTTP_GET,
@@ -600,11 +618,12 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    // 45 handlers are registered today with ENABLE_MQTT: camera 5, main flow 20, file server 7,
+    // 49 handlers are registered with ENABLE_MQTT: camera 5, main flow 20, file server 7,
     // OTA 3 (/ota, /reboot, /ota_direct), MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent,
-    // /api/v1/log/stats) and server_main 6 (incl. /api/v1/storage and the "/*" catch-all, registered
-    // last, so it is the one dropped if the table is full; failures are logged). Planned next:
-    // /api/v1/log, /api/v1/image, /api/v1/images (48). 56 leaves 11 spare.
+    // /api/v1/log/stats), log API 2 (/api/v1/log, /api/v1/log/days), images API 2
+    // (/api/v1/images, /api/v1/image) and server_main 6 (incl. /api/v1/storage and the "/*"
+    // catch-all, registered last, so it is the one dropped if the table is full; failures are
+    // logged). 56 leaves 7 spare. (softAP.cpp runs its own httpd instance with its own handlers.)
     // Memory usage in bytes: about 6 * max_uri_handlers.
     config.max_uri_handlers = 56;
     config.max_resp_headers = 8;                        

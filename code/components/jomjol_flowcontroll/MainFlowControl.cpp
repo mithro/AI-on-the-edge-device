@@ -29,6 +29,8 @@
 #include "connect_wlan.h"
 #include "psram.h"
 #include "basic_auth.h"
+#include "img_tmp.h"
+#include "storage_paths.h"
 
 // support IDF 5.x
 #ifndef portTICK_RATE_MS
@@ -92,6 +94,25 @@ bool getIsPlannedReboot(void)
 int getCountFlowRounds(void)
 {
     return countRounds;
+}
+
+// Path below /sdcard named by a setup page for editflow copy / cutref. The work folder moved
+// from /img_tmp to /img/tmp (card partition 3, STORAGE_IMG_TMP_DIR); an old page's "/img_tmp/..."
+// is mapped there too. The folder is created when a file is written into it.
+static std::string editflow_sdcard_path(const std::string &page_path, bool for_write)
+{
+    static const char legacy[] = "/img_tmp/";
+    std::string full;
+    if (page_path.compare(0, sizeof(legacy) - 1, legacy) == 0) {
+        full = std::string(STORAGE_IMG_TMP_DIR "/") + page_path.substr(sizeof(legacy) - 1);
+    }
+    else {
+        full = "/sdcard" + page_path;
+    }
+    if (for_write) {
+        storage_img_tmp_prepare_for(full);
+    }
+    return full;
 }
 
 esp_err_t GetJPG(std::string _filename, httpd_req_t *req)
@@ -998,8 +1019,8 @@ esp_err_t handler_editflow(httpd_req_t *req)
         ESP_LOGD(TAG, "out: %s", out.c_str());
 #endif
 
-        in = "/sdcard" + in;
-        out = "/sdcard" + out;
+        in = editflow_sdcard_path(in, false);
+        out = editflow_sdcard_path(out, true);
 
         CopyFile(in, out);
         zw = "Copy Done";
@@ -1066,8 +1087,8 @@ esp_err_t handler_editflow(httpd_req_t *req)
             }
         }
 
-        in = "/sdcard" + in;
-        out = "/sdcard" + out;
+        in = editflow_sdcard_path(in, false);
+        out = editflow_sdcard_path(out, true);
 
         std::string out2 = out.substr(0, out.length() - 4) + "_org.jpg";
 
@@ -1855,11 +1876,8 @@ void task_autodoFlow(void *pvParameter)
 #endif
             flowisrunning = true;
             doflow();
-#ifdef DEBUG_DETAIL_ON
-            ESP_LOGD(TAG, "Remove older log files");
-#endif
-            LogFile.RemoveOldLogFile();
-            LogFile.RemoveOldDataLog();
+            // fork (storage split): no old log / data files to remove any more; the message log
+            // and the data CSV are rings of preallocated day slots on card partition 2.
         }
 
         // Round finished -> Logfile

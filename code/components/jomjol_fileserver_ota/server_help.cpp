@@ -224,6 +224,8 @@ static const char STORAGE_PAGE_TAIL[] =
     "<li><a href=\"/json\">/json</a> (last reading; only while the flow runs)</li>"
     "<li><a href=\"/api/v1/storage\">/api/v1/storage</a> (card and partition state)</li>"
     "<li><a href=\"/api/v1/log/recent\">/api/v1/log/recent</a> (recent log lines, kept in RAM)</li>"
+    "<li><a href=\"/api/v1/log?kind=message&amp;tail=81920\">/api/v1/log?kind=message</a> "
+    "(today's log on the card: needs a usable card with partition 2)</li>"
     "</ul><p>Firmware update without a card: POST the firmware .bin to /ota_direct, e.g. "
     "<code>curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin "
     "http://&lt;host&gt;/ota_direct</code></p>"

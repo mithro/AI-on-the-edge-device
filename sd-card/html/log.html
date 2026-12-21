@@ -45,14 +45,13 @@
         <div class="box">
             <div class="row header">
                 <button class="button" onClick="reload();">Reload</button>
-                <button class="button" onClick="window.open(getDomainname() + '/logfileact');">Show Full Log</button>
-                <button class="button" onClick="window.location.href = getDomainname() + '/fileserver/log/message/'">Show Older Log Files</button>
+                <button class="button" onClick="window.open(logUrl(true));">Show Full Log</button>
+                Day: <select id="day" onchange="reload();"><option value="">Today</option></select>
             </div>
             <div class="row content" id="log"><br><br><br><b>Loading logfile, please wait...</b></div>
             <div class="row footer">
                 <button class="button" onClick="reload();">Reload</button>
-                <button class="button" onClick="window.open(getDomainname() + '/logfileact');">Show Full Log</button>
-                <button class="button" onClick="window.location.href = getDomainname() + '/fileserver/log/message/'">Show Older Log Files</button>
+                <button class="button" onClick="window.open(logUrl(true));">Show Full Log</button>
             </div>
           </div>
     </body>
@@ -62,8 +61,46 @@
           //  document.getElementById('log').innerHTML += "<br><b>Reloading...<b><br><br>";
             document.getElementById('log').innerHTML += "<b>Reloading...</b>";
             window.scrollBy(0,document.body.scrollHeight);
-            funcRequest(getDomainname() + '/log');
+            funcRequest(logUrl(false));
         } 
+
+        /* The log is a ring of day slots on the SD card, read through /api/v1/log.
+           Without "full" only about the last 80 kB of the day are shown (like upstream's /log). */
+        function logUrl(full) {
+            var url = getDomainname() + '/api/v1/log?kind=message';
+            var day = document.getElementById('day').value;
+            if (day) {
+                url += '&day=' + day;
+            }
+            if (!full) {
+                url += '&tail=81920';
+            }
+            return url;
+        }
+
+        /* Fill the day picker with the days kept on the card (newest first). */
+        function loadDays() {
+            fetch(getDomainname() + '/api/v1/log/days?kind=message')
+            .then((res) => res.ok ? res.json() : null)
+            .then((info) => {
+                if (!info || !info.days) {
+                    return;
+                }
+                var sel = document.getElementById('day');
+                for (var d of info.days) {
+                    if (d == info.today) {
+                        continue;
+                    }
+                    var opt = document.createElement('option');
+                    opt.value = d;
+                    opt.text = d;
+                    sel.add(opt);
+                }
+            })
+            .catch((err) => {
+                console.log(err);
+            });
+        }
 
 
         function processLogLine(line, index, arr) {
@@ -112,7 +149,8 @@
             });
         }
 
-        funcRequest(getDomainname() + '/log');
+        loadDays();
+        funcRequest(logUrl(false));
 
     </script>
 </html>

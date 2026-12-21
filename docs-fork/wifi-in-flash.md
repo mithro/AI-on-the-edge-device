@@ -37,7 +37,16 @@ ClassLogFile, or the html/file server handlers except where listed.
 - "/" and the other web pages: without card partition 1 the built-in storage page (503) is served
   (partition state, links to the API, /ota_direct). With partition 1 but a critical error the
   error page above is served.
-- Remote syslog and the RAM log ring (/api/v1/log/recent) work with or without a card.
+- Remote syslog and the RAM log ring (/api/v1/log/recent) work with or without a card. The day
+  logs in the card's preallocated slots (/api/v1/log, /api/v1/log/days, /log, /data) and the saved
+  round images (/api/v1/images, /api/v1/image) need a usable card (503 otherwise): ClassLogFile
+  only appends to the message / data slots with neither card flag set, and storage_service is not
+  started without a usable card, so nothing is written to a missing or failed card.
+- Setup work files (upstream /sdcard/img_tmp) are in /sdcard/img/tmp (card partition 3), only made
+  with a usable card. The URL /img_tmp/raw.jpg is served from RAM or, without the flow, by the plain
+  camera capture, so it needs no card.
+- The setup access point's file upload only writes to the settings partition (/sdcard/config) when
+  the card is missing or failed the card check.
 
 ## Rules (decided by the owner, 21 Dec 2026)
 1. WiFi settings live in flash beside config.ini. Flash copy is the master.
@@ -108,9 +117,10 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   applying them at boot needs that parsing split out first.
 - The status LED never blocks boot: StatusLED() only queues the request for the
   LED task (see above).
-- httpd has spare URI handler slots (max_uri_handlers 56, 45 used with the card
-  layout's /api/v1/storage and syslog endpoints, 3 more planned) for new endpoints; failed registrations in server_main.cpp (incl. the catch-all /*,
-  registered last) are logged.
+- httpd has spare URI handler slots (max_uri_handlers 56, 49 used with the card
+  layout's /api/v1/storage, syslog, /api/v1/log, /api/v1/log/days, /api/v1/images and
+  /api/v1/image endpoints) for new endpoints; failed registrations in server_main.cpp (incl. the
+  catch-all /*, registered last) are logged.
 
 ## MQTT at boot
 Upstream only calls MQTT_Configure from ClassFlowMQTT (inside the flow), so with

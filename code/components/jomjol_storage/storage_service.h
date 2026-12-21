@@ -75,6 +75,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 // Once at boot, after sd_partitions_init() (also with no card: then it only creates the mutex
 // and the tick task and every call below returns false). Returns true if at least one writer
@@ -99,6 +100,20 @@ bool storage_text_read_chunk(const char *kind, long day, uint64_t offset, char *
                              size_t buf_len, size_t *out_len, uint64_t *next_offset, bool *eof);
 // Newest complete line of today's slot (header excluded). False if none.
 bool storage_text_last_line(const char *kind, std::string &out);
+
+// For the HTTP readers (GET /api/v1/log, /api/v1/log/days).
+enum storage_day_status_t { STORAGE_DAY_FOUND, STORAGE_DAY_NONE, STORAGE_DAY_ERROR };
+// Byte position just after the last complete line of a day (what storage_text_read_chunk()
+// stops at; the 512-byte slot header counts). FOUND sets *end; NONE: the day is not on the card
+// (never written or no longer retained); ERROR: unavailable, I/O error or mutex timeout.
+storage_day_status_t storage_text_day_end(const char *kind, long day, uint64_t *end);
+// Days held by the slot headers (and the day open for writing), newest first. One sector read
+// per slot, the mutex is taken per slot. False if unavailable or a read failed.
+bool storage_text_days(const char *kind, std::vector<long> &days);
+// Number of slots (= days retained) of a text kind, 0 if unknown or unavailable.
+unsigned storage_text_slots(const char *kind);
+// Day open for writing (LONG_MIN if none yet), e.g. "today" while the clock is not set.
+long storage_text_current_day(const char *kind);
 
 // ---- Images (card partition 3, index in the "images" text log) ----
 struct storage_image_entry_t {

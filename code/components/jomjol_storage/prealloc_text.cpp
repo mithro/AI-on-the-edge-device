@@ -1384,6 +1384,63 @@ bool PreallocTextLog::find_last(long day, LineMatch match, void *ctx, std::strin
     return find_last_status(day, match, ctx, out) == FIND_FOUND;
 }
 
+PreallocTextLog::FindResult PreallocTextLog::day_text_end(long day, uint64_t *end)
+{
+    if (!impl_ || !end) {
+        return FIND_ERROR;
+    }
+    BusyGuard guard(impl_->busy);
+    if (!guard.ok) {
+        return FIND_ERROR;
+    }
+    if (impl_->slot_count == 0) {
+        return FIND_NONE;
+    }
+    Extent e;
+    uint64_t z = 0;
+    bool live = false;
+    LoadStatus st = impl_->day_end(day, e, z, live);
+    if (st == LOAD_OK) {
+        *end = z;
+        return FIND_FOUND;
+    }
+    return st == LOAD_NONE ? FIND_NONE : FIND_ERROR;
+}
+
+PreallocTextLog::FindResult PreallocTextLog::slot_day(unsigned slot, long *day)
+{
+    if (!impl_ || !day) {
+        return FIND_ERROR;
+    }
+    *day = LONG_MIN;
+    Impl &m = *impl_;
+    BusyGuard guard(m.busy);
+    if (!guard.ok) {
+        return FIND_ERROR;
+    }
+    if (slot >= m.slot_count) {
+        return FIND_NONE;
+    }
+    if (m.open && m.slot == slot) {
+        *day = m.day;
+        return FIND_FOUND;
+    }
+    Extent e;
+    if (!m.get_extent(slot, e, false)) {
+        return FIND_NONE;   // missing slot file
+    }
+    if (!e.dev->read(e.first_lba, m.sec, 1)) {
+        m.io_failed();
+        return FIND_ERROR;
+    }
+    long h = m.header_day(m.sec);
+    if (h == LONG_MIN) {
+        return FIND_NONE;
+    }
+    *day = h;
+    return FIND_FOUND;
+}
+
 bool PreallocTextLog::last_line(time_t now, std::string &out)
 {
     return find_last(day_number(now), match_any, nullptr, out);

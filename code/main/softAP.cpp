@@ -33,6 +33,8 @@
 #include "basic_auth.h"
 #include "connect_wlan.h"
 #include "read_wlanini.h"
+#include "storage_paths.h"
+#include "settings_fs.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
@@ -360,11 +362,16 @@ esp_err_t config_ini_handler(httpd_req_t *req)
 esp_err_t upload_post_handlerAP(httpd_req_t *req)
 {
     printf("Start des Post Handlers\n");
+    // No writes to a missing card or one that failed the card check (see docs-fork/wifi-in-flash.md):
+    // then only the settings partition (flash) takes uploads.
+    bool cardUsable = !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
     MakeDir("/sdcard/config");
-    MakeDir("/sdcard/firmware");
-    // html and demo are on the read-only card partition 1 now (STORAGE_HTML_DIR); not created here.
-    MakeDir("/sdcard/img_tmp");
-    MakeDir("/sdcard/log");
+    if (cardUsable) {
+        MakeDir("/sdcard/firmware");
+        // html and demo are on the read-only card partition 1 now (STORAGE_HTML_DIR); not created here.
+        MakeDir(STORAGE_IMG_TMP_DIR);   // setup work files: card partition 3
+        MakeDir("/sdcard/log");
+    }
     printf("Nach Start des Post Handlers\n");
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "upload_post_handlerAP");
@@ -384,6 +391,13 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     if (isWlanSecretFile(filepath)) {
         ESP_LOGE(TAG, "Not allowed to upload wlan.ini: %s", filepath);
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to upload wlan.ini, use the WiFi settings form");
+        return ESP_FAIL;
+    }
+
+    if (!cardUsable && !(settings_fs_mounted() && (strstr(filepath, "..") == NULL) &&
+                         (strncmp(filepath, STORAGE_SETTINGS_MOUNT "/", sizeof(STORAGE_SETTINGS_MOUNT "/") - 1) == 0))) {
+        ESP_LOGE(TAG, "No usable SD card: not writing %s", filepath);
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "No usable SD card: only files in /config (flash) can be uploaded");
         return ESP_FAIL;
     }
 

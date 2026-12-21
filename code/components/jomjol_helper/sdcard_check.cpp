@@ -133,7 +133,6 @@ bool SDCardCheckFolderFilePresence()
     bRetval &= check_path(STORAGE_LOG_MANIFEST, "File");
     bRetval &= check_path(STORAGE_LOG_MOUNT "/log", "Folder");
     bRetval &= check_path(STORAGE_LOG_MOUNT "/firmware", "Folder");
-    bRetval &= check_path(STORAGE_LOG_MOUNT "/img_tmp", "Folder");
     /* wlan.ini (flash copy or card copy to be imported). Warning only: WiFi can also use the
        settings stored by the WiFi driver (see docs-fork/wifi-in-flash.md) */
     struct stat sb;
@@ -143,6 +142,7 @@ bool SDCardCheckFolderFilePresence()
 
     /* Card partition 3 (images) */
     bRetval &= check_path(STORAGE_IMG_MANIFEST, "File");
+    bRetval &= check_path(STORAGE_IMG_TMP_DIR, "Folder");   /* setup work files (upstream img_tmp) */
 
     if (bRetval) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Folder/file presence check successful");

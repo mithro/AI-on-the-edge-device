@@ -1,20 +1,13 @@
 #include "ClassFlowImage.h"
 #include <string>
 #include <string.h>
-#include <sys/stat.h>
+#include <set>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-#include <dirent.h>
-#ifdef __cplusplus
-}
-#endif
-
-#include "time_sntp.h"
 #include "ClassLogFile.h"
 #include "CImageBasis.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
+#include "storage_service.h"
 #include "../../include/defines.h"
 
 static const char* TAG = "FLOWIMAGE";
@@ -26,6 +19,7 @@ ClassFlowImage::ClassFlowImage(const char* logTag)
 	isLogImage = false;
     disabled = false;
     this->imagesRetention = 5;
+    imagesKind = "roi";
 }
 
 ClassFlowImage::ClassFlowImage(std::vector<ClassFlow*> * lfc, const char* logTag) : ClassFlow(lfc)
@@ -34,6 +28,7 @@ ClassFlowImage::ClassFlowImage(std::vector<ClassFlow*> * lfc, const char* logTag
 	isLogImage = false;
     disabled = false;
     this->imagesRetention = 5;
+    imagesKind = "roi";
 }
 
 ClassFlowImage::ClassFlowImage(std::vector<ClassFlow*> * lfc, ClassFlow *_prev, const char* logTag) :  ClassFlow(lfc, _prev)
@@ -42,99 +37,91 @@ ClassFlowImage::ClassFlowImage(std::vector<ClassFlow*> * lfc, ClassFlow *_prev, 
 	isLogImage = false;
     disabled = false;
     this->imagesRetention = 5;
+    imagesKind = "roi";
 }
 
 
-string ClassFlowImage::CreateLogFolder(string time) {
-	if (!isLogImage)
-		return "";
+void ClassFlowImage::SetImagesLocation(const string &configured)
+{
+    string loc = configured;
+    while (!loc.empty() && loc.back() == '/') {
+        loc.pop_back();
+    }
+    size_t slash = loc.rfind('/');
+    imagesLocation = (slash == string::npos) ? loc : loc.substr(slash + 1);
+    if (imagesLocation.empty()) {
+        imagesLocation = imagesKind;
+    }
+}
 
-	string logPath = imagesLocation + "/" + time.LOGFILE_TIME_FORMAT_DATE_EXTR + "/" + time.LOGFILE_TIME_FORMAT_HOUR_EXTR;
-    isLogImage = mkdir_r(logPath.c_str(), S_IRWXU) == 0;
-    if (!isLogImage) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can't create log folder for analog images. Path " + logPath);
+
+void ClassFlowImage::NoteRetentionIgnored(const char *key, int value)
+{
+    static std::set<string> noted;   // config reloads run in the flow task only
+    if (!noted.insert(key).second) {
+        return;
+    }
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, string(key) + " = " + std::to_string(value) +
+            " no longer applies: saved images go to a ring of preallocated slots on the card's "
+            "image partition, and the oldest image is overwritten when the ring is full");
+}
+
+
+void ClassFlowImage::LogImage(string name, float *resultFloat, int *resultInt, string time, CImageBasis *_img)
+{
+	if (!isLogImage || time.empty() || _img == NULL)
+		return;
+
+    if (!storage_image_available(imagesKind)) {
+        static bool warned = false;   // flow task only
+        if (!warned) {
+            warned = true;
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, string("Image saving is on, but the card has no usable '") +
+                    imagesKind + "' image store: images are not saved");
+        }
+        return;
     }
 
-	return logPath;
-}
-
-void ClassFlowImage::LogImage(string logPath, string name, float *resultFloat, int *resultInt, string time, CImageBasis *_img) {
-	if (!isLogImage)
-		return;
-	
-    
-	char buf[10];
+	char buf[24];
 
 	if (resultFloat != NULL) {
         if (*resultFloat < 0)
-            sprintf(buf, "N.N_");
+            snprintf(buf, sizeof(buf), "N.N_");
         else
         {
-            sprintf(buf, "%.1f_", *resultFloat);
+            snprintf(buf, sizeof(buf), "%.1f_", *resultFloat);
             if (strcmp(buf, "10.0_") == 0)
-                sprintf(buf, "0.0_");
+                snprintf(buf, sizeof(buf), "0.0_");
         }
-            
 	} else if (resultInt != NULL) {
-		sprintf(buf, "%d_", *resultInt);
+		snprintf(buf, sizeof(buf), "%d_", *resultInt);
 	} else {
 		buf[0] = '\0';
 	}
 
-	string nm = logPath + "/" + buf + name + "_" + time + ".jpg";
-	nm = FormatFileName(nm);
-	string output = "/sdcard/img_tmp/" + name + ".jpg";
-	output = FormatFileName(output);
-	ESP_LOGD(logTag, "save to file: %s", nm.c_str());
-	_img->SaveToFile(nm);
-//	CopyFile(output, nm);
-}
+    // Index name: "<folder label>/<upstream file name>", e.g. "digit/3_main_dig1_20261221-083000.jpg".
+	string nm = imagesLocation + "/" + buf + name + "_" + time + ".jpg";
 
-void ClassFlowImage::RemoveOldLogs()
-{
-	if (!isLogImage)
-		return;
-	
-	ESP_LOGD(TAG, "remove old images");
-    if (imagesRetention == 0) {
+    size_t max_len = storage_image_max_bytes(imagesKind);
+    size_t len = 0;
+    bool too_big = false;
+    uint8_t *jpg = _img->writeToPSRAMAsJPG(max_len, &len, &too_big);
+    if (jpg == NULL) {
+        static unsigned failures = 0;   // flow task only; log the 1st, 101st, ... failure
+        if ((failures++ % 100) == 0) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Image " + nm + " not saved: " +
+                    (too_big ? "the JPEG is larger than a '" + string(imagesKind) + "' slot (" +
+                               std::to_string(max_len) + " bytes)"
+                             : string("JPEG encoding failed (out of memory?)")) +
+                    " (" + std::to_string(failures) + " such failures since boot)");
+        }
         return;
     }
 
-    time_t rawtime;
-    struct tm* timeinfo;
-    char cmpfilename[30];
-
-    time(&rawtime);
-    rawtime = addDays(rawtime, -1 * imagesRetention + 1);
-    timeinfo = localtime(&rawtime);
-    //ESP_LOGD(TAG, "ImagefileRetentionInDays: %d", imagesRetention);
-    
-    strftime(cmpfilename, 30, LOGFILE_TIME_FORMAT, timeinfo);
-    //ESP_LOGD(TAG, "file name to compare: %s", cmpfilename);
-	string folderName = string(cmpfilename).LOGFILE_TIME_FORMAT_DATE_EXTR;
-
-    DIR *dir = opendir(imagesLocation.c_str());
-    if (!dir) {
-        ESP_LOGE(TAG, "Failed to stat dir: %s", imagesLocation.c_str());
-        return;
+	ESP_LOGD(logTag, "save image %s (%u bytes) to '%s' ring", nm.c_str(), (unsigned) len, imagesKind);
+    uint32_t slot = 0;
+    if (!storage_image_save(imagesKind, nm, jpg, len, &slot)) {
+        ESP_LOGW(logTag, "Image %s (%u bytes) not saved to the '%s' ring", nm.c_str(), (unsigned) len, imagesKind);
     }
-
-    struct dirent *entry;
-    int deleted = 0;
-    int notDeleted = 0;
-    while ((entry = readdir(dir)) != NULL) {
-        string folderPath = imagesLocation + "/" + entry->d_name;
-		if (entry->d_type == DT_DIR) {
-			//ESP_LOGD(TAG, "Compare %s to %s", entry->d_name, folderName.c_str());	
-			if ((strlen(entry->d_name) == folderName.length()) && (strcmp(entry->d_name, folderName.c_str()) < 0)) {
-                removeFolder(folderPath.c_str(), logTag);
-                deleted++;
-			} else {
-                notDeleted ++;
-            }
-		}
-    }
-    ESP_LOGD(TAG, "Image folder deleted: %d | Image folder not deleted: %d", deleted, notDeleted);	
-    closedir(dir);
+    heap_caps_free(jpg);
 }
-
