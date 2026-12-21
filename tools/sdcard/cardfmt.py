@@ -8,7 +8,7 @@
                            where a day's text ends and what the firmware reads (NULs skipped)
   * parse_index_line():    prealloc_image.cpp PreallocImageStore::parse_index_line()
   * check_image():         prealloc_image.cpp read_locked(): trailer, CRC-32, JPEG markers
-  * is_wlan_secret_path(): Helper.cpp isWlanSecretFile()
+  * is_wlan_secret_path(): jomjol_helper/wlan_secret_path.cpp isWlanSecretFile()
 
 Keep these in step with the firmware: the tests compare them with the C++ code where a compiler
 and the ESP-IDF FatFS sources are available (hosttest/).
@@ -90,9 +90,14 @@ def _parse_u32(s):
     return v if v <= 0xFFFFFFFF else None
 
 
-def parse_manifest(text):
+def parse_manifest(text, default_ext=None):
     """manifest.cpp parse_manifest(): bytes (or str) -> [ManifestEntry]. Raises ManifestError
-    ("line N: why", the firmware's wording) for anything the firmware rejects."""
+    ("line N: why", the firmware's wording) for anything the firmware rejects. default_ext
+    ("txt" or "jpg") is given to a line without ext= before the caps are checked, as the
+    firmware does (it parses the log manifest with "txt" and the image manifest with "jpg"),
+    so such a line gets that kind's caps."""
+    if default_ext and default_ext not in ("txt", "jpg"):
+        raise ManifestError("line 0: bad default ext")
     if isinstance(text, str):
         text = text.encode("utf-8")
     if b"\0" in text:
@@ -168,7 +173,7 @@ def parse_manifest(text):
         if not all(k in have for k in ("kind", "dir", "slots", "bytes")):
             fail("missing kind, dir, slots or bytes")
         e = ManifestEntry(have["kind"], have["dir"], have["slots"], have["bytes"],
-                          have.get("ext", ""))
+                          have.get("ext", default_ext or ""))
         if e.ext == "txt":
             if e.slots > MAX_TEXT_SLOTS:
                 fail("too many text slots")
@@ -185,12 +190,14 @@ def parse_manifest(text):
     return out
 
 
-def parse_manifest_file(data):
-    """storage_service.cpp read_manifest(): the size and kind-count checks, then the parser."""
+def parse_manifest_file(data, default_ext=None):
+    """storage_service.cpp read_manifest(): the size and kind-count checks, then the parser
+    (with default_ext: "txt" for the log manifest, "jpg" for the image manifest). Any error
+    means the firmware uses no kind of that manifest at all."""
     if len(data) > MANIFEST_MAX_BYTES:
         raise ManifestError("too big (%d bytes, the firmware reads at most %d)"
                             % (len(data), MANIFEST_MAX_BYTES))
-    entries = parse_manifest(data)
+    entries = parse_manifest(data, default_ext)
     if len(entries) > MAX_KINDS:
         raise ManifestError("too many kinds (max %d)" % MAX_KINDS)
     return entries
@@ -404,20 +411,22 @@ def _wlan_char_matches(c, pattern):
 
 
 def is_wlan_secret_name(name):
-    """Helper.cpp isWlanSecretName(): one path component names wlan.ini or a copy of it
-    (wlan.ini.bak, ...; any case; leading spaces; FAT short names such as WLANIN~1.TMP)."""
+    """wlan_secret_path.cpp isWlanSecretName(): one path component names wlan.ini or a copy of
+    it (wlan.ini.bak, ...; any case; leading spaces; FAT short names: WLANIN~1.TMP, and the
+    hashed ones after many collisions, FatFs WLA~1A2B.TMP and Windows WL1A2B~1.TMP, so any
+    name starting with "WL" that holds a '~')."""
     b = name.encode("utf-8") if isinstance(name, str) else name
     b = b.lstrip(b" ")
     pat = b"WLAN.INI"
     if len(b) >= len(pat) and all(_wlan_char_matches(b[i], pat[i]) for i in range(len(pat))):
         return True
-    return (len(b) >= 3 and _wlan_char_matches(b[0], 0x57) and _wlan_char_matches(b[1], 0x4C)
-            and _wlan_char_matches(b[2], 0x41) and b"~" in b)
+    return (len(b) >= 2 and _wlan_char_matches(b[0], 0x57) and _wlan_char_matches(b[1], 0x4C)
+            and b"~" in b)
 
 
 def is_wlan_secret_path(path):
-    """Helper.cpp isWlanSecretFile(): any component of the path ('/' or '\\\\' separated, a
-    control character ends it) names a wlan.ini file."""
+    """wlan_secret_path.cpp isWlanSecretFile(): any component of the path ('/' or '\\\\'
+    separated, a control character ends it) names a wlan.ini file."""
     b = path.encode("utf-8") if isinstance(path, str) else path
     for i, c in enumerate(b):
         if c < 0x20:

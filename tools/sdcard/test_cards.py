@@ -28,6 +28,7 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import cardfmt  # noqa: E402
 import fatfs  # noqa: E402
 import prepare_sdcard as prep  # noqa: E402
 import read_card  # noqa: E402
@@ -221,7 +222,12 @@ class CardTestBase(unittest.TestCase):
         self.assertEqual([p["type"] for p in parts], [0x0E, 0x0C, 0x0C])
         self.assertEqual(parts[0]["first_lba"] * SECTOR, 4 * MIB)
         self.assertEqual(parts[0]["sector_count"] * SECTOR, 64 * MIB)
-        self.assertEqual(parts[1]["sector_count"] * SECTOR, 256 * MIB)
+        # Partition 2: 256 MiB, or more when the automatically sized image index needs it.
+        p2 = parts[1]["sector_count"] * SECTOR
+        self.assertEqual(p2, self.plan.parts[1].size)
+        self.assertGreaterEqual(p2, max(256 * MIB, prep._log_mib_for(self.plan.text_kinds) * MIB))
+        self.assertLess(p2, max(256 * MIB, prep._log_mib_for(self.plan.text_kinds) * MIB) +
+                        32 * MIB)
         end = 0
         for p in parts:
             self.assertEqual(p["first_lba"] * SECTOR % (4 * MIB), 0)
@@ -238,14 +244,31 @@ class CardTestBase(unittest.TestCase):
             p3 = card.vols[3].read_path("/manifest.txt").decode()
         finally:
             card.close()
+        idx = self.index_kind()
         self.assertEqual(p2, "kind=message dir=log/message slots=32 bytes=4194304 ext=txt\n"
                              "kind=data dir=log/data slots=32 bytes=1048576 ext=txt\n"
-                             "kind=images dir=log/images slots=32 bytes=1048576 ext=txt\n")
+                             "kind=images dir=log/images slots=%d bytes=%d ext=txt\n"
+                             % (idx.slots, idx.slot_bytes))
         lines = p3.splitlines()
         roi, raw = self.plan.image_kinds
+        # The index (images=auto) keeps a line for every image the slots hold: at the expected
+        # 12 roi images every 5 minutes, plus headroom, today and tomorrow; and a day of lines
+        # at 1-minute rounds (13 images, about 70 bytes a line) fits one slot.
+        days = max(roi.slots / (12 * 288.0), raw.slots / 288.0)
+        self.assertGreaterEqual(idx.slots, days * 1.25 + 2)
+        self.assertLessEqual(idx.slots, days * 1.25 + 3)
+        self.assertGreaterEqual(idx.slot_bytes, 13 * 1440 * 80 + 512)
+        self.assertEqual(idx.slot_bytes % 4096, 0)
+        self.assertEqual(cardfmt.parse_manifest(p2, "txt")[2].slots, idx.slots)
         self.assertEqual(lines, ["kind=roi dir=roi slots=%d bytes=16384 ext=jpg" % roi.slots,
                                  "kind=raw dir=raw slots=%d bytes=262144 ext=jpg" % raw.slots])
         return roi.slots, raw.slots
+
+    def index_kind(self):
+        idx = [k for k in self.plan.text_kinds if k.name == "images"]
+        self.assertEqual(len(idx), 1)
+        self.assertTrue(idx[0].auto)
+        return idx[0]
 
     def check_volumes(self, labels=("AIOTE_RO", "AIOTE_LOG", "AIOTE_IMG"), types=(16, 32, 32)):
         card = read_card.Card(self.img)
@@ -292,7 +315,7 @@ class CardTestBase(unittest.TestCase):
         files2, _ = host_ls(self.img, "f2")
         slots2 = [p for p in files2 if p.startswith("/log/") and p.endswith(".txt")
                   and "slot_" in p]
-        self.assertEqual(len(slots2), 96)
+        self.assertEqual(len(slots2), 64 + self.index_kind().slots)
         for p in slots2:
             size, sclust, frags = files2[p]
             self.assertEqual(frags, 1, p)
@@ -399,16 +422,18 @@ class Card2GB(CardTestBase):
                 if p["index"] == 2:
                     # pyfatfs ignores the NT lower-case flags, so it sees upper-case names.
                     e = pf.root_dir.get_entry("LOG/MANIFEST.TXT")
-                    self.assertEqual(e.filesize, 172)
-                    for kind in ("MESSAGE", "DATA", "IMAGES"):
-                        for slot in range(32):
+                    self.assertEqual(e.filesize, sum(len(k.manifest_line())
+                                                     for k in self.plan.text_kinds))
+                    for kind, nslots in (("MESSAGE", 32), ("DATA", 32),
+                                         ("IMAGES", self.index_kind().slots)):
+                        for slot in range(nslots):
                             ent = pf.root_dir.get_entry("LOG/%s/SLOT_%02d.TXT" % (kind, slot))
                             chain = list(pf.get_cluster_chain(ent.get_cluster()))
                             self.assertEqual(len(chain) * pf.bytes_per_cluster, ent.filesize)
                             self.assertEqual(chain, list(range(chain[0],
                                                                chain[0] + len(chain))))
         roi, raw = self.plan.image_kinds
-        self.assertEqual(counts[1], 98)                        # + manifest + ALIGNPAD.SYS
+        self.assertEqual(counts[1], 64 + self.index_kind().slots + 2)  # + manifest, ALIGNPAD
         self.assertEqual(counts[2], roi.slots + raw.slots + 2)
 
     def test_cli_info_and_verify(self):
@@ -557,6 +582,46 @@ class SimulatedFirmware(unittest.TestCase):
         self.assertEqual(got, {"new.jpg": b, "d.jpg": d}, summary)
         self.assertIn("4 index lines, 2 extracted, 2 older lines", summary)
 
+    def test_extract_needs_empty_folder(self):
+        rng = random.Random(3)
+        img = self.fresh("outdir.img")
+        hdr = "# aiote slot day=%s kind=%s\n"
+        t0 = 1797840000                                    # 2026-12-21 08:00 UTC
+        roi0 = fake_jpeg(rng, 3000)
+        fw_write_image(img, "/roi/000/000000.jpg", roi0, t0)
+        fw_append_text(img, 2, "/log/images/slot_01.txt", hdr % ("2026-12-21", "images") +
+                       "%d,roi,0,%d,a.jpg\n" % (t0, len(roi0)))
+        fw_append_text(img, 2, "/log/message/slot_01.txt",
+                       hdr % ("2026-12-21", "message") + "hello\n")
+        out = os.path.join(self.tmp, "out_twice")
+        card = read_card.Card(img)
+        try:
+            read_card.extract(card, out)
+            first = sorted(os.path.relpath(os.path.join(d, n), out)
+                           for d, _, ns in os.walk(out) for n in ns)
+            # A second extract into the same folder would add _slotNN / _sNNNNNN copies.
+            with self.assertRaisesRegex(read_card.FatError, "not empty.*--force"):
+                read_card.extract(card, out)
+            with open(os.path.join(out, "keep.txt"), "w") as f:
+                f.write("mine")
+            with open(os.path.join(out, "images", "roi", "stale.jpg"), "w") as f:
+                f.write("old")
+            read_card.extract(card, out, force=True)
+            again = sorted(os.path.relpath(os.path.join(d, n), out)
+                           for d, _, ns in os.walk(out) for n in ns)
+        finally:
+            card.close()
+        self.assertIn("images/roi/20261221T080000Z_a.jpg", first)
+        self.assertIn("logs/message/2026-12-21.txt", first)
+        self.assertEqual(again, sorted(first + ["keep.txt"]))
+        r = subprocess.run([sys.executable, os.path.join(HERE, "read_card.py"), "extract",
+                            img, out], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is not empty", r.stderr)
+        r = subprocess.run([sys.executable, os.path.join(HERE, "read_card.py"), "extract",
+                            "--force", img, out], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
     def extract_summary(self, img, name):
         out = os.path.join(self.tmp, name)
         card = read_card.Card(img)
@@ -685,28 +750,54 @@ class SimulatedFirmware(unittest.TestCase):
         self.assertIn("2 index line(s) ignored", summary)
         self.assertIn("#TRUNC", summary)
 
-    def test_verify_firmware_store_limits(self):
-        # A manifest the parser takes (no ext=, so only the 256 MiB cap) but whose kind the
-        # firmware's image store then disables (slot over 8 MiB) is reported.
-        img = self.fresh("limits.img")
+    def patch_manifest(self, img, part, path, kind, old, new_text):
+        """Rewrite one manifest line in place (same length, padded with spaces)."""
         card = read_card.Card(img)
         try:
-            v = card.vols[3]
-            e = v.lookup("/manifest.txt")
+            v = card.vols[part]
+            e = v.lookup(path)
             off, _, _ = v.extent(e)
             base = v.offset + off
             text = v.read_file(e)
         finally:
             card.close()
-        line = [ln for ln in text.split(b"\n") if ln.startswith(b"kind=raw")][0]
-        new = line.replace(b"bytes=262144 ext=jpg", b"bytes=16777216").ljust(len(line))
+        line = [ln for ln in text.split(b"\n") if ln.startswith(b"kind=" + kind + b" ")][0]
+        new = line.replace(old, new_text).ljust(len(line))
         self.assertEqual(len(new), len(line))
         with open(img, "r+b") as f:
             f.seek(base)
             f.write(text.replace(line, new))
+
+    def test_verify_firmware_store_limits(self):
+        # A line without ext= takes the manifest's default ext (jpg on partition 3) and its caps
+        # before they are checked, as the firmware does: a slot over 8 MiB rejects the whole
+        # image manifest (no image kind at all), not just that kind.
+        img = self.fresh("limits.img")
+        self.patch_manifest(img, 3, "/manifest.txt", b"raw", b"bytes=262144 ext=jpg",
+                            b"bytes=16777216")
         probs = read_card.verify_path(img, quiet=True)
-        self.assertTrue(any("kind raw: slot size 16777216; the firmware disables" in p
+        self.assertTrue(any("partition 3: manifest: manifest line 2: bad image slot size: the "
+                            "firmware rejects the whole image manifest" in p
                             for p in probs), probs)
+        card = read_card.Card(img)
+        try:
+            self.assertNotIn(3, card.kinds)
+        finally:
+            card.close()
+
+    def test_verify_text_slot_below_4k(self):
+        # The same for the log manifest (default txt): a 2 KiB text slot without ext= is under
+        # the firmware's 4096-byte minimum, so it keeps no text log at all (nor images: the
+        # index is a text log).
+        img = self.fresh("small_text.img")
+        self.patch_manifest(img, 2, "/log/manifest.txt", b"data", b"bytes=65536 ext=txt",
+                            b"bytes=2048")
+        probs = read_card.verify_path(img, quiet=True)
+        self.assertTrue(any("partition 2: manifest: manifest line 2: bad text slot size: the "
+                            "firmware rejects the whole log manifest: no text log of any kind"
+                            in p for p in probs), probs)
+        with self.assertRaisesRegex(read_card.FatError, "bad text slot size"):
+            read_card.parse_manifest("kind=data dir=log/data slots=4 bytes=2048\n", "txt")
 
     def test_write_and_extract(self):
         rng = random.Random(1)
@@ -1067,6 +1158,67 @@ class Helpers(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    # -- image index sizing (images=auto) --------------------------------------------------
+    def test_size_index(self):
+        roi = prep.ImageKind("roi", 16384, slots=34560)     # 10 days of 12 roi every 5 min
+        raw = prep.ImageKind("raw", 262144, slots=2880)     # 10 days of 1 raw every 5 min
+        slots, slot_bytes, days = prep.size_index([roi, raw])
+        self.assertAlmostEqual(days, 10.0)
+        self.assertEqual(slots, 13 + 2)                     # 10 days x 1.25, today, tomorrow
+        self.assertEqual(slot_bytes, prep.ceil_div(512 + 13 * 1440 * 80, 65536) * 65536)
+        # Fewer roi images per round: the same slots hold more days.
+        self.assertEqual(prep.size_index([roi, raw], rois_per_round=6)[0], 25 + 2)
+        # Raw slots last longest: they set the days.
+        raw.slots = 28800
+        self.assertAlmostEqual(prep.size_index([roi, raw])[2], 100.0)
+        # Limits: at least 7 slots, at most the firmware's 400; 30 s rounds double the bytes.
+        self.assertEqual(prep.size_index([prep.ImageKind("roi", 16384, slots=10)])[0], 7)
+        self.assertEqual(prep.size_index([raw], round_minutes=60)[0], 400)
+        self.assertGreater(prep.size_index([roi], min_round_minutes=0.5)[1],
+                           2 * 12 * 1440 * 80)
+
+    def test_auto_index_grows_partition_2(self):
+        # Slow rounds (one an hour): a 1 GB card's image slots hold over 80 days, so the index
+        # needs over 100 slots (names slot_100.txt and up) and partition 2 grows past 256 MiB
+        # (which makes partition 3 a little smaller)...
+        plan = prep.plan_card(10 ** 9, SD_CARD, round_minutes=60)
+        idx = plan.text_kinds[2]
+        self.assertEqual((idx.name, idx.auto), ("images", True))
+        roi = plan.image_kinds[0]
+        self.assertGreaterEqual(idx.slots, roi.slots / (12 * 24.0) * 1.25 + 2)
+        self.assertGreater(idx.slots, 100)
+        self.assertGreater(plan.parts[1].size, 256 * MIB)
+        need = prep._log_mib_for(plan.text_kinds) * MIB
+        self.assertGreaterEqual(plan.parts[1].size, need)
+        self.assertLess(plan.parts[1].size, need + 8 * MIB)
+        self.assertEqual(plan.warnings, [])
+        self.assertRegex(plan.describe(), r"hold about \d+ days at one round every 60 min")
+        # ...unless --log-mib is given: the index then gets what fits, with a warning.
+        plan = prep.plan_card(10 ** 9, SD_CARD, round_minutes=60, log_mib=256)
+        self.assertEqual(plan.parts[1].size, 256 * MIB)
+        self.assertLess(plan.text_kinds[2].slots, idx.slots)
+        self.assertTrue(any("--log-mib 256 holds" in w and "cannot be found" in w
+                            for w in plan.warnings), plan.warnings)
+        with self.assertRaisesRegex(prep.PrepError, "image index slots"):
+            prep.plan_card(10 ** 9, SD_CARD, log_mib=168)
+        with self.assertRaisesRegex(prep.PrepError, "--min-round-minutes"):
+            prep.plan_card(10 ** 9, SD_CARD, min_round_minutes=10)
+        with self.assertRaisesRegex(prep.PrepError, "bad --text"):
+            prep.parse_text_kind("data=auto")
+
+    def test_auto_index_card_extracts(self):
+        # A card with more than 100 index slots: the 3-digit slot names verify and extract.
+        path, plan = build(self.tmp, "auto.img", 10 ** 9, round_minutes=60)
+        self.assertEqual(read_card.verify_path(path, quiet=True), [])
+        card = read_card.Card(path)
+        try:
+            k = card.kind(2, "images")
+            self.assertEqual(k.slots, plan.text_kinds[2].slots)
+            self.assertEqual(len(card.slot_entries(2, k)), k.slots)
+            self.assertIsNotNone(card.vols[2].lookup("/log/images/slot_100.txt"))
+        finally:
+            card.close()
 
     def small_plan(self, **kw):
         return prep.plan_card(512 * MIB, SD_CARD, log_mib=64,
@@ -1497,12 +1649,14 @@ class Helpers(unittest.TestCase):
             card.close()
 
     def test_wlan_secret_names(self):
-        # Helper.cpp isWlanSecretFile(): every path component, any case, copies, short names.
+        # wlan_secret_path.cpp isWlanSecretFile(): every path component, any case, copies,
+        # short names (hashed ones too: FatFs keeps "WLA", Windows "WL": any "WL...~...").
+        # test_firmware.py checks the firmware's own cases and, with a compiler, the C++ code.
         for path in ("wlan.ini", "WLAN.INI", "config/Wlan.Ini.bak", "a/wlan.ini/b",
                      " wlan.ini", "WLANIN~1.TMP", "x\\wlan.ini", "wlan.ini.",
-                     "certs/wla~2"):
+                     "certs/wla~2", "x/wl~1", "WL1A2B~1.TMP"):
             self.assertTrue(prep.is_wlan_file(path), path)
-        for path in ("wlan.in", "mywlan.ini", "config/config.ini", "wla.ini", "x/wl~1",
+        for path in ("wlan.in", "mywlan.ini", "config/config.ini", "wla.ini", "x/w~1",
                      "wlan_ini", ""):
             self.assertFalse(prep.is_wlan_file(path), path)
 

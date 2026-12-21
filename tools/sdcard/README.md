@@ -24,7 +24,7 @@ MBR with three primary partitions, each starting on a 4 MiB boundary (the SD all
 | # | Firmware mount | Size (default)  | FS    | Label     | Contents                                   |
 |---|----------------|-----------------|-------|-----------|--------------------------------------------|
 | 1 | `/sdcard/ro`   | 64 MiB @ 4 MiB  | FAT16 | AIOTE_RO  | `html/`, `models/*.tflite`, `config_seed/`, `demo/`, `prepared.txt` (read only to the firmware) |
-| 2 | `/sdcard`      | 256 MiB         | FAT32 | AIOTE_LOG | `log/manifest.txt`, `log/<kind>/slot_NN.txt` |
+| 2 | `/sdcard`      | 256 MiB or more | FAT32 | AIOTE_LOG | `log/manifest.txt`, `log/<kind>/slot_NN.txt` |
 | 3 | `/sdcard/img`  | rest of card    | FAT32 | AIOTE_IMG | `manifest.txt`, `<kind>/DDD/NNNNNN.jpg`, `tmp/` |
 
 Partitions 2 and 3 also hold `ALIGNPAD.SYS` (hidden, system, read only): it owns the clusters
@@ -40,7 +40,23 @@ Partition 2, text slots (all preallocated and zero filled; slot = day number mod
 |-------------------------------|-------|-----------|-------------------------------------------|
 | `log/message/slot_NN.txt`     | 32    | 4 MiB     | message log                               |
 | `log/data/slot_NN.txt`        | 32    | 1 MiB     | data CSV                                  |
-| `log/images/slot_NN.txt`      | 32    | 1 MiB     | image index `<unix_time>,<kind>,<slot>,<length>,<name>` |
+| `log/images/slot_NN.txt`      | auto  | auto      | image index `<unix_time>,<kind>,<slot>,<length>,<name>` |
+
+The image index (`images=auto`, the default) is sized from the image slots, so that it still
+holds the line of every image they hold and a day's lines fit one slot (STORAGE_DESIGN.md,
+"Image index size"): days = the most days any image kind's slots hold at one round every
+`--round-minutes` (5) with `--rois-per-round` (12) `roi` images and one of every other kind;
+slots = days x 1.25 + 2 (at least 7, at most 400, `slot_100.txt` and up past 99); slot size = a
+day of 80-byte lines at one round every `--min-round-minutes` (1), rounded up to 64 KiB (1.44
+MiB). Partition 2 grows past 256 MiB when that needs it, unless `--log-mib` is given (then the
+index gets what fits, with a warning):
+
+| Card  | Index slots | Days of images (5 min, 12 ROIs) | Partition 2 |
+|-------|-------------|---------------------------------|-------------|
+| 1 GB  | 13          | 8                               | 256 MiB     |
+| 2 GB  | 29          | 21                              | 256 MiB     |
+| 4 GB  | 62          | 47                              | 272 MiB     |
+| 8 GB  | 126         | 99                              | 364 MiB     |
 
 Partition 3, image slots (all preallocated, 1000 files per directory; zero filled in an image
 file, left with the card's old data when writing a card directly unless `--zero-images`):
@@ -60,20 +76,20 @@ than its label, so check yours):
 |-----------------|-------------|---------|-------------|-------------|
 | 1 GB (10^9 B)   | 628 MiB     | 8 KiB   | 27,760      | 579         |
 | 2 GB            | 1.54 GiB    | 16 KiB  | 73,340      | 1,530       |
-| 4 GB            | 3.41 GiB    | 16 KiB  | 164,740     | 3,438       |
-| 8 GB            | 7.13 GiB    | 16 KiB  | 347,539     | 7,254       |
+| 4 GB            | 3.39 GiB    | 16 KiB  | 163,973     | 3,422       |
+| 8 GB            | 7.03 GiB    | 16 KiB  | 342,366     | 7,146       |
 
 As an example only (the real numbers depend on the camera's config): with one round every
 5 minutes, 10 ROI images and 1 raw image per round, a 2 GB card holds about 25 days of ROI
 images and 5 days of raw images; an 8 GB card about 120 and 25 days.
 
-Manifests, one line per kind, exactly:
+Manifests, one line per kind, exactly (2 GB card):
 
 ```
 log/manifest.txt (partition 2):
 kind=message dir=log/message slots=32 bytes=4194304 ext=txt
 kind=data dir=log/data slots=32 bytes=1048576 ext=txt
-kind=images dir=log/images slots=32 bytes=1048576 ext=txt
+kind=images dir=log/images slots=29 bytes=1507328 ext=txt    (2 GB; sized per card)
 
 manifest.txt (partition 3), counts depend on the card:
 kind=roi dir=roi slots=73340 bytes=16384 ext=jpg
@@ -107,7 +123,8 @@ kind=raw dir=raw slots=1530 bytes=262144 ext=jpg
     bigger (8 GB card: 1.8 MiB per FAT at 16 KiB, 7.1 MiB at 4 KiB) and the chains the firmware
     walks to check contiguity longer. On cards under about 1.4 GB it steps down to 8 or 4 KiB
     to stay FAT32.
-  - partition 2: 2 KiB (256 MiB at 4 KiB clusters would have too few clusters for FAT32).
+  - partition 2: 2 KiB at 256 MiB (256 MiB at 4 KiB clusters would have too few clusters for
+    FAT32), 4 KiB when it is bigger (cards of 4 GB and up, for the image index).
   - partition 1: FAT16 with 4 KiB clusters.
 - **Short names.** Slot files and their directories use plain 8.3 names (`slot_00.txt`,
   `012345.jpg`, `012/`), stored with the Windows NT lower-case flags, so each takes one 32-byte
@@ -191,8 +208,9 @@ zero blocks, or old data stays inside the slot files.
   only, so a `wlan.ini` there could never be deleted: the firmware ignores any `wlan.ini` in
   `config_seed/`, and the tool never puts one on partition 1 from any source (web pages and
   models included): every path is checked with the firmware's own test (`wlan.ini`,
-  `wlan.ini.bak` and other copies, any case, FAT short names such as `WLANIN~1.BAK`, in any
-  folder), and such files are left out with a warning. Prepare a new card (or an image of one), so the old card stays as a backup.
+  `wlan.ini.bak` and other copies, any case, FAT short names such as `WLANIN~1.BAK` and the
+  hashed `WLA~1A2B.TMP` / `WL1A2B~1.TMP`, i.e. any name starting with `WL` that holds a `~`, in
+  any folder), and such files are left out with a warning. Prepare a new card (or an image of one), so the old card stays as a backup.
 - `--config-dir DIR`: instead of `--from-old-card`, a config folder (`config.ini`, `ref*.jpg`,
   `reference.jpg`, `certs/`, ...). Everything in it is copied to `config_seed/` on partition 1,
   except its `*.tflite`, which go to `models/`, and `wlan.ini` (and copies such as
@@ -201,18 +219,24 @@ zero blocks, or old data stays inside the slot files.
   seed small: the settings partition is 448 KiB.
 - `--html-dir DIR`: web pages, default `sd-card/html` (the release build's html folder is the
   complete one). `--no-demo` leaves out `demo/`.
-- `--ro-mib N` (64), `--log-mib N` (256): partition 1 and 2 sizes, multiples of 4.
-- `--text KIND=COUNTxSIZE`, repeatable, replaces the three defaults
-  (`message=32x4MiB data=32x1MiB images=32x1MiB`). Up to 100 slots, sizes in 4 KiB steps up
-  to 256 MiB (the firmware's limit), at most 8 kinds. An `images` kind (the image index) is
-  required: without it the firmware saves no images. Leaving out `message` or `data` gives a
-  warning (that log is then not kept on the card).
+- `--ro-mib N` (64), `--log-mib N` (256, or more when the automatic image index needs it):
+  partition 1 and 2 sizes, multiples of 4.
+- `--text KIND=COUNTxSIZE` or `--text images=auto`, repeatable, replaces the three defaults
+  (`message=32x4MiB data=32x1MiB images=auto`). Up to 400 slots (the firmware's limit), sizes in
+  4 KiB steps up to 256 MiB (the firmware's limit), at most 8 kinds. An `images` kind (the image
+  index) is required: without it the firmware saves no images. Leaving out `message` or `data`
+  gives a warning (that log is then not kept on the card).
+- `--round-minutes M` (5), `--rois-per-round N` (12), `--min-round-minutes M` (1): the
+  camera's planned round interval and ROI images per round, and its shortest round interval,
+  for `images=auto` (see above). Slower rounds or fewer ROIs than planned keep images longer
+  than the index can find them, so give the camera's real values.
 - `--image KIND=SIZE@PERCENT` or `--image KIND=SIZExCOUNT`, repeatable, replaces the defaults
   (`roi=16KiB@75 raw=256KiB@25`). `--roi-percent N` changes just the split.
   A slot must be bigger than the largest JPEG of that kind plus 20 bytes (the trailer); 4 KiB
   to 8 MiB per slot (8 MiB is the firmware's limit), at most 1,000,000 slots per kind and 8
   kinds. The tool parses the manifests it writes with the firmware's grammar and caps
-  (`cardfmt.py`) and stops if the firmware would not read back exactly those kinds.
+  (`cardfmt.py`, with the firmware's default `ext` for each manifest) and stops if the firmware
+  would not read back exactly those kinds.
 - `--img-free-mib N` (32): free space kept on partition 3.
 - `--zero-images` / `--no-zero-images`: zero the image slots or leave them as they are.
   Default: zero in an image file (free), leave as they are with `--device`.
@@ -259,11 +283,15 @@ cluster for the slot size (slot files are contiguous by construction), and the d
 listed under "problems" in the summary.
 
 `--since YYYY-MM-DD` limits both (image times are UTC), `--no-images` and `--no-text` skip one
-side.
+side. `OUTDIR` must be empty or new, so an extract never mixes with an earlier one; `--force`
+takes a folder that is not empty and first deletes its `logs/`, `images/` and `summary.txt`
+(anything else in it is left alone).
 
 `verify` checks the MBR (three partitions, types, 4 MiB alignment), each volume (label, FAT
-type, both FAT copies equal), the manifests (with the firmware's grammar and caps, and an
-`images` text kind when there are image kinds), and that every slot file exists with the
+type, both FAT copies equal), the manifests (with the firmware's grammar and caps: a line
+without `ext=` takes `txt` on partition 2 and `jpg` on partition 3 and that kind's caps, as in
+the firmware, which rejects the whole manifest for one bad line: no text logs at all, or no
+images; and an `images` text kind when there are image kinds), and that every slot file exists with the
 manifest size as one contiguous cluster run with no shared clusters. `--deep` also runs the
 firmware's end search on every text slot: data after the end it finds (never read by the
 firmware) is a problem; holes and an unfinished last line, which the firmware tolerates, are
@@ -291,8 +319,11 @@ touch a real device. Cross-checks, each skipped when missing (the skip message s
   `prealloc_image.cpp` and `manifest.cpp` with that FatFS, lets them write days of logs and
   images onto a card made by `prepare_sdcard.py` (rings wrapping, clean reboots, power cuts
   that lose index lines), and checks that `extract` gives byte for byte what the firmware's
-  `read_day_chunk()` and `read()` give, also with holes punched into the text; and that
-  `cardfmt.py` parses a table of manifests exactly like `parse_manifest()` (the table itself
-  is checked without a compiler too).
+  `read_day_chunk()` and `read()` give, also with holes punched into the text (and on a card
+  with the automatic image index); that `cardfmt.py` parses a table of manifests exactly like
+  `parse_manifest()`, with no default `ext` and with the firmware's `txt` and `jpg` defaults;
+  and that `cardfmt.py`'s wlan.ini test matches the firmware's `isWlanSecretFile()` on the
+  cases of its own host test (`jomjol_fileserver_ota/test/host/test_server_path.cpp`) and more
+  (the tables and the firmware test's cases are checked without a compiler too).
 - `pyfatfs` (`pip install pyfatfs`), an independent FAT reader.
 - `file(1)` for the MBR.

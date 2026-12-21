@@ -3,8 +3,12 @@
 Run: cd tools/sdcard && python3 -m unittest
 
 * ManifestGrammar: cardfmt's (and so read_card's and prepare_sdcard's) manifest parser against a
-  table of cases whose results were taken from the firmware's parse_manifest() (manifest.cpp).
-  Always runs; FirmwareHarness checks the same table against the C++ code when it can.
+  table of cases whose results were taken from the firmware's parse_manifest() (manifest.cpp),
+  with no default ext and with the "txt" / "jpg" defaults storage_service.cpp passes. Always
+  runs; FirmwareHarness checks the same tables against the C++ code when it can.
+* WlanNames: cardfmt.is_wlan_secret_path() against the cases of the firmware's own host test of
+  isWlanSecretFile() (jomjol_fileserver_ota/test/host/test_server_path.cpp, parsed from the
+  source). Always runs; FirmwareHarness also runs them, and more, through the C++ code.
 * FirmwareHarness: builds hosttest/fw_harness.cpp with the firmware's jomjol_storage writers
   (prealloc_text.cpp, prealloc_image.cpp, manifest.cpp) and ESP-IDF's FatFS, lets them write
   days of logs and images (with reboots and power cuts, rings wrapping) onto a card image made by
@@ -15,6 +19,7 @@ Run: cd tools/sdcard && python3 -m unittest
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +35,10 @@ import test_cards as tc  # noqa: E402
 from fatfs import MIB, SECTOR  # noqa: E402
 
 STORAGE_SRC = os.path.join(tc.REPO, "code", "components", "jomjol_storage")
+HELPER_SRC = os.path.join(tc.REPO, "code", "components", "jomjol_helper")
+# The firmware's host test of isWlanSecretFile(); its cases are checked against cardfmt.
+WLAN_FW_TEST = os.path.join(tc.REPO, "code", "components", "jomjol_fileserver_ota", "test",
+                            "host", "test_server_path.cpp")
 
 X65 = "x" * 65
 X33 = "x" * 33
@@ -107,13 +116,101 @@ MANIFEST_CASES = [
 ]
 
 
-def cardfmt_result(text):
+# Lines without ext= take the manifest's default ext and its caps (the firmware parses the log
+# manifest with "txt" and the image manifest with "jpg"): (name, text, default, firmware result)
+MANIFEST_DEFAULT_CASES = [
+    ("no ext as txt", "kind=roi dir=roi slots=10 bytes=16384\n", "txt",
+     "OK [roi|roi|10|16384|txt]"),
+    ("no ext as jpg", "kind=roi dir=roi slots=10 bytes=16384\n", "jpg",
+     "OK [roi|roi|10|16384|jpg]"),
+    ("txt 2 KiB no ext", "kind=a dir=a slots=1 bytes=2048", "txt",
+     "ERR line 1: bad text slot size"),
+    ("txt 401 slots no ext", "kind=a dir=a slots=401 bytes=4096", "txt",
+     "ERR line 1: too many text slots"),
+    ("jpg 512 B no ext", "kind=a dir=a slots=1 bytes=512", "jpg",
+     "ERR line 1: bad image slot size"),
+    ("jpg 256 MiB no ext", "kind=a dir=a slots=1 bytes=268435456", "jpg",
+     "ERR line 1: bad image slot size"),
+    ("txt bad line 2", "kind=a dir=a slots=1 bytes=4096 ext=txt\nkind=b dir=b slots=1 "
+     "bytes=1024\n", "txt", "ERR line 2: bad text slot size"),
+    ("explicit ext wins", "kind=a dir=a slots=1 bytes=4096 ext=jpg", "txt",
+     "OK [a|a|1|4096|jpg]"),
+    ("explicit txt in jpg", "kind=a dir=a slots=401 bytes=4096 ext=txt", "jpg",
+     "ERR line 1: too many text slots"),
+]
+
+
+def cardfmt_result(text, default_ext=None):
     try:
-        entries = cardfmt.parse_manifest(text)
+        entries = cardfmt.parse_manifest(text, default_ext)
     except cardfmt.ManifestError as e:
         return "ERR " + str(e)
     return "OK" + "".join(" [%s|%s|%d|%d|%s]" % (e.kind, e.dir, e.slots, e.slot_bytes, e.ext)
                           for e in entries)
+
+
+_C_STR = r'"(?:[^"\\\n]|\\.)*"'
+_C_STRS = r'((?:%s\s*)+)' % _C_STR
+
+
+def c_string(literals):
+    """The bytes of one or more adjacent C string literals (the escapes the test uses)."""
+    out = bytearray()
+    for lit in re.findall(_C_STR, literals):
+        body, i = lit[1:-1], 0
+        while i < len(body):
+            c = body[i]
+            if c != "\\":
+                out += c.encode("utf-8")
+                i += 1
+                continue
+            n = body[i + 1]
+            if n == "x":
+                j = i + 2
+                while j < len(body) and body[j] in "0123456789abcdefABCDEF":
+                    j += 1
+                out.append(int(body[i + 2:j], 16) & 0xFF)
+                i = j
+                continue
+            out += {"t": b"\t", "n": b"\n", "r": b"\r", "0": b"\0", "\\": b"\\",
+                    '"': b'"'}[n]
+            i += 2
+    return bytes(out)
+
+
+def firmware_wlan_cases():
+    """(path bytes, secret) from the firmware's host test: SECRET("...") and
+    CHECK([!]isWlanSecretFile("..."))."""
+    with open(WLAN_FW_TEST, encoding="utf-8") as f:
+        src = f.read()
+    out = [(c_string(m), True) for m in re.findall(r"\bSECRET\(" + _C_STRS + r"\)", src)]
+    for neg, lits in re.findall(r"(!?)isWlanSecretFile\(" + _C_STRS + r"\)", src):
+        out.append((c_string(lits), not neg))
+    return out
+
+
+# Paths beyond the firmware test's, from the tool's own tests and around the short-name rule.
+WLAN_EXTRA_PATHS = [p.encode() for p in (
+    "x/wl~1", "WL1A2B~1.TMP", "wl~", "w~", "wl", "WLA~1A2B.TMP", "certs/wla~2",
+    "config/wlanin~1.bak", "a/b/ wlan.ini.old", "wlan_ini", "mywlan.ini", "x/w~l",
+    "html/sub/Wlan.ini.bak", "wlan.in", "wla.ini", "a~wl", " wl~", "")] + \
+    [b"wl\x8d~", b"\x8dl~1", b"x\twlan.ini", b"wlan\x01.ini"]
+
+
+class WlanNames(unittest.TestCase):
+    def test_firmware_cases(self):
+        cases = firmware_wlan_cases()
+        self.assertGreater(len(cases), 50)    # the parser found the firmware's test cases
+        for path, secret in cases:
+            with self.subTest(path):
+                self.assertEqual(cardfmt.is_wlan_secret_path(path), secret)
+
+    def test_short_names(self):
+        # FatFs keeps 3 characters of a hashed short name (WLA~1A2B.TMP), Windows 2 (WL1A2B~1)
+        for p in ("WL1A2B~1.TMP", "x/wl~1", "wl~", "WLA~1A2B.TMP", "WLANIN~1.INI"):
+            self.assertTrue(cardfmt.is_wlan_secret_path(p), p)
+        for p in ("w~", "wl", "x/w~l", "a~wl"):
+            self.assertFalse(cardfmt.is_wlan_secret_path(p), p)
 
 
 class ManifestGrammar(unittest.TestCase):
@@ -122,19 +219,28 @@ class ManifestGrammar(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(cardfmt_result(text), want)
 
-    def test_read_card_uses_it(self):
-        for name, text, want in MANIFEST_CASES:
+    def test_default_ext_table(self):
+        for name, text, default, want in MANIFEST_DEFAULT_CASES:
             with self.subTest(name):
+                self.assertEqual(cardfmt_result(text, default), want)
+        with self.assertRaisesRegex(cardfmt.ManifestError, "line 0: bad default ext"):
+            cardfmt.parse_manifest("", "bmp")
+
+    def test_read_card_uses_it(self):
+        # read_card applies the partition's default ext before the caps, like the firmware.
+        cases = [(n, t, d) for n, t, _ in MANIFEST_CASES for d in ("txt", "jpg")] + \
+            [(n, t, d) for n, t, d, _ in MANIFEST_DEFAULT_CASES]
+        for name, text, default in cases:
+            with self.subTest(name, default=default):
+                want = cardfmt_result(text, default)
                 try:
-                    ks = read_card.parse_manifest(text, "jpg")
-                    got = "OK" + "".join(" [%s|%s]" % (k.name, k.ext) for k in ks)
+                    ks = read_card.parse_manifest(text, default)
+                    got = "OK" + "".join(" [%s|%s|%d|%d|%s]" % (k.name, k.dir, k.slots,
+                                                               k.slot_bytes, k.ext) for k in ks)
                 except read_card.FatError as e:
-                    got = "ERR " + str(e)
-                self.assertEqual(got.split()[0], want.split()[0])
-                if want.startswith("ERR"):
-                    self.assertIn(want[4:], got)
-                elif "|]" in want:
-                    self.assertIn("|jpg]", got)      # no ext: the partition's default
+                    got = "ERR " + str(e)[len("manifest "):]
+                self.assertEqual(got, want)
+                self.assertNotIn("|]", got)      # every kind has an ext
 
     def test_file_limits(self):
         line = "kind=k%d dir=d%d slots=1 bytes=4096\n"
@@ -168,6 +274,8 @@ def harness_skip_reason():
         return "no C++ compiler (g++) on PATH"
     if not os.path.isfile(os.path.join(STORAGE_SRC, "prealloc_text.cpp")):
         return "firmware sources not found at %s" % STORAGE_SRC
+    if not os.path.isfile(os.path.join(HELPER_SRC, "wlan_secret_path.cpp")):
+        return "firmware sources not found at %s" % HELPER_SRC
     return None
 
 
@@ -185,13 +293,15 @@ def harness():
             shutil.copy(os.path.join(src, n), d)
         for n in ("ffconf.h", "fw_harness.cpp"):
             shutil.copy(os.path.join(HERE, "hosttest", n), d)
+        for n in ("wlan_secret_path.h", "wlan_secret_path.cpp"):
+            shutil.copy(os.path.join(HELPER_SRC, n), d)
         cc = shutil.which("gcc") or shutil.which("cc")
         steps = [[cc, "-O1", "-c", "ff.c", "ffunicode.c"],
                  ["g++", "-O1", "-std=c++17", "-I.", "-I" + STORAGE_SRC, "-o", "fw_harness",
                   "fw_harness.cpp"] +
                  [os.path.join(STORAGE_SRC, n) for n in
                   ("prealloc_text.cpp", "prealloc_image.cpp", "manifest.cpp")] +
-                 ["ff.o", "ffunicode.o"]]
+                 ["wlan_secret_path.cpp", "ff.o", "ffunicode.o"]]
         for cmd in steps:
             r = subprocess.run(cmd, cwd=d, capture_output=True, text=True)
             if r.returncode:
@@ -226,6 +336,31 @@ class FirmwareHarness(unittest.TestCase):
             with self.subTest(name):
                 r = run_harness("parse", stdin=text.encode("utf-8"))
                 self.assertEqual(r.stdout.decode().strip(), want)
+        for name, text, default, want in MANIFEST_DEFAULT_CASES:
+            with self.subTest(name, default=default):
+                r = run_harness("parse", default, stdin=text.encode("utf-8"))
+                self.assertEqual(r.stdout.decode().strip(), want)
+
+    def test_manifest_defaults_match_firmware(self):
+        # Every table case under both defaults (as storage_service.cpp parses the manifests):
+        # cardfmt must give exactly the firmware's result.
+        for name, text, _ in MANIFEST_CASES:
+            for default in ("txt", "jpg"):
+                with self.subTest(name, default=default):
+                    r = run_harness("parse", default, stdin=text.encode("utf-8"))
+                    self.assertEqual(r.stdout.decode().strip(), cardfmt_result(text, default))
+
+    def test_wlan_names_match_firmware(self):
+        # The firmware's own isWlanSecretFile() on its host test's cases, the tool's cases and
+        # some more, against cardfmt.is_wlan_secret_path().
+        paths = [p for p, _ in firmware_wlan_cases()] + WLAN_EXTRA_PATHS
+        r = run_harness("wlan", stdin="".join(p.hex() + "\n" for p in paths).encode())
+        self.assertEqual(r.returncode, 0, r.stderr.decode())
+        got = r.stdout.decode().split()
+        self.assertEqual(len(got), len(paths))
+        for p, fw in zip(paths, got):
+            with self.subTest(p):
+                self.assertEqual(cardfmt.is_wlan_secret_path(p), fw == "1")
 
     def simulate(self, name, mode, days=3, per_day=24, seed=5):
         work = os.path.join(self.tmp, name)
@@ -320,6 +455,35 @@ class FirmwareHarness(unittest.TestCase):
                 summary, refused = self.compare(card, work)
                 self.assertEqual(refused, 0, summary)
                 self.assertEqual(read_card.verify_path(card, deep=True, quiet=True), [])
+
+    def test_auto_index_card(self):
+        # The default image index (images=auto), here with slow rounds so it has more than 100
+        # slots (slot_100.txt and up): the firmware's parser (with its "txt" default) takes the
+        # manifest, its writers open every slot (fwdump reads each slot's header), and extract
+        # matches what the firmware reads.
+        work = os.path.join(self.tmp, "auto")
+        os.makedirs(work)
+        card, plan = tc.build(work, "card.img", 10 ** 9, round_minutes=60)
+        idx = plan.text_kinds[2]
+        self.assertGreater(idx.slots, 100)
+        c = read_card.Card(card)
+        try:
+            manifest = c.vols[2].read_path("/log/manifest.txt")
+        finally:
+            c.close()
+        r = run_harness("parse", "txt", stdin=manifest)
+        self.assertEqual(r.stdout.decode().strip(),
+                         cardfmt_result(manifest, "txt"))
+        self.assertIn("[images|log/images|%d|%d|txt]" % (idx.slots, idx.slot_bytes),
+                      r.stdout.decode())
+        r = run_harness(card, "noreboot", work, "2", "6", "3")
+        log = r.stdout.decode()
+        self.assertEqual(r.returncode, 0, log + r.stderr.decode()[-2000:])
+        self.assertIn("writes outside resolved extents: 0", log)
+        self.assertNotIn("resolve", r.stderr.decode())
+        summary, refused = self.compare(card, work)
+        self.assertEqual(refused, 0, summary)
+        self.assertEqual(read_card.verify_path(card, deep=True, quiet=True), [])
 
     def test_lost_index_lines_after_power_cut(self):
         # crashend: images saved in the last rounds lose their index lines in the power cut;

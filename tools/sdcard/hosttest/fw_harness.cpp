@@ -3,11 +3,16 @@
 // ExtentResolver that mirror sd_partitions.cpp / sd_block_device.cpp.
 //
 // Used by tools/sdcard/test_cards.py (FirmwareHarness) when g++ and ESP-IDF's FatFS sources are
-// available. Build: gcc -c ff.c ffunicode.c; g++ -std=c++17 -I. -I<jomjol_storage> fw_harness.cpp
-// <jomjol_storage>/{prealloc_text,prealloc_image,manifest}.cpp ff.o ffunicode.o
+// available. Build: gcc -c ff.c ffunicode.c; g++ -std=c++17 -I. -I<jomjol_storage>
+// -I<jomjol_helper> fw_harness.cpp <jomjol_storage>/{prealloc_text,prealloc_image,manifest}.cpp
+// <jomjol_helper>/wlan_secret_path.cpp ff.o ffunicode.o
 //
-// fw_harness parse                         parse a manifest from stdin with parse_manifest()
+// fw_harness parse [txt|jpg]               parse a manifest from stdin with parse_manifest(),
+//                                          with that default ext (as storage_service.cpp does:
+//                                          "txt" for the log manifest, "jpg" for the image one)
 //                                          ("OK [kind|dir|slots|bytes|ext]..." or "ERR why")
+// fw_harness wlan                          isWlanSecretFile() (jomjol_helper/wlan_secret_path.cpp)
+//                                          for each stdin line (the path in hex): prints 1 or 0
 // fw_harness IMAGE MODE OUTDIR DAYS IMGS_PER_DAY SEED
 //   MODE noreboot | reboot | crash | crashend: write logs and images like the firmware (a clean
 //   reboot after day 1; crash: a power cut at noon of the last day; crashend: images saved and
@@ -41,6 +46,7 @@ extern "C" {
 #include "manifest.h"
 #include "prealloc_image.h"
 #include "prealloc_text.h"
+#include "wlan_secret_path.h"
 
 static int g_fd = -1;
 static uint64_t g_capacity = 0;   // sectors
@@ -292,9 +298,9 @@ static bool make_stores(Stores &s)
 {
     std::string t, err;
     if (!read_file("1:/log/manifest.txt", t)) { fprintf(stderr, "no log manifest\n"); return false; }
-    if (!parse_manifest(t, s.lm, &err)) { fprintf(stderr, "log manifest: %s\n", err.c_str()); return false; }
+    if (!parse_manifest(t, s.lm, &err, "txt")) { fprintf(stderr, "log manifest: %s\n", err.c_str()); return false; }
     if (!read_file("2:/manifest.txt", t)) { fprintf(stderr, "no img manifest\n"); return false; }
-    if (!parse_manifest(t, s.im, &err)) { fprintf(stderr, "img manifest: %s\n", err.c_str()); return false; }
+    if (!parse_manifest(t, s.im, &err, "jpg")) { fprintf(stderr, "img manifest: %s\n", err.c_str()); return false; }
     for (auto &e : s.lm)
         s.text[e.kind].reset(new PreallocTextLog(&g_res, std::string("/sdcard/") + e.dir, e.kind, e.slots, 4096, 60));
     PreallocTextLog *index = s.text.count("images") ? s.text["images"].get() : nullptr;
@@ -312,11 +318,23 @@ int main(int argc, char **argv)
         size_t n;
         while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) text.append(buf, n);
         std::vector<ManifestEntry> out;
-        bool ok = parse_manifest(text, out, &err);
+        bool ok = parse_manifest(text, out, &err, argc >= 3 ? argv[2] : nullptr);
         printf("%s", ok ? "OK" : ("ERR " + err).c_str());
         for (auto &e : out) printf(" [%s|%s|%u|%u|%s]", e.kind.c_str(), e.dir.c_str(), e.slots, e.bytes, e.ext.c_str());
         printf("\n");
         return ok ? 0 : 1;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "wlan")) {
+        char line[1024];
+        while (fgets(line, sizeof line, stdin)) {
+            std::string path;
+            for (size_t i = 0; line[i] && line[i + 1] && line[i] != '\n'; i += 2) {
+                char hex[3] = {line[i], line[i + 1], 0};
+                path.push_back((char)strtoul(hex, nullptr, 16));
+            }
+            printf("%d\n", isWlanSecretFile(path.c_str()) ? 1 : 0);
+        }
+        return 0;
     }
     if (argc >= 3 && (!strcmp(argv[2], "fwread") || !strcmp(argv[2], "fwdump"))) {
         const bool dump = !strcmp(argv[2], "fwdump");

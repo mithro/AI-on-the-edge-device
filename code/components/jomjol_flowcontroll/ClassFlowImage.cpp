@@ -26,13 +26,16 @@ static const char* TAG = "FLOWIMAGE";
 // HTTP handler (doSingleStep) pass an empty time, and LogImage() returns before it touches a
 // buffer. The mutex still guards the buffers (encode and save), so another caller could never
 // share a buffer with the flow task.
-static const size_t JPEG_BUF_LIMIT = 512 * 1024;   // a bad manifest must not take all of PSRAM
+// A bad manifest must not take all of PSRAM. The manifest allows image slots up to 8 MiB: a
+// JPEG over this limit is not saved and counts as "too_big" even if its slot could hold it
+// (STORAGE_DESIGN.md "Saved round images").
+static const size_t JPEG_BUF_LIMIT = 512 * 1024;
 
 struct JpegEncodeBuffer {
     const char *kind;
     uint8_t *data;
     size_t cap;
-    bool alloc_failure_logged;   // log a failed allocation once, not every round
+    bool alloc_failure_logged;   // log a failed allocation once until one succeeds, not every round
 };
 
 static std::mutex s_jpeg_buf_mutex;
@@ -70,6 +73,7 @@ static JpegEncodeBuffer *jpeg_encode_buffer(const char *kind, size_t want)
                 " bytes); retried each round, logged once");
         return NULL;
     }
+    b->alloc_failure_logged = false;   // a later failure (e.g. a bigger card) is logged again
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Allocated the " + std::to_string(want) +
             " byte JPEG buffer for '" + kind + "' images (kept until reboot)");
     return b;
