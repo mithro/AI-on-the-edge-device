@@ -70,7 +70,14 @@ NVS at once. Stock never reconfigures a connected station. Rules now:
 - esp_wifi_set_storage is only called when the mode changes (RAM for settings on trial or
   unconfirmed, back to flash on a switch to other settings): a boot with confirmed flash settings
   or driver settings makes no set_storage call at all, as in stock.
-- No power-save, protocol, bandwidth, country or TX power call anywhere (driver defaults, as stock).
+- No power-save, protocol, bandwidth, country or TX power call anywhere (driver defaults, as stock),
+  with one diagnostic exception: `GET /api/v1/wifi?ps=none|min|max` calls esp_wifi_set_ps on
+  the running station, for A/B tests of power saving without a rebuild. Runtime only: not stored,
+  lost at reboot (the driver default WIFI_PS_MIN_MODEM again). It is a state change, so with basic
+  auth off the Host header must name this device (basic_auth_host_ok(), as /reboot); other values
+  get 400. Caveat: it is a GET, so with basic auth off any web page open on a PC in the LAN could
+  trigger it (an image or link to the device's IP address passes the Host check; no CSRF token).
+  The effect is mild and temporary (power save mode until the next reboot, logged at INFO).
 - wifi_init_sta() order as stock: esp_netif_init, default event loop, default STA netif,
   esp_wifi_init(WIFI_INIT_CONFIG_DEFAULT), event handlers, set_mode(STA), set_config (same fields:
   all-channel scan, sort by signal, roaming fields only with WLAN_USE_MESH_ROAMING, which is off),
@@ -119,6 +126,11 @@ giving them away. Flash (LittleFS) copies are only deleted, never scrubbed: they
    Until that reboot the driver's NVS copy is the previous one; nothing reads it at runtime
    (the fallback uses what wifi_init_sta() read at boot), so the only effect is that a
    flash copy lost before the next boot falls back to the older driver settings.
+   If the card copy cannot be deleted (e.g. a write-protected or read-only card), the import
+   does not finish: every boot finds the card wlan.ini again, tries it first and keeps it in
+   RAM (WIFI_STORAGE_RAM), so the driver's NVS copy never gets the imported settings; it
+   keeps the older settings until a boot runs with the flash copy alone (card removed, or
+   its wlan.ini deleted on a PC).
    See "WiFi driver calls" below for why.
 4. The open setup hotspot (ENABLE_SOFTAP) stays as it is today (open, no password). It also
    starts again for WiFi settings that never connected ("Unconfirmed WiFi settings" below).

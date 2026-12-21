@@ -973,7 +973,7 @@ void WlanSetUnconfirmedTimeoutHandler(void (*handler)(void))
 }
 
 
-#define WLAN_TASK_STACK_SIZE	(6 * 1024)	// task_wlan_unconfirmed, task_wlan_card_import
+#define WLAN_TASK_STACK_SIZE	(6 * 1024)	// task_wlan_unconfirmed, task_wlan_card_import, task_wlan_diag
 
 /* Once, when the task's work is done: stack headroom for the bench (bytes never used) */
 __attribute__((noinline)) static void wlan_log_task_stack(const char *task)
@@ -1404,7 +1404,6 @@ esp_err_t WlanSetPowerSave(const std::string &mode)
 
 
 #define WLAN_DIAG_LOG_DELAY_MS	60000
-#define WLAN_DIAG_TASK_STACK_SIZE	(4 * 1024)
 
 /* Once: 60 s after the first IP address, one INFO line with the numbers of /api/v1/wifi */
 static void task_wlan_diag(void *pvParameter)
@@ -1432,8 +1431,7 @@ static void task_wlan_diag(void *pvParameter)
 		LogFile.WriteToFile(ESP_LOG_INFO, TAG, std::string(buf));
 	}
 
-	LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "wlan_diag task stack: " + std::to_string(uxTaskGetStackHighWaterMark(NULL)) +
-											" of " + std::to_string(WLAN_DIAG_TASK_STACK_SIZE) + " bytes never used");
+	wlan_log_task_stack("wlan_diag");
 	vTaskDelete(NULL);
 }
 
@@ -1462,13 +1460,14 @@ bool WlanDriverStaConfigStored(void)
 		return false;
 
 	auto stored = std::make_unique<wifi_config_t>();	// Zeroed. Heap: runs on the main task (CheckStartAPMode)
-	wifiSetStorageCalls += 2;	// RAM for the probe, flash again below (driver not started: never while connected)
+	wifiSetStorageCalls++;	// RAM for the probe (driver not started: never while connected)
 	bool isStored = (esp_wifi_set_storage(WIFI_STORAGE_RAM) == ESP_OK) &&	// The probe must not write the mode to NVS
 					(esp_wifi_set_mode(WIFI_MODE_STA) == ESP_OK) &&
 					(esp_wifi_get_config(WIFI_IF_STA, stored.get()) == ESP_OK) &&
 					(stored->sta.ssid[0] != '\0');
 
 	mbedtls_platform_zeroize(stored.get(), sizeof(*stored));	// Holds the driver's stored WiFi password
+	wifiSetStorageCalls++;
 	esp_wifi_set_storage(WIFI_STORAGE_FLASH);	// Default again: wifi_init_sta() must load (and store) the settings in NVS
 	esp_wifi_deinit();
 	driverStaConfigStoredCache = isStored ? 1 : 0;
@@ -1635,7 +1634,7 @@ esp_err_t wifi_init_sta(void)
 		}
 	}
 
-	if (xTaskCreate(&task_wlan_diag, "wlan_diag", WLAN_DIAG_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
+	if (xTaskCreate(&task_wlan_diag, "wlan_diag", WLAN_TASK_STACK_SIZE, NULL, tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
 		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Failed to create task for the WiFi diagnostics log line");
 	}
 
