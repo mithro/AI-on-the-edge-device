@@ -1,8 +1,9 @@
-// Work files written while a human sets up the camera (reference image, alignment marks,
-// "SaveAllFiles" debugging, the Recognition page's ROI pictures). Upstream kept them in
+// Work files written while a human sets up the camera (reference image, alignment marks, and
+// with "SaveAllFiles" rot.jpg in a single step of the alignment setup page). Upstream kept them in
 // /sdcard/img_tmp; here they are normal FatFS files in STORAGE_IMG_TMP_DIR (/sdcard/img/tmp, card
-// partition 3, which the prep script leaves free space on). Nothing writes there during normal
-// unattended rounds: the raw image and alg.jpg / alg_roi.jpg are served from RAM.
+// partition 3, which the prep script leaves free space on). Nothing writes there during
+// unattended rounds, SaveAllFiles or not: raw.jpg, alg.jpg, alg_roi.jpg and the ROI pictures are
+// served from RAM.
 // The web URL stays /img_tmp/<name> (server_main.cpp maps it to this directory).
 #pragma once
 #include <string>

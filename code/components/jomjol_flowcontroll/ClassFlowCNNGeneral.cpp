@@ -8,7 +8,6 @@
 #include "CTfLiteClass.h"
 #include "ClassLogFile.h"
 #include "settings_fs.h"
-#include "img_tmp.h"
 #include "esp_log.h"
 #include "../../include/defines.h"
 
@@ -377,6 +376,7 @@ bool ClassFlowCNNGeneral::ReadParameter(FILE* pfile, string& aktparamgraph) {
         }
 
         if ((toUpper(splitted[0]) == "SAVEALLFILES") && (splitted.size() > 1)) {
+            // Parsed for compatibility: the ROI pictures are served from RAM, no files are written.
             SaveAllFiles = alphanumericToBoolean(splitted[1]);
         }
     }
@@ -513,25 +513,11 @@ bool ClassFlowCNNGeneral::doAlignAndCut(string time) {
         for (int i = 0; i < GENERAL[_ana]->ROI.size(); ++i) {
             ESP_LOGD(TAG, "General %d - Align&Cut", i);
             
+            // SaveAllFiles no longer writes the ROI crops to the card: /img_tmp/<roi>.jpg is
+            // served from RAM under the same names (ClassFlowControll::GetJPGStream), which a
+            // file never reached.
             caic->CutAndSave(GENERAL[_ana]->ROI[i]->posx, GENERAL[_ana]->ROI[i]->posy, GENERAL[_ana]->ROI[i]->deltax, GENERAL[_ana]->ROI[i]->deltay, GENERAL[_ana]->ROI[i]->image_org);
-            if (SaveAllFiles) {
-                if (GENERAL[_ana]->name == "default") {
-                    GENERAL[_ana]->ROI[i]->image_org->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->ROI[i]->name + ".jpg")));
-                }
-                else {
-                    GENERAL[_ana]->ROI[i]->image_org->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->name + "_" + GENERAL[_ana]->ROI[i]->name + ".jpg")));
-                }
-            } 
-
             GENERAL[_ana]->ROI[i]->image_org->Resize(modelxsize, modelysize, GENERAL[_ana]->ROI[i]->image);
-            if (SaveAllFiles) {
-                if (GENERAL[_ana]->name == "default") {
-                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->ROI[i]->name + ".jpg")));
-                }
-                else {
-                    GENERAL[_ana]->ROI[i]->image->SaveToFile(FormatFileName(storage_img_tmp_path(GENERAL[_ana]->name + "_" + GENERAL[_ana]->ROI[i]->name + ".jpg")));
-                }
-            } 
         }
     }
 

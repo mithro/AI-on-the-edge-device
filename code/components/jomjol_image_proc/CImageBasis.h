@@ -81,12 +81,11 @@ class CImageBasis
 
         ImageData* writeToMemoryAsJPG(const int quality = 90);
         void writeToMemoryAsJPG(ImageData* ii, const int quality = 90);
-        // Encode to a JPEG in a PSRAM buffer that grows as needed (first 64 KiB, doubling) up to
-        // max_len bytes. Returns the buffer (free with heap_caps_free) and its length in
-        // *out_len, or NULL if the JPEG would be longer than max_len (*too_big set) or memory
-        // ran out. Quality 0 means 90, as SaveToFile() uses.
-        uint8_t *writeToPSRAMAsJPG(size_t max_len, size_t *out_len, bool *too_big = nullptr,
-                                   const int quality = 0);
+        // Encode to a JPEG in the caller's buffer (buf_len bytes); nothing is allocated. Returns
+        // the JPEG length, or 0 if it would be longer than buf_len (*too_big set) or encoding
+        // failed. Quality 0 means 90, as SaveToFile() uses.
+        size_t writeToBufferAsJPG(uint8_t *buf, size_t buf_len, bool *too_big = nullptr,
+                                  const int quality = 0);
 
         esp_err_t SendJPGtoHTTP(httpd_req_t *req, const int quality = 90);   
 

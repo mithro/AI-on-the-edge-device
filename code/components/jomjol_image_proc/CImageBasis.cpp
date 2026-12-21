@@ -115,84 +115,60 @@ void CImageBasis::writeToMemoryAsJPG(ImageData* i, const int quality)
 }
 
 
-struct JPGGrowBuffer
+// Fixed caller buffer for writeToBufferAsJPG(): no allocation while encoding.
+struct JPGFixedBuffer
 {
     uint8_t *data;
     size_t size;
     size_t cap;
-    size_t max;
     bool too_big;
-    bool no_mem;
 };
 
 
-static void writejpggrowhelp(void *context, void *data, int size)
+static void writejpgfixedhelp(void *context, void *data, int size)
 {
-    JPGGrowBuffer *b = (JPGGrowBuffer *) context;
-    if (b->too_big || b->no_mem || size <= 0) {
+    JPGFixedBuffer *b = (JPGFixedBuffer *) context;
+    if (b->too_big || size <= 0) {
         return;
     }
-    size_t need = b->size + (size_t) size;
-    if (need > b->cap) {
-        if (need > b->max) {
-            b->too_big = true;
-            return;
-        }
-        size_t ncap = b->cap * 2;
-        if (ncap < need) {
-            ncap = need;
-        }
-        if (ncap > b->max) {
-            ncap = b->max;
-        }
-        uint8_t *n = (uint8_t *) heap_caps_realloc(b->data, ncap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (n == NULL) {
-            b->no_mem = true;
-            return;
-        }
-        b->data = n;
-        b->cap = ncap;
+    if ((size_t) size > b->cap - b->size) {
+        b->too_big = true;   // the encoder still runs to the end; nothing more is stored
+        return;
     }
     std::memcpy(b->data + b->size, data, (size_t) size);
-    b->size = need;
+    b->size += (size_t) size;
 }
 
 
-uint8_t *CImageBasis::writeToPSRAMAsJPG(size_t max_len, size_t *out_len, bool *too_big, const int quality)
+size_t CImageBasis::writeToBufferAsJPG(uint8_t *buf, size_t buf_len, bool *too_big, const int quality)
 {
-    static const size_t first_cap = 64 * 1024;
-    *out_len = 0;
     if (too_big) {
         *too_big = false;
     }
-    if (max_len == 0 || rgb_image == NULL) {
-        return NULL;
+    if (buf == NULL || buf_len == 0 || rgb_image == NULL) {
+        return 0;
     }
 
-    JPGGrowBuffer b;
-    b.cap = max_len < first_cap ? max_len : first_cap;
-    b.data = (uint8_t *) heap_caps_malloc(b.cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    JPGFixedBuffer b;
+    b.data = buf;
     b.size = 0;
-    b.max = max_len;
+    b.cap = buf_len;
     b.too_big = false;
-    b.no_mem = (b.data == NULL);
-    if (b.no_mem) {
-        return NULL;
-    }
 
     RGBImageLock();
-    int ok = stbi_write_jpg_to_func(writejpggrowhelp, &b, width, height, channels, rgb_image, quality);
+    int ok = stbi_write_jpg_to_func(writejpgfixedhelp, &b, width, height, channels, rgb_image, quality);
     RGBImageRelease();
 
-    if (!ok || b.too_big || b.no_mem || b.size == 0) {
+    if (b.too_big) {
         if (too_big) {
-            *too_big = b.too_big;
+            *too_big = true;
         }
-        heap_caps_free(b.data);
-        return NULL;
+        return 0;
     }
-    *out_len = b.size;
-    return b.data;
+    if (!ok) {
+        return 0;
+    }
+    return b.size;
 }
 
 

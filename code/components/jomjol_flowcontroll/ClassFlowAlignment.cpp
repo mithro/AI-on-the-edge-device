@@ -226,7 +226,10 @@ bool ClassFlowAlignment::doFlow(string time)
             rt.Rotate(initialrotate);
         }
 
-        if (SaveAllFiles) {
+        // rot.jpg (the image after rotation, before alignment) exists in RAM only until Align()
+        // below, so it is written as a file, and only in a single step from the setup pages
+        // (doSingleStep passes an empty time), never in an automatic round.
+        if (SaveAllFiles && time.empty() && storage_img_tmp_ensure_dir()) {
             AlignAndCutImage->SaveToFile(FormatFileName(storage_img_tmp_path("rot.jpg")));
         }
     }
@@ -251,10 +254,8 @@ bool ClassFlowAlignment::doFlow(string time)
     }
 #endif
 
-    if (SaveAllFiles) {
-        AlignAndCutImage->SaveToFile(FormatFileName(storage_img_tmp_path("alg.jpg")));
-        ImageTMP->SaveToFile(FormatFileName(storage_img_tmp_path("alg_roi.jpg")));
-    }
+    // SaveAllFiles no longer writes alg.jpg / alg_roi.jpg: /img_tmp/alg.jpg and alg_roi.jpg are
+    // served from RAM (ClassFlowControll::GetJPGStream), which a file of that name never reached.
 
     // must be deleted to have memory space for loading tflite
     delete ImageTMP;

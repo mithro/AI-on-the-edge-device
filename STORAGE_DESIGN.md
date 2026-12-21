@@ -296,11 +296,24 @@ through its 4 KiB internal bounce buffer. The zero block used for clearing is `c
     `/sdcard/img/tmp/`. The setup pages use `/img/tmp/...` as file paths (editflow copy/cutref,
     upload, delete, /fileserver); editflow also maps an old page's `/img_tmp/...` there.
   - Written only by: the reference/alignment setup pages (copy, cutref, upload), `SaveAllFiles`
-    (raw.jpg, rot.jpg, alg.jpg, alg_roi.jpg, ROI crops) and `/save?filename=` (a path the client
-    names). Upstream also wrote every ROI picture to img_tmp each time the Recognition page loaded
-    one; that write is gone (they are served from RAM).
+    (rot.jpg only, see below) and `/save?filename=` (a path the client names). Upstream also wrote
+    every ROI picture to img_tmp each time the Recognition page loaded one; that write is gone
+    (they are served from RAM).
+  - `SaveAllFiles` (sections [TakeImage], [Alignment], [Digits]/[Analog]) never writes in an
+    automatic round (the flow task's rounds, including those started by `/flow_start` or MQTT).
+    Upstream wrote raw.jpg, rot.jpg, alg.jpg, alg_roi.jpg and every ROI crop to img_tmp each
+    round. Here raw.jpg (camera), alg.jpg (aligned image), alg_roi.jpg (`AlgROI` JPEG) and the
+    ROI crops are kept in RAM anyway and served from there under the same `/img_tmp/` names, so
+    their file writes are removed (a file of those names was never served). rot.jpg (the image
+    after rotation, before alignment) is overwritten by the alignment, and keeping a copy would
+    cost a 921,600-byte RGB image or a JPEG buffer every round, which PSRAM cannot spare; it is
+    written to `/sdcard/img/tmp/rot.jpg` only in a single step from the setup pages
+    (`doSingleStep("[Alignment]")`, which runs the step with an empty time), with SaveAllFiles on.
+    The key is still parsed so old config.ini files load.
 - Saved round images (int-B): `ClassFlowImage::LogImage` encodes the JPEG into a PSRAM buffer
-  (`CImageBasis::writeToPSRAMAsJPG`, 64 KiB first, doubling up to the slot's largest image) and
+  kept per kind (`CImageBasis::writeToBufferAsJPG`; the buffer is the kind's largest image, at
+  most 512 KiB, allocated on the first save and never freed, so rounds do not fragment PSRAM;
+  an image larger than a slot is skipped and counted with `storage_image_note_too_big`) and
   calls `storage_image_save("roi"|"raw", "<location label>/<upstream file name>", ...)`. No
   folders are made and nothing is deleted; `*ImagesRetention` is parsed and ignored (logged once).
   Readers: `GET /api/v1/images?kind=&day=&offset=&limit=` and `GET /api/v1/image?kind=&slot=[&day=]`
