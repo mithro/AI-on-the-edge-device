@@ -7,6 +7,4 @@ endif()
 
 idf_component_register(SRCS ${app_sources}
                     INCLUDE_DIRS "."
-                    REQUIRES esp_wifi nvs_flash jomjol_helper jomjol_mqtt wpa_supplicant jomjol_storage)
-
-
+                    REQUIRES esp_wifi esp_timer nvs_flash jomjol_helper jomjol_mqtt wpa_supplicant jomjol_storage)

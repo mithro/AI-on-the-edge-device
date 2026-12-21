@@ -36,6 +36,11 @@ enum WlanConfigSource {
 };
 extern std::atomic<WlanConfigSource> wlanConfigSource;
 
+/* The flash copy holds WiFi settings that never connected yet (setup access point form, read-only card copy; marker in
+ * the file, see wlan_confirm.h). Set by LoadWlanConfig(), cleared by ConfirmWlanFlashCopy() and ImportWlanCardFile().
+ * While set, the WiFi driver keeps the flash settings in RAM only (its NVS copy stays the last proven settings). */
+extern std::atomic<bool> wlanFlashCopyUnconfirmed;
+
 
 int LoadWlanFromFile(std::string fn);
 int LoadWlanFromFile(std::string fn, struct wlan_config &cfg, bool verbose = true);
@@ -46,7 +51,10 @@ bool WlanFlashCopyAvailable(void);  // Settings partition (flash) mounted: WLAN_
 bool WlanCardCopyAccessible(void);  // WLAN_CONFIG_FILE_CARD may be read / deleted: card partition 2 mounted (or stock card read only), card not failed
 bool WlanCardCopyWritable(void);    // ... and may be written: also on partition 2 and the card passed the boot card check
 bool WlanFileConfigUsable(void);    // A wlan.ini (card or flash) that LoadWlanConfig() can use exists (not just a file)
-bool WriteWlanSetupFile(const std::string &fn, std::string content);   // Setup access point form: keeps fn's HTTP credentials
+bool WriteWlanSetupFile(const std::string &fn, std::string content);   // Setup access point form: keeps fn's HTTP credentials, marks the flash copy unconfirmed
+bool WlanFlashCopyUnconfirmed(void);    // Reads the flash copy: it has the unconfirmed marker (false without settings partition / flash copy)
+int ConfirmWlanFlashCopy(void);         // Remove the marker: 1 removed, 0 nothing to do, -1 write error
+int ImportWlanReadOnlyContent(const std::string &content, const std::string &source);  // 1 copied into flash (unconfirmed), 0 not allowed, -1 error
 bool ChangeHostName(std::string fn, std::string _newhostname);
 bool ChangeRSSIThreshold(std::string fn, int _newrssithreshold);
 

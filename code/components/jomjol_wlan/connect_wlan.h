@@ -12,6 +12,10 @@ int wifi_init_sta(void);
  * the result. After wifi_init_sta() it returns what wifi_init_sta() read. Don't call it after wifi_init_softAP(). */
 bool WlanDriverStaConfigStored(void);
 
+/* Called (from a WiFi task) if unconfirmed WiFi settings in flash get no IP address within WLAN_UNCONFIRMED_AP_TIMEOUT_MS
+ * of boot. Set before wifi_init_sta(). main: request the setup access point and reboot (softAP.cpp) */
+void WlanSetUnconfirmedTimeoutHandler(void (*handler)(void));
+
 /* Copies of the active settings (thread safe) */
 std::string getIPAddress();
 std::string getSSID();

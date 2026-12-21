@@ -66,10 +66,11 @@ where it can: see "Upgrading from a stock card".
   wlan.ini (WiFi work: the firmware reads WiFi settings from `/sdcard/config/wlan.ini`; a card's
   `/sdcard/wlan.ini` on partition 2 is imported only after a successful connection, then deleted
   from the card; see docs-fork/wifi-in-flash.md). The setup access point writes wlan.ini here
-  directly. A wlan.ini that can only be read from the read-only partition 1 (`config_seed/wlan.ini`
-  from an older prep tool, or the top of a stock card) is copied into flash once at boot, only if
-  flash has no wlan.ini and partition 2 has none; it is never deleted from partition 1 (main.cpp
-  `ImportWlanFromReadOnlyCard`). Any wlan.ini (or copy) found at boot in `config_seed/`, at the top
+  directly, marked unconfirmed until it gets an IP address. A wlan.ini that can only be read from
+  the read-only partition 1 (`config_seed/wlan.ini` from an older prep tool, or the top of a stock
+  card) is copied into flash at boot, marked unconfirmed, only if partition 2 has none and flash has
+  no wlan.ini or an unconfirmed one (once per card file); it is never deleted from partition 1
+  (main.cpp `ImportWlanFromReadOnlyCard`). Any wlan.ini (or copy) found at boot in `config_seed/`, at the top
   of partition 1 or in a stock card's `config/` sets `"wlan_secret_on_readonly_card": true` in
   `/api/v1/storage` and `/sysinfo` (main.cpp `CheckWlanSecretOnReadOnlyCard`, logged as a warning).
 - Reading over HTTP (`server_path_read_refused` / `server_path_read_sensitive`, server_path.cpp):
@@ -98,7 +99,8 @@ where it can: see "Upgrading from a stock card".
   a stock card"); the device runs unconfigured: it joins WiFi, the API and /capture work, the flow
   is not started (main.cpp checks config.ini before InitializeFlowTask). A missing config.ini
   never starts the setup access point; only missing WiFi settings do (no wlan.ini in flash or on
-  the card, none kept by the WiFi driver).
+  the card, none kept by the WiFi driver), or unconfirmed ones in flash that get no IP address within
+  10 minutes of boot.
 - Model lookup fallback: if a configured model path does not exist and its basename exists in
   `/sdcard/ro/models/`, use that and log a warning (once per configured path).
 - prevalue: moves out of the file `/sdcard/config/prevalue.ini` into NVS namespace `prevalue`,
@@ -584,7 +586,8 @@ The headers in code/components/jomjol_storage/*.h are the contract between work 
   crash during card, camera or WiFi init can never reboot with the marker still set.
 - Order: NVS, settings partition, card (`Init_Storage`: stock card handling, seeding), syslog
   from config.ini, one-time wlan.ini import from the read-only partition, card check, storage
-  service (usable card only), camera, setup access point (only without any WiFi settings), WiFi,
+  service (usable card only), camera, setup access point (only without any WiFi settings, or when
+  the last boot asked for it for unconfirmed ones), WiFi,
   web server, flow (only with config.ini and no critical status flag).
 - Firmware OTA without a card: `POST /ota_direct` writes the `.bin` straight into the inactive
   OTA slot; it does not touch the card. `/ota` stages in `/sdcard/firmware` and writes
