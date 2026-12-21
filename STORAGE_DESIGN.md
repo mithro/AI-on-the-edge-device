@@ -58,13 +58,17 @@ The settings partition is not written by the flash. Full commands: `docs/FLASHIN
   sdkconfig.defaults pins the on-disk version (`CONFIG_LITTLEFS_MULTIVERSION`,
   `CONFIG_LITTLEFS_DISK_VERSION_2_1`) and turns LittleFS asserts off
   (`CONFIG_LITTLEFS_ASSERTS` unset), so corruption returns an error instead of a boot loop.
-- Holds: config.ini, ref*.jpg, reference.jpg, align.txt, certs/, wlan.ini (WiFi work).
+- Holds: config.ini, ref*.jpg, reference.jpg, align.txt, certs/, wlan.ini (WiFi work: imported
+  from /sdcard/wlan.ini on card partition 2 only after a successful connection, then deleted
+  from the card; see docs-fork/wifi-in-flash.md).
 - align.txt (fast alignment values) is written only with alignment algorithm 2 (the only reader)
   and only when its values differ from the stored ones; the values in RAM are not reloaded from
   the file after each round.
 - Seeding: if `/sdcard/config/config.ini` does not exist after mount and the card's read-only
   partition has `/sdcard/ro/config_seed/`, copy every file from there into `/sdcard/config/`,
-  except models (`*.tfl`, `*.tflite`), which stay in `/sdcard/ro/models`.
+  except models (`*.tfl`, `*.tflite`), which stay in `/sdcard/ro/models`, and `wlan.ini` (and its
+  copies), which is never seeded: on the read-only partition its password could never be deleted.
+  The prep script puts wlan.ini at the top of partition 2 instead, for the WiFi import.
   While copying config.ini, rewrite any `Model = /config/<name>` (any section, any whitespace) to
   `Model = /ro/models/<name>`. Before copying, the seed's size (rounded up to 4 KiB blocks, plus
   a block per file and two per directory, plus 16 KiB reserve) is checked against the free space
@@ -276,7 +280,9 @@ New component `code/components/jomjol_storage/`:
   `storage_image_find`, `storage_image_read`, `storage_day_*`, `storage_service_stats_json`) is
   what ClassLogFile, the data CSV writer, image saving and the /api/v1 handlers use; every call
   is a cheap no-op returning false with no card or a failed card. The stats fill the `writers`
-  object of `GET /api/v1/storage`.
+  object of `GET /api/v1/storage`. main.cpp starts it only on a usable card (all partitions
+  mounted and the card check passed), the same rule as LogFile's file writes (WiFi work: nothing
+  is written to a missing or failing card); otherwise it is not started and every call is a no-op.
 
 New component `code/components/jomjol_syslog/` (WP-E).
 Host tools in `tools/sdcard/` (WP-D): `prepare_sdcard.py`, `read_card.py`, tests.

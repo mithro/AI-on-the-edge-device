@@ -20,6 +20,10 @@
 
 #include "ClassLogFile.h"
 
+// jomjol_helper (Helper.h, not included here: it has "using namespace std"). True for wlan.ini
+// and its copies (wlan.ini.bak, short names, ...) in any folder: they hold the WiFi + HTTP passwords.
+bool isWlanSecretFile(const char *path);
+
 static const char *TAG = "SETTINGS_FS";
 
 static bool s_mounted = false;
@@ -344,6 +348,7 @@ struct SeedPlan {
     int files = 0;
     int dirs = 0;
     int models_skipped = 0;
+    int wlan_skipped = 0;      // wlan.ini (and copies) found in the seed and not copied
     size_t bytes = 0;
     size_t flash_needed = 0;   // conservative estimate of LittleFS space used by the copy
 };
@@ -360,6 +365,10 @@ static void plan_tree(const std::string &from_dir, SeedPlan *plan)
     while ((ent = readdir(dir)) != nullptr) {
         std::string name = ent->d_name;
         if (name == "." || name == "..") {
+            continue;
+        }
+        if (isWlanSecretFile(name.c_str())) {
+            ++plan->wlan_skipped;   // never seeded: see copy_tree()
             continue;
         }
         std::string src = from_dir + "/" + name;
@@ -403,6 +412,12 @@ static int copy_tree(const std::string &from_dir, const std::string &to_dir, boo
             continue;
         }
         if (top && name == "config.ini") {
+            continue;
+        }
+        // WiFi settings are never seeded: the seed is on the read-only card partition, so a
+        // wlan.ini there could never be deleted, and the WiFi work imports a card wlan.ini only
+        // after it connected (from /sdcard/wlan.ini on partition 2, then deletes it there).
+        if (isWlanSecretFile(name.c_str())) {
             continue;
         }
         std::string src = from_dir + "/" + name;
@@ -525,6 +540,12 @@ void settings_fs_seed_from_card(void)
                         "No " + config_ini + ": seeding settings from " STORAGE_SEED_DIR " (" +
                             std::to_string(plan.files) + " file(s), " +
                             std::to_string(plan.bytes / 1024) + " KiB)");
+    if (plan.wlan_skipped > 0) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG,
+                            "Seed: wlan.ini in " STORAGE_SEED_DIR " ignored (the WiFi password stays on the "
+                            "read-only card partition: re-prepare the card with tools/sdcard, which puts "
+                            "wlan.ini on partition 2, from where it is imported into flash and deleted)");
+    }
     if (plan.models_skipped > 0) {
         LogFile.WriteToFile(ESP_LOG_INFO, TAG,
                             "Seed: " + std::to_string(plan.models_skipped) +

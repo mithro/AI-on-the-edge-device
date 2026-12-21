@@ -76,8 +76,11 @@
     #define __HIDE_PASSWORD
 
 
-    //ClassFlowControll + Main + SoftAP
-    #define WLAN_CONFIG_FILE "/sdcard/wlan.ini"
+    //ClassFlowControll + Main + SoftAP + read_wlanini + connect_wlan + sdcard_check
+    #define WLAN_CONFIG_FILE "/sdcard/config/wlan.ini"              // WiFi settings in flash (master copy, beside config.ini)
+    #define WLAN_CONFIG_FILE_CARD "/sdcard/wlan.ini"                // WiFi settings on the SD card: imported into flash after a successful connection, then deleted
+    #define WLAN_CARD_CONNECT_TIMEOUT_MS 30000                      // Time the SD card WiFi settings get to connect (got IP) at boot before falling back
+    #define WLAN_FALLBACK_CONNECT_TIMEOUT_MS (5 * 60 * 1000)        // Fallback (or retried SD card) WiFi settings without IP for this long: switch between them again
 
 
     //main

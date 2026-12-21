@@ -13,6 +13,7 @@
 */
 #include <string.h>
 #include <string>
+#include <vector>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_mac.h"
@@ -30,6 +31,8 @@
 #include "statusled.h"
 #include "server_ota.h"
 #include "basic_auth.h"
+#include "connect_wlan.h"
+#include "read_wlanini.h"
 
 #include "lwip/err.h"
 #include "lwip/sys.h"
@@ -63,7 +66,10 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 void wifi_init_softAP(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_err_t retval = esp_event_loop_create_default();
+    if (retval != ESP_ERR_INVALID_STATE) { // Already created by WlanDriverStaConfigStored()
+        ESP_ERROR_CHECK(retval);
+    }
     esp_netif_create_default_wifi_ap();
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
@@ -99,12 +105,12 @@ void wifi_init_softAP(void)
 void SendHTTPResponse(httpd_req_t *req)
 {
     std::string message = "<h1>AI-on-the-edge - BASIC SETUP</h1><p>This is an access point with a minimal server to setup the minimum required files and information on the device and the SD-card. ";
-    message += "This mode is always started if one of the following files is missing: /wlan.ini or the /config/config.ini.<p>";
+    message += "This mode is always started if one of the following is missing: the WiFi settings (/wlan.ini on the sd-card or /config/wlan.ini in flash) or the /config/config.ini.<p>";
     message += "The setup is done in 3 steps: 1. upload full inital configuration (sd-card content), 2. store WLAN access information, 3. reboot (and connect to WLANs)<p><p>";
     message += "Please follow the below instructions.<p>";
     httpd_resp_send_chunk(req, message.c_str(), strlen(message.c_str()));
 
-    isWlanINI = FileExists(WLAN_CONFIG_FILE);
+    isWlanINI = (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || FileExists(WLAN_CONFIG_FILE_CARD);
 
     if (!isConfigINI)
     {
@@ -194,8 +200,8 @@ esp_err_t config_ini_handler(httpd_req_t *req)
 #endif
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "config_ini_handler");
-    char _query[400];
-    char _valuechar[100];    
+    std::vector<char> query(1024);      // Heap, not the small httpd stack: URL encoded values take up to 3 bytes per character
+    std::vector<char> valuechar(256);
     std::string fn = "/sdcard/firmware/";
     std::string _task = "";
     std::string ssid = "";
@@ -207,131 +213,110 @@ esp_err_t config_ini_handler(httpd_req_t *req)
     std::string dns = "";
     std::string rssithreshold = ""; //rssi threshold for WIFI roaming
     std::string text = "";
+    bool badValue = false;  // Cut (too long) or holds a control character (would add lines to wlan.ini)
 
+    // Never log the query or the values: they hold the WiFi password
+    auto getValue = [&](const char *key, std::string &value) {
+        esp_err_t result = httpd_query_key_value(query.data(), key, valuechar.data(), valuechar.size());
+        if (result == ESP_OK) {
+            value = UrlDecode(std::string(valuechar.data()));
+            for (size_t i = 0; i < value.length(); ++i) {
+                if (((unsigned char)value[i] < 0x20) || (value[i] == 0x7F))
+                    badValue = true;
+            }
+        }
+        else if (result == ESP_ERR_HTTPD_RESULT_TRUNC) {
+            badValue = true;
+        }
+    };
 
-    if (httpd_req_get_url_query_str(req, _query, 400) == ESP_OK)
+    esp_err_t queryResult = httpd_req_get_url_query_str(req, query.data(), query.size());
+    if (queryResult == ESP_OK)
     {
-        ESP_LOGD(TAG, "Query: %s", _query);
-        
-        if (httpd_query_key_value(_query, "ssid", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "ssid is found: %s", _valuechar);
-            ssid = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "pwd", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "pwd is found: %s", _valuechar);
-            pwd = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "ssid", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "ssid is found: %s", _valuechar);
-            ssid = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "hn", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "hostname is found: %s", _valuechar);
-            hn = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "ip", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "ip is found: %s", _valuechar);
-            ip = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "gw", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "gateway is found: %s", _valuechar);
-            gw = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "nm", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "netmask is found: %s", _valuechar);
-            nm = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "dns", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "dns is found: %s", _valuechar);
-            dns = UrlDecode(std::string(_valuechar));
-        }
-
-        if (httpd_query_key_value(_query, "rssithreshold", _valuechar, 100) == ESP_OK)
-        {
-            ESP_LOGD(TAG, "rssithreshold is found: %s", _valuechar);
-            rssithreshold = UrlDecode(std::string(_valuechar));
-        }
+        getValue("ssid", ssid);
+        getValue("pwd", pwd);
+        getValue("hn", hn);
+        getValue("ip", ip);
+        getValue("gw", gw);
+        getValue("nm", nm);
+        getValue("dns", dns);
+        getValue("rssithreshold", rssithreshold);
+    }
+    else if (queryResult == ESP_ERR_HTTPD_RESULT_TRUNC) {
+        badValue = true;
     }
 
-    FILE* configfilehandle = fopen(WLAN_CONFIG_FILE, "w");
+    if (badValue || (ssid.length() > 32) || (pwd.length() > 64) || (hn.length() > 63)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: WiFi settings refused (value too long or with a line break / control character)");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid value: too long, or with a line break or control character. "
+                                                        "SSID: at most 32, password: at most 64, hostname: at most 63 characters");
+        return ESP_FAIL;
+    }
+
+    std::string content = "";
 
     text  = ";++++++++++++++++++++++++++++++++++\n";
     text += "; AI on the edge - WLAN configuration\n";
     text += "; ssid: Name of WLAN network (mandatory), e.g. \"WLAN-SSID\"\n";
     text += "; password: Password of WLAN network (mandatory), e.g. \"PASSWORD\"\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
     
     if (ssid.length())
         ssid = "ssid = \"" + ssid + "\"\n";
     else
         ssid = "ssid = \"\"\n";
-    fputs(ssid.c_str(), configfilehandle);
+    content += ssid;
 
     if (pwd.length())
         pwd = "password = \"" + pwd + "\"\n";
     else
         pwd = "password = \"\"\n";
-    fputs(pwd.c_str(), configfilehandle);
+    content += pwd;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; Hostname: Name of device in network\n";
     text += "; This parameter can be configured via WebUI configuration\n";
     text += "; Default: \"watermeter\", if nothing is configured\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (hn.length())
         hn = "hostname = \"" + hn + "\"\n";
     else
         hn = ";hostname = \"watermeter\"\n";
-    fputs(hn.c_str(), configfilehandle);
+    content += hn;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; Fixed IP: If you like to use fixed IP instead of DHCP (default), the following\n";
     text += "; parameters needs to be configured: ip, gateway, netmask are mandatory, dns optional\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (ip.length())
         ip = "ip = \"" + ip + "\"\n";
     else
         ip = ";ip = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(ip.c_str(), configfilehandle);
+    content += ip;
 
     if (gw.length())
         gw = "gateway = \"" + gw + "\"\n";
     else
         gw = ";gateway = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(gw.c_str(), configfilehandle);
+    content += gw;
 
     if (nm.length())
         nm = "netmask = \"" + nm + "\"\n";
     else
         nm = ";netmask = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(nm.c_str(), configfilehandle);
+    content += nm;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; DNS server (optional, if no DNS is configured, gateway address will be used)\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (dns.length())
         dns = "dns = \"" + dns + "\"\n";
     else
         dns = ";dns = \"xxx.xxx.xxx.xxx\"\n";
-    fputs(dns.c_str(), configfilehandle);
+    content += dns;
 
     text  = "\n;++++++++++++++++++++++++++++++++++\n";
     text += "; WIFI Roaming:\n";
@@ -342,16 +327,25 @@ esp_err_t config_ini_handler(httpd_req_t *req)
     text += "; RSSI Threshold for client requested roaming query (RSSI < RSSIThreshold)\n";
     text += "; Note: This parameter can be configured via WebUI configuration\n";
     text += "; Default: 0 = Disable client requested roaming query\n\n";
-    fputs(text.c_str(), configfilehandle);
+    content += text;
 
     if (rssithreshold.length())
         rssithreshold = "RSSIThreshold = " + rssithreshold + "\n";
     else
         rssithreshold = "RSSIThreshold = 0\n";
-    fputs(rssithreshold.c_str(), configfilehandle);
+    content += rssithreshold;
 
-    fflush(configfilehandle);
-    fclose(configfilehandle);
+    // With a usable SD card: write the SD card copy, imported into flash after a successful connection and then deleted
+    // from the card (see connect_wlan.cpp). Without (missing, or failed the read/write check): write the flash copy directly.
+    // Both via temporary file + rename (no half written file).
+    bool cardUsable = !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) && !isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD);
+    const char *firstFile = cardUsable ? WLAN_CONFIG_FILE_CARD : WLAN_CONFIG_FILE;
+    const char *secondFile = cardUsable ? WLAN_CONFIG_FILE : WLAN_CONFIG_FILE_CARD;
+    if (!WriteWlanFileSafely(firstFile, content) && !WriteWlanFileSafely(secondFile, content)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "config_ini_handler: Unable to write wlan.ini");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Unable to write wlan.ini");
+        return ESP_FAIL;
+    }
 
     std::string zw = "ota without parameter - should not be the case!";
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -385,6 +379,13 @@ esp_err_t upload_post_handlerAP(httpd_req_t *req)
     }
 
     printf("filepath: %s, filename: %s\n", filepath, filename);
+
+    /* WiFi settings get written by the /config handler only (temporary file + rename) */
+    if (isWlanSecretFile(filepath)) {
+        ESP_LOGE(TAG, "Not allowed to upload wlan.ini: %s", filepath);
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to upload wlan.ini, use the WiFi settings form");
+        return ESP_FAIL;
+    }
 
     DeleteFile(std::string(filepath));
 
@@ -505,13 +506,28 @@ httpd_handle_t start_webserverAP(void)
 void CheckStartAPMode()
 {
     isConfigINI = FileExists(CONFIG_FILE);
-    isWlanINI = FileExists(WLAN_CONFIG_FILE);
+    isWlanINI = (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) || FileExists(WLAN_CONFIG_FILE_CARD);
 
     if (!isConfigINI)
         ESP_LOGW(TAG, "config.ini not found!");
 
-    if (!isWlanINI)
-        ESP_LOGW(TAG, "wlan.ini not found!");
+    // Without a usable SD card config.ini is expected to be missing: then only the WiFi settings decide.
+    // isConfigINI = true also makes the setup page skip step 1 (uploading the SD card content), which needs a card.
+    if (!isConfigINI && (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD))) {
+        ESP_LOGW(TAG, "No usable SD card: config.ini not required");
+        isConfigINI = true;
+    }
+
+    if (!isWlanINI) {
+        // Only checked if config.ini exists (else the access point starts anyway): needs WiFi driver init + deinit
+        if (isConfigINI && WlanDriverStaConfigStored()) {
+            ESP_LOGW(TAG, "wlan.ini not found, WiFi settings stored by the WiFi driver available");
+            isWlanINI = true;
+        }
+        else {
+            ESP_LOGW(TAG, "wlan.ini not found!");
+        }
+    }
 
     if (!isConfigINI || !isWlanINI)
     {

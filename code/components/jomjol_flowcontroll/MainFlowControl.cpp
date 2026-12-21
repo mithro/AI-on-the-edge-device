@@ -51,6 +51,15 @@ bool isPlannedReboot = false;
 
 static const char *TAG = "MAINCTRL";
 
+// Safe point handshake for stopping task_autodoFlow (e.g. for a direct firmware update).
+// The task only marks itself "at safe point" while it sleeps between rounds, where it holds
+// no SD card, camera or other lock. A stopper claims the safe point under the spinlock; once
+// claimed, the task never leaves it again (it stays parked there, holding nothing, until the reboot).
+static portMUX_TYPE flowSafePointMux = portMUX_INITIALIZER_UNLOCKED;
+static bool flowTaskAtSafePoint = false;
+static bool flowTaskStopClaimed = false;
+static bool flowTaskIdle = false; // Task reached its final idle loop (autostart off / setup mode): never runs a round again
+
 // #define DEBUG_DETAIL_ON
 
 // Planned reboot marker. Upstream wrote /sdcard/reboot.txt before every software reboot
@@ -115,6 +124,108 @@ void DeleteMainFlowTask(void)
 #ifdef DEBUG_DETAIL_ON
     ESP_LOGD(TAG, "Killed: xHandletask_autodoFlow");
 #endif
+}
+
+static void flowEnterSafePoint(void)
+{
+    taskENTER_CRITICAL(&flowSafePointMux);
+    flowTaskAtSafePoint = true;
+    taskEXIT_CRITICAL(&flowSafePointMux);
+}
+
+// Final idle loop of task_autodoFlow: a safe point that is never left, and no round runs any more
+static void flowEnterIdle(void)
+{
+    taskENTER_CRITICAL(&flowSafePointMux);
+    flowTaskAtSafePoint = true;
+    flowTaskIdle = true;
+    taskEXIT_CRITICAL(&flowSafePointMux);
+}
+
+static void flowLeaveSafePoint(void)
+{
+    while (true)
+    {
+        taskENTER_CRITICAL(&flowSafePointMux);
+        bool claimed = flowTaskStopClaimed;
+        if (!claimed)
+        {
+            flowTaskAtSafePoint = false;
+        }
+        taskEXIT_CRITICAL(&flowSafePointMux);
+
+        if (!claimed)
+        {
+            return;
+        }
+        vTaskDelay(1000 / portTICK_PERIOD_MS); // Stop claimed: stay parked here (holding nothing) until the reboot
+    }
+}
+
+// True while task_autodoFlow exists and has not reached its final idle loop: it may initialise the flow
+// or use the camera at any time (doInit, rounds, delayed start after a crash)
+bool isMainFlowTaskActive(void)
+{
+    if (xHandletask_autodoFlow == NULL)
+    {
+        return false;
+    }
+
+    taskENTER_CRITICAL(&flowSafePointMux);
+    bool idle = flowTaskIdle;
+    taskEXIT_CRITICAL(&flowSafePointMux);
+    return !idle;
+}
+
+// Stop task_autodoFlow without interrupting a round (SD card / camera access), for a reboot that follows.
+// Asks the round loop to end, then waits up to timeoutMs for the task to sleep at a safe point and
+// claims it there. *wasRunning tells whether the flow was stopped, so a reboot is needed to bring it back:
+// false if there is no flow task or it is already in its final idle loop (autostart off / setup mode),
+// where it holds nothing and never runs a round again, so it is left as it is.
+// The task is not deleted: it stays parked at the safe point with a valid handle, so a concurrent
+// /flow_start or MQTT flow start that already read autostartIsEnabled == true can still call
+// xTaskAbortDelay() on it safely (it only wakes the parking loop). The caller must reboot.
+// Returns true if the task is parked at a safe point (or there was none).
+// Returns false if no safe point was reached in time (e.g. a round hangs on a failing SD card): the
+// task is then suspended wherever it is and may hold the SD card, log file, camera or console
+// locks, so the caller must not use those and must restart with esp_restart() directly. Other code
+// (ESP_LOG on stdout, esp_restart() shutdown handlers) may still block on such a lock, so the caller
+// must also arm a hard-reset backstop first (RTC watchdog, see ota_direct_arm_reset_backstop()).
+bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning)
+{
+    *wasRunning = isMainFlowTaskActive();
+    if (!*wasRunning)
+    {
+        return true;
+    }
+
+    for (int waitedMs = 0;; waitedMs += 200)
+    {
+        // Ends the round loop after the current round, so the task reaches a safe point even with
+        // no delay between rounds (set again each time, as a running doInit sets it from the config).
+        // Also makes /flow_start and MQTT flow start answer "not active".
+        autostartIsEnabled = false;
+
+        taskENTER_CRITICAL(&flowSafePointMux);
+        bool atSafePoint = flowTaskAtSafePoint;
+        if (atSafePoint || (waitedMs >= timeoutMs))
+        {
+            flowTaskStopClaimed = true; // On timeout too: should the task get to a safe point, it parks there
+        }
+        taskEXIT_CRITICAL(&flowSafePointMux);
+
+        if (atSafePoint)
+        {
+            return true;
+        }
+
+        if (waitedMs >= timeoutMs)
+        {
+            vTaskSuspend(xHandletask_autodoFlow);
+            return false;
+        }
+        vTaskDelay(200 / portTICK_PERIOD_MS);
+    }
 }
 
 void doInit(void)
@@ -351,6 +462,17 @@ esp_err_t handler_get_heap(httpd_req_t *req)
     return ESP_OK;
 }
 
+// 503 reply for API endpoints that need the SD card (flow, config.ini)
+static esp_err_t send_sdcard_missing(httpd_req_t *req, const char *endpoint)
+{
+    std::string msg = std::string("SD card missing: REST API ") + endpoint + " not available";
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, msg.c_str(), msg.length());
+    return ESP_OK;
+}
+
 esp_err_t handler_init(httpd_req_t *req)
 {
 #ifdef DEBUG_DETAIL_ON
@@ -358,7 +480,18 @@ esp_err_t handler_init(httpd_req_t *req)
     ESP_LOGD(TAG, "handler_doinit uri: %s", req->uri);
 #endif
 
+    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) { // No card: the flow (scheduled capture + AI reading) does not run without one
+        return send_sdcard_missing(req, "/doinit");
+    }
+
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+#ifdef ENABLE_MQTT
+    if (MQTTNoFlowActive()) { // Init would reconfigure MQTT under the no-flow publisher (MQTTWithoutFlow.cpp)
+        httpd_resp_set_status(req, "503 Service Unavailable");
+        httpd_resp_send(req, "Flow not available (critical error at boot), init not possible", HTTPD_RESP_USE_STRLEN);
+        return ESP_OK;
+    }
+#endif // ENABLE_MQTT
     const char *resp_str = "Init started<br>";
     httpd_resp_send(req, resp_str, HTTPD_RESP_USE_STRLEN);
 
@@ -489,6 +622,10 @@ esp_err_t handler_json(httpd_req_t *req)
             httpd_resp_send(req, NULL, 0);
         }
     }
+    else if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING))
+    {
+        return send_sdcard_missing(req, "/json");
+    }
     else
     {
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Flow not (yet) started: REST API /json not yet available!");
@@ -526,39 +663,37 @@ esp_err_t handler_openmetrics(httpd_req_t *req)
 
     ESP_LOGD(TAG, "handler_openmetrics uri: %s", req->uri);
 
+    // Device metrics are always available (also without SD card / flow), sequence metrics only with the flow
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_type(req, "text/plain"); // application/openmetrics-text is not yet supported by prometheus so we use text/plain for now
+
+    const string metricNamePrefix = "ai_on_the_edge_device";
+
+    string response;
+
+    // get current measurement (flow)
     if (bTaskAutoFlowCreated)
     {
-        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-        httpd_resp_set_type(req, "text/plain"); // application/openmetrics-text is not yet supported by prometheus so we use text/plain for now
-
-        const string metricNamePrefix = "ai_on_the_edge_device";
-
-        // get current measurement (flow)
-        string response = createSequenceMetrics(metricNamePrefix, flowctrl.getNumbers());
-
-        // CPU Temperature
-        response += createMetric(metricNamePrefix + "_cpu_temperature_celsius", "current cpu temperature in celsius", "gauge", std::to_string((int)temperatureRead())); 
-
-        // WiFi signal strength
-        response += createMetric(metricNamePrefix + "_rssi_dbm", "current WiFi signal strength in dBm", "gauge", std::to_string(get_WIFI_RSSI())); 
-
-        // memory info
-        response += createMetric(metricNamePrefix + "_memory_heap_free_bytes", "available heap memory", "gauge", std::to_string(getESPHeapSize())); 
-
-        // device uptime
-        response += createMetric(metricNamePrefix + "_uptime_seconds", "device uptime in seconds", "gauge", std::to_string((long)getUpTime())); 
-
-        // data aquisition round
-        response += createMetric(metricNamePrefix + "_rounds_total", "data aquisition rounds since device startup", "counter", std::to_string(countRounds));
-
-        // the response always contains at least the metadata (HELP, TYPE) for the MetricFamily so no length check is needed
-        httpd_resp_send(req, response.c_str(), response.length());
+        response += createSequenceMetrics(metricNamePrefix, flowctrl.getNumbers());
     }
-    else
-    {
-        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Flow not (yet) started: REST API /metrics not yet available!");
-        return ESP_ERR_NOT_FOUND;
-    }
+
+    // CPU Temperature
+    response += createMetric(metricNamePrefix + "_cpu_temperature_celsius", "current cpu temperature in celsius", "gauge", std::to_string((int)temperatureRead())); 
+
+    // WiFi signal strength
+    response += createMetric(metricNamePrefix + "_rssi_dbm", "current WiFi signal strength in dBm", "gauge", std::to_string(get_WIFI_RSSI())); 
+
+    // memory info
+    response += createMetric(metricNamePrefix + "_memory_heap_free_bytes", "available heap memory", "gauge", std::to_string(getESPHeapSize())); 
+
+    // device uptime
+    response += createMetric(metricNamePrefix + "_uptime_seconds", "device uptime in seconds", "gauge", std::to_string((long)getUpTime())); 
+
+    // data aquisition round
+    response += createMetric(metricNamePrefix + "_rounds_total", "data aquisition rounds since device startup", "counter", std::to_string(countRounds));
+
+    // the response always contains at least the device metrics so no length check is needed
+    httpd_resp_send(req, response.c_str(), response.length());
 
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("handler_openmetrics - Done");
@@ -791,6 +926,10 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
         /* Respond with an empty chunk to signal HTTP response completion */
         httpd_resp_sendstr_chunk(req, NULL);
     }
+    else if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING))
+    {
+        return send_sdcard_missing(req, "/value");
+    }
     else
     {
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Flow not (yet) started: REST API /value not available!");
@@ -931,6 +1070,12 @@ esp_err_t handler_editflow(httpd_req_t *req)
         out = "/sdcard" + out;
 
         std::string out2 = out.substr(0, out.length() - 4) + "_org.jpg";
+
+        if (isWlanSecretFile(in.c_str()) || isWlanSecretFile(out.c_str()) || isWlanSecretFile(out2.c_str())) // WiFi settings (passwords)
+        {
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to use wlan.ini");
+            return ESP_FAIL;
+        }
 
         if ((flowctrl.SetupModeActive || (*flowctrl.getActStatus() == std::string("Flow finished"))) && psram_init_shared_memory_for_take_image_step())
         {
@@ -1658,7 +1803,9 @@ void task_autodoFlow(void *pvParameter)
         // #ifdef ENABLE_MQTT
         // MQTTPublish(mqttServer_getMainTopic() + "/" + "status", "Initialization (delayed)", false); // Right now, not possible -> MQTT Service is going to be started later
         // #endif //ENABLE_MQTT
+        flowEnterSafePoint();
         vTaskDelay(60 * 5000 / portTICK_PERIOD_MS); // Wait 5 minutes to give time to do an OTA update or fetch the log
+        flowLeaveSafePoint();
     }
 
     ESP_LOGD(TAG, "task_autodoFlow: start");
@@ -1747,10 +1894,13 @@ void task_autodoFlow(void *pvParameter)
         {
             const TickType_t xDelay = (auto_interval - fr_delta_ms) / portTICK_PERIOD_MS;
             ESP_LOGD(TAG, "Autoflow: sleep for: %ldms", (long)xDelay);
+            flowEnterSafePoint();
             vTaskDelay(xDelay);
+            flowLeaveSafePoint();
         }
     }
 
+    flowEnterIdle(); // Idle loop below holds nothing and is never left
     while (1)
     {
         // Keep flow task running to handle necessary sub tasks like reboot handler, etc..

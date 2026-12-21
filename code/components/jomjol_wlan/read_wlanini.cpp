@@ -10,14 +10,48 @@
 #include <sstream>
 #include <iostream>
 #include <string.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <errno.h>
+#include <algorithm>
+#include <stdint.h>
 #include "esp_log.h"
+#include "esp_attr.h"
 #include "ClassLogFile.h"
+#include "settings_fs.h"
 #include "../../include/defines.h"
 
 static const char *TAG = "WLANINI";
 
 
 struct wlan_config wlan_config = {};
+std::recursive_mutex wlanConfigMutex;
+std::atomic<WlanConfigSource> wlanConfigSource(WLAN_CONFIG_SOURCE_NONE);
+
+/* Serializes reading / writing of the WiFi settings files (flash copy, SD card copy) */
+static std::recursive_mutex wlanFileMutex;
+
+
+/* The flash copy (WLAN_CONFIG_FILE) lives in the LittleFS settings partition mounted at /sdcard/config. If that
+ * partition is not mounted, the same path resolves to card partition 2 (VFS longest prefix match), so a "flash copy"
+ * would really be a file on the removable card. Then the flash copy is treated as unavailable: not read, not written,
+ * and the card copy is not imported (nor deleted). */
+bool WlanFlashCopyAvailable(void)
+{
+    return settings_fs_mounted();
+}
+
+
+/* fn is the flash copy or one of its temporary files (.tmp, .bak) while the settings partition is not mounted */
+static bool WlanFlashPathBlocked(const std::string &fn)
+{
+    static const std::string flash = WLAN_CONFIG_FILE;
+    if (WlanFlashCopyAvailable() || (FormatFileName(fn).compare(0, flash.length(), flash) != 0))
+        return false;
+    ESP_LOGW(TAG, "Settings partition not mounted: %s not used", fn.c_str());
+    return true;
+}
 
 
 std::vector<string> ZerlegeZeileWLAN(std::string input, std::string _delimiter = "")
@@ -45,160 +79,201 @@ std::vector<string> ZerlegeZeileWLAN(std::string input, std::string _delimiter =
 }
 
 
-int LoadWlanFromFile(std::string fn)
+static std::string StripQuotes(std::string value)
 {
-    std::string line = "";
+    if ((value.length() >= 2) && (value[0] == '"') && (value[value.length()-1] == '"')) {
+        value = value.substr(1, value.length()-2);
+    }
+    return value;
+}
+
+
+#define WLAN_MAX_LINE_LENGTH 1024     // Longer lines of a wlan.ini file are not used
+#define WLAN_MAX_SSID_LENGTH 32
+#define WLAN_MAX_PASSWORD_LENGTH 64     // 8..63 characters passphrase, or 64 hex digits (PSK)
+#define WLAN_MAX_HOSTNAME_LENGTH 63
+
+
+/* Read one line (with its '\n', if any) of any length. A line longer than WLAN_MAX_LINE_LENGTH is cut and
+ * truncated is set (the rest of the line is skipped). Returns false at the end of the file and on read errors. */
+static bool ReadWlanLine(FILE* pFile, std::string &line, bool &truncated)
+{
+    char zw[256];
+    line.clear();
+    truncated = false;
+
+    while (fgets(zw, sizeof(zw), pFile) != NULL) {
+        size_t len = strlen(zw);
+        size_t room = WLAN_MAX_LINE_LENGTH - line.length();
+        if (len > room)
+            truncated = true;
+        line.append(zw, std::min(len, room));
+        if ((len > 0) && (zw[len - 1] == '\n'))
+            return true;
+    }
+    return !line.empty();   // Last line without '\n'
+}
+
+
+static bool IsHexString(const std::string &value)
+{
+    for (size_t i = 0; i < value.length(); ++i) {
+        if (!isxdigit((unsigned char)value[i]))
+            return false;
+    }
+    return true;
+}
+
+
+/* Parse a wlan.ini file into cfg, starting from the defaults.
+ * Returns 0 if usable, -1 if not readable or empty (cfg untouched), -2 if the SSID is empty or the SSID / password
+ * can't be used by the WiFi driver (too long; cfg holds what was parsed: HTTP credentials, hostname, IP settings).
+ * verbose: log the settings (never the passwords) and errors */
+static int ParseWlanFile(std::string fn, struct wlan_config &cfg, bool verbose)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    struct wlan_config parsed;     // Defaults
     std::string tmp = "";
     std::vector<string> splitted;
 
     fn = FormatFileName(fn);
+    if (WlanFlashPathBlocked(fn))
+        return -1;
     FILE* pFile = fopen(fn.c_str(), "r");
     if (pFile == NULL) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to open file (read). Device init aborted!"); 
+        if (verbose)
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to open file " + fn + " (read)");
         return -1;
     }
 
-    ESP_LOGD(TAG, "LoadWlanFromFile: wlan.ini opened");
+    ESP_LOGD(TAG, "ParseWlanFile: %s opened", fn.c_str());
 
-    char zw[256];
-    if (fgets(zw, sizeof(zw), pFile) == NULL) {
-        line = "";
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "file opened, but empty or content not readable. Device init aborted!");
-        fclose(pFile);
-        return -1;
-    }
-    else {
-        line = std::string(zw);
-    }
-
-    while ((line.size() > 0) || !(feof(pFile)))
+    std::string line;
+    bool truncated;
+    bool gotLine = false;
+    while (ReadWlanLine(pFile, line, truncated))   // Stops at the end of the file and on read errors
     {
-        //ESP_LOGD(TAG, "line: %s", line.c_str());
-        if (line[0] != ';') {   // Skip lines which starts with ';'
+        gotLine = true;
 
-            splitted = ZerlegeZeileWLAN(line, "=");
-            splitted[0] = trim(splitted[0], " ");
-            
-            if ((splitted.size() > 1) && (toUpper(splitted[0]) == "SSID")){
-                tmp = trim(splitted[1]);
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.ssid = tmp;
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "SSID: " + wlan_config.ssid);
-            }
+        if ((line[0] == ';') || (line.find('=') == std::string::npos))  // Skip comments (lines which start with ';') and lines without a value
+            continue;
 
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "PASSWORD")){
-                tmp = splitted[1];
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.password = tmp;
+        if (truncated) {    // Never use a cut value (the line may hold a password: not logged)
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Line longer than " + std::to_string(WLAN_MAX_LINE_LENGTH) + " characters in " + fn + ", ignored");
+            continue;
+        }
+
+        splitted = ZerlegeZeileWLAN(line, "=");
+        if (splitted.size() < 2)
+            continue;
+        splitted[0] = toUpper(trim(splitted[0], " "));
+
+        if (splitted[0] == "SSID") {
+            tmp = StripQuotes(trim(splitted[1]));
+            parsed.ssid = tmp;
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "SSID: " + parsed.ssid);
+        }
+        else if (splitted[0] == "PASSWORD") {
+            parsed.password = StripQuotes(splitted[1]);
+            if (verbose) {
                 #ifndef __HIDE_PASSWORD
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Password: " + wlan_config.password);
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Password: " + parsed.password);
                 #else
                 LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Password: XXXXXXXX");
                 #endif
-            }   
-
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "HOSTNAME")){
-                tmp = trim(splitted[1]);
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.hostname = tmp;
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Hostname: " + wlan_config.hostname);
             }
-
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "IP")){
-                tmp = splitted[1];
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.ipaddress = tmp;
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "IP-Address: " + wlan_config.ipaddress);
+        }
+        else if (splitted[0] == "HOSTNAME") {
+            parsed.hostname = StripQuotes(trim(splitted[1]));
+            if (parsed.hostname.length() > WLAN_MAX_HOSTNAME_LENGTH) {
+                parsed.hostname.resize(WLAN_MAX_HOSTNAME_LENGTH);
+                if (verbose)
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Hostname longer than " + std::to_string(WLAN_MAX_HOSTNAME_LENGTH) + " characters, cut");
             }
-
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "GATEWAY")){
-                tmp = splitted[1];
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.gateway = tmp;
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Gateway: " + wlan_config.gateway);
-            }
-
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "NETMASK")){
-                tmp = splitted[1];
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.netmask = tmp;
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Netmask: " + wlan_config.netmask);
-            }
-
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "DNS")){
-                tmp = splitted[1];
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.dns = tmp;
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "DNS: " + wlan_config.dns);
-            }
-
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "HTTP_USERNAME")){
-                tmp = splitted[1];
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.http_username = tmp;
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "HTTP_USERNAME: " + wlan_config.http_username);
-            }
-
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "HTTP_PASSWORD")){
-                tmp = splitted[1];
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.http_password = tmp;
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Hostname: " + parsed.hostname);
+        }
+        else if (splitted[0] == "IP") {
+            parsed.ipaddress = StripQuotes(splitted[1]);
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "IP-Address: " + parsed.ipaddress);
+        }
+        else if (splitted[0] == "GATEWAY") {
+            parsed.gateway = StripQuotes(splitted[1]);
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Gateway: " + parsed.gateway);
+        }
+        else if (splitted[0] == "NETMASK") {
+            parsed.netmask = StripQuotes(splitted[1]);
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Netmask: " + parsed.netmask);
+        }
+        else if (splitted[0] == "DNS") {
+            parsed.dns = StripQuotes(splitted[1]);
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "DNS: " + parsed.dns);
+        }
+        else if (splitted[0] == "HTTP_USERNAME") {
+            parsed.http_username = StripQuotes(splitted[1]);
+            parsed.http_keys_present = true;
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "HTTP_USERNAME: " + parsed.http_username);
+        }
+        else if (splitted[0] == "HTTP_PASSWORD") {
+            parsed.http_password = StripQuotes(splitted[1]);
+            parsed.http_keys_present = true;
+            if (verbose) {
                 #ifndef __HIDE_PASSWORD
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "HTTP_PASSWORD: " + wlan_config.http_password);
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "HTTP_PASSWORD: " + parsed.http_password);
                 #else
                 LogFile.WriteToFile(ESP_LOG_INFO, TAG, "HTTP_PASSWORD: XXXXXXXX");
                 #endif
             }
-
-            #if (defined WLAN_USE_ROAMING_BY_SCANNING || (defined WLAN_USE_MESH_ROAMING && defined WLAN_USE_MESH_ROAMING_ACTIVATE_CLIENT_TRIGGERED_QUERIES))
-            else if ((splitted.size() > 1) && (toUpper(splitted[0]) == "RSSITHRESHOLD")){
-                tmp = trim(splitted[1]);
-                if ((tmp[0] == '"') && (tmp[tmp.length()-1] == '"')){
-                    tmp = tmp.substr(1, tmp.length()-2);
-                }
-                wlan_config.rssi_threshold = atoi(tmp.c_str());
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "RSSIThreshold: " + std::to_string(wlan_config.rssi_threshold));
-            }
-            #endif
         }
-
-        /* read next line */
-        if (fgets(zw, sizeof(zw), pFile) == NULL) {
-            line = "";
+        #if (defined WLAN_USE_ROAMING_BY_SCANNING || (defined WLAN_USE_MESH_ROAMING && defined WLAN_USE_MESH_ROAMING_ACTIVATE_CLIENT_TRIGGERED_QUERIES))
+        else if (splitted[0] == "RSSITHRESHOLD") {
+            parsed.rssi_threshold = atoi(StripQuotes(trim(splitted[1])).c_str());
+            if (verbose)
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "RSSIThreshold: " + std::to_string(parsed.rssi_threshold));
         }
-        else {
-            line = std::string(zw);
-        }
+        #endif
     }
+    bool readError = (ferror(pFile) != 0);
     fclose(pFile);
 
+    if (!gotLine || readError) {
+        if (verbose)
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "File " + fn + " opened, but empty or content not readable");
+        return -1;
+    }
+
+    cfg = parsed;
+
     /* Check if SSID is empty (mandatory parameter) */
-    if (wlan_config.ssid.empty()) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SSID empty. Device init aborted!");
+    if (parsed.ssid.empty()) {
+        if (verbose)
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SSID empty in " + fn);
+        return -2;
+    }
+
+    /* The WiFi driver would cut longer values (a cut 64 character password even counts as a hex key): not usable */
+    if (parsed.ssid.length() > WLAN_MAX_SSID_LENGTH) {
+        if (verbose)
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "SSID longer than " + std::to_string(WLAN_MAX_SSID_LENGTH) + " characters in " + fn);
+        return -2;
+    }
+    if ((parsed.password.length() > WLAN_MAX_PASSWORD_LENGTH) ||
+        ((parsed.password.length() == WLAN_MAX_PASSWORD_LENGTH) && !IsHexString(parsed.password))) {
+        if (verbose)    // Never log the password itself
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Password in " + fn + " too long: at most 63 characters, or 64 hex digits");
         return -2;
     }
 
     /* Check if password is empty (mandatory parameter) */
     /* Disabled see issue #2393
-    if (wlan_config.password.empty()) {
+    if (parsed.password.empty()) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Password empty. Device init aborted!");
         return -2;
     }
@@ -208,189 +283,650 @@ int LoadWlanFromFile(std::string fn)
 }
 
 
-bool ChangeHostName(std::string fn, std::string _newhostname)
+/* Load a wlan.ini file into _cfg, only if it is usable (0). Returns 0, -1 (not readable / empty) or -2 (SSID empty) */
+int LoadWlanFromFile(std::string fn, struct wlan_config &_cfg, bool verbose)
 {
-    if (_newhostname == wlan_config.hostname)
+    struct wlan_config cfg;
+    int status = ParseWlanFile(fn, cfg, verbose);
+    if (status == 0)
+        _cfg = cfg;
+    return status;
+}
+
+
+int LoadWlanFromFile(std::string fn)
+{
+    struct wlan_config cfg;
+    int status = LoadWlanFromFile(fn, cfg);
+    if (status == 0) {
+        std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+        wlan_config = cfg;
+    }
+    return status;
+}
+
+
+/* Key of a wlan.ini line in upper case, "" if the line has no '='. A leading ';' (commented out) stays part of the key. */
+static std::string WlanLineKey(const std::string &line)
+{
+    size_t pos = line.find('=');
+    if (pos == std::string::npos)
+        return "";
+
+    std::string key = line.substr(0, pos);
+    size_t first = key.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return "";
+    size_t last = key.find_last_not_of(" \t\r\n");
+    return toUpper(key.substr(first, last - first + 1));
+}
+
+
+/* Read the lines of a text file. Returns false if it is not readable or has a line longer than WLAN_MAX_LINE_LENGTH */
+static bool ReadFileLines(const std::string &fn, std::vector<std::string> &lines)
+{
+    if (WlanFlashPathBlocked(fn))
+        return false;
+    FILE* pFile = fopen(fn.c_str(), "r");
+    if (pFile == NULL)
         return false;
 
-    std::string line = "";
-    std::vector<string> splitted;
-    std::vector<string> neuesfile;
-    bool found = false;
-
-    FILE* pFile = NULL;
-
-    fn = FormatFileName(fn);
-    pFile = fopen(fn.c_str(), "r");
-    if (pFile == NULL) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ChangeHostName: Unable to open file wlan.ini (read)"); 
-        return false;
+    lines.clear();
+    std::string line;
+    bool truncated;
+    bool ok = true;
+    while (ReadWlanLine(pFile, line, truncated)) {
+        if (truncated)
+            ok = false;
+        lines.push_back(line);
     }
-
-    ESP_LOGD(TAG, "ChangeHostName: wlan.ini opened");
-
-    char zw[256];
-    if (fgets(zw, sizeof(zw), pFile) == NULL) {
-        line = "";
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ChangeHostName: File opened, but empty or content not readable");
-        return false;
-    }
-    else {
-        line = std::string(zw);
-    }
-
-    while ((line.size() > 0) || !(feof(pFile)))
-    {
-        //ESP_LOGD(TAG, "ChangeHostName: line: %s", line.c_str());
-        splitted = ZerlegeZeileWLAN(line, "=");
-        splitted[0] = trim(splitted[0], " ");
-
-        if ((splitted.size() > 1) && ((toUpper(splitted[0]) == "HOSTNAME") || (toUpper(splitted[0]) == ";HOSTNAME"))){
-            line = "hostname = \"" + _newhostname + "\"\n";
-            found = true;
-        }
-
-        neuesfile.push_back(line);
-
-        if (fgets(zw, sizeof(zw), pFile) == NULL)
-        {
-            line = "";
-        }
-        else
-        {
-            line = std::string(zw);
-        }
-    }
-
-    if (!found)
-    {
-        line  = "\n;++++++++++++++++++++++++++++++++++\n";
-        line += "; Hostname: Name of device in network\n";
-        line += "; This parameter can be configured via WebUI configuration\n";
-        line += "; Default: \"watermeter\", if nothing is configured\n\n";
-        line = "hostname = \"" + _newhostname + "\"\n";
-        neuesfile.push_back(line);        
-    }
+    ok = (ferror(pFile) == 0) && ok;
     fclose(pFile);
+    return ok;
+}
 
-    pFile = fopen(fn.c_str(), "w+");
-    if (pFile == NULL) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ChangeHostName: Unable to open file wlan.ini (write)"); 
+
+static bool ReadFileToString(const std::string &fn, std::string &content)
+{
+    if (WlanFlashPathBlocked(fn))
+        return false;
+    FILE* pFile = fopen(fn.c_str(), "r");
+    if (pFile == NULL)
+        return false;
+
+    content.clear();
+    char buf[128];
+    size_t len;
+    while ((len = fread(buf, 1, sizeof(buf), pFile)) > 0) {
+        content.append(buf, len);
+    }
+    bool ok = (ferror(pFile) == 0);
+    fclose(pFile);
+    return ok;
+}
+
+
+/* WriteWlanFileSafely() replaces fn like this:
+ *   1. write fn.tmp completely and sync it
+ *   2. rename fn.tmp -> fn (works on LittleFS; FAT does not rename onto an existing file, then:)
+ *   3. rename fn -> fn.bak, rename fn.tmp -> fn, remove fn.bak
+ * A power cut can leave these states, RecoverWlanFile() repairs them:
+ *   - fn missing, fn.bak present: fn.tmp (if present) is complete (step 3 starts only after step 1) -> fn.tmp becomes fn,
+ *     else fn.bak becomes fn again
+ *   - fn missing, no fn.bak: fn.tmp may be incomplete (fn did not exist before) -> remove it; whoever wrote it writes it again
+ *     (SD card import at next boot, hostname / RSSI threshold change at next flow start)
+ *   - fn present: leftover fn.tmp / fn.bak are outdated -> remove them */
+static void RecoverWlanFile(const std::string &fn)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    std::string tmpfn = fn + ".tmp";
+    std::string bakfn = fn + ".bak";
+
+    if (WlanFlashPathBlocked(fn))
+        return;
+
+    if (FileExists(fn)) {
+        if (FileExists(tmpfn))
+            unlink(tmpfn.c_str());
+        if (FileExists(bakfn))
+            unlink(bakfn.c_str());
+        return;
+    }
+
+    if (FileExists(bakfn)) {
+        if (FileExists(tmpfn) && (rename(tmpfn.c_str(), fn.c_str()) == 0)) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Completed interrupted write of " + fn);
+            unlink(bakfn.c_str());
+        }
+        else if (rename(bakfn.c_str(), fn.c_str()) == 0) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Restored " + fn + " after an interrupted write");
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to restore " + fn + " after an interrupted write");
+        }
+        return;
+    }
+
+    if (FileExists(tmpfn)) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Removing incomplete " + tmpfn);
+        unlink(tmpfn.c_str());
+    }
+}
+
+
+/* Write a WiFi settings file without leaving a half written or missing file behind (see RecoverWlanFile) */
+bool WriteWlanFileSafely(const std::string &fn, const std::string &content)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    std::string tmpfn = fn + ".tmp";
+    std::string bakfn = fn + ".bak";
+
+    if (WlanFlashPathBlocked(fn)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Settings partition (flash) not mounted: not writing " + fn +
+                                                " (it would land on the SD card)");
         return false;
     }
 
-    for (int i = 0; i < neuesfile.size(); ++i)
-    {
-        //ESP_LOGD(TAG, "%s", neuesfile[i].c_str());
-        fputs(neuesfile[i].c_str(), pFile);
+    RecoverWlanFile(fn);
+
+    FILE* pFile = fopen(tmpfn.c_str(), "w");
+    if (pFile == NULL) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to open file " + tmpfn + " (write)");
+        return false;
     }
-    fclose(pFile);
 
-    ESP_LOGD(TAG, "ChangeHostName done");
+    bool ok = (fwrite(content.data(), 1, content.size(), pFile) == content.size());
+    ok = (fflush(pFile) == 0) && ok;
+    ok = (fsync(fileno(pFile)) == 0) && ok;
+    ok = (fclose(pFile) == 0) && ok;
+    if (!ok) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to write file " + tmpfn);
+        unlink(tmpfn.c_str());
+        return false;
+    }
 
+    if (rename(tmpfn.c_str(), fn.c_str()) == 0)
+        return true;
+
+    if (!FileExists(fn)) {  // Not the "target exists" case of FAT
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + tmpfn + " to " + fn + ": " + std::string(strerror(errno)));
+        unlink(tmpfn.c_str());
+        return false;
+    }
+
+    /* FAT does not rename onto an existing file: move the old file aside first, it stays until the new one is in place */
+    if (rename(fn.c_str(), bakfn.c_str()) != 0) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + fn + " to " + bakfn + ": " + std::string(strerror(errno)));
+        unlink(tmpfn.c_str());
+        return false;
+    }
+
+    if (rename(tmpfn.c_str(), fn.c_str()) != 0) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + tmpfn + " to " + fn + ": " + std::string(strerror(errno)));
+        if (rename(bakfn.c_str(), fn.c_str()) == 0) {    // Put the old file back; fn.tmp is removed by the next RecoverWlanFile()
+            unlink(tmpfn.c_str());
+        }
+        else {                                          // Keep fn.tmp and fn.bak: RecoverWlanFile() completes the write
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to rename " + bakfn + " back to " + fn);
+        }
+        return false;
+    }
+
+    unlink(bakfn.c_str());
     return true;
 }
+
+
+/* The (uncommented) http_username / http_password lines of a wlan.ini file */
+static std::string ReadHttpCredentialLines(const std::string &fn)
+{
+    std::vector<std::string> lines;
+    std::string result;
+
+    if (!ReadFileLines(fn, lines))
+        return result;
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string key = WlanLineKey(lines[i]);
+        if ((key == "HTTP_USERNAME") || (key == "HTTP_PASSWORD")) {
+            result += lines[i];
+            if (result[result.length() - 1] != '\n')
+                result += "\n";
+        }
+    }
+    return result;
+}
+
+
+/* Load the WiFi settings into wlan_config and set wlanConfigSource:
+ * wlan.ini on the SD card first (import candidate, see ImportWlanCardFile), else the flash copy.
+ * Returns 0 if loaded, -1 if no readable file, -2 if a file was found but its SSID is empty or not usable.
+ * With -1/-2, wifi_init_sta() can still fall back to the settings stored by the WiFi driver. With -2 wlan_config
+ * holds the rest of that file (HTTP credentials, hostname, IP settings; flash copy preferred), so the driver
+ * fallback keeps them (never fall back to "no authentication" because of a bad SSID line). */
+int LoadWlanConfig(void)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    int retval = -1;
+    struct wlan_config partial;     // Parsed part of a file with status -2
+    bool partialFromFlash = false;
+    wlanConfigSource = WLAN_CONFIG_SOURCE_NONE;
+
+    RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
+    RecoverWlanFile(WLAN_CONFIG_FILE);
+
+    if (FileExists(WLAN_CONFIG_FILE_CARD)) {
+        struct wlan_config cfg;
+        int status = ParseWlanFile(WLAN_CONFIG_FILE_CARD, cfg, true);
+        if (status == 0) {
+            /* The SD card file has no HTTP credentials: keep the ones of the flash copy (the import keeps them too) */
+            struct wlan_config flashcfg;
+            if (!cfg.http_keys_present && WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE) &&
+                (ParseWlanFile(WLAN_CONFIG_FILE, flashcfg, false) != -1) && flashcfg.http_keys_present) {
+                cfg.http_username = flashcfg.http_username;
+                cfg.http_password = flashcfg.http_password;
+                cfg.http_keys_present = true;
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "No HTTP credentials in " WLAN_CONFIG_FILE_CARD ", using the ones of " WLAN_CONFIG_FILE);
+            }
+
+            {
+                std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+                wlan_config = cfg;
+            }
+            wlanConfigSource = WLAN_CONFIG_SOURCE_CARD;
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Using WiFi settings from SD card (" WLAN_CONFIG_FILE_CARD
+                                                   "), they get imported into flash after a successful connection");
+            return 0;
+        }
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "WiFi settings on SD card (" WLAN_CONFIG_FILE_CARD ") not usable, ignoring them");
+        if (status == -2) {
+            retval = -2;
+            partial = cfg;
+        }
+    }
+
+    if (WlanFlashCopyAvailable() && FileExists(WLAN_CONFIG_FILE)) {
+        struct wlan_config cfg;
+        int status = ParseWlanFile(WLAN_CONFIG_FILE, cfg, true);
+        if (status == 0) {
+            {
+                std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+                wlan_config = cfg;
+            }
+            wlanConfigSource = WLAN_CONFIG_SOURCE_FLASH;
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Using WiFi settings from flash (" WLAN_CONFIG_FILE ")");
+            return 0;
+        }
+        if (status == -2) {
+            if ((retval == -2) && !cfg.http_keys_present && partial.http_keys_present) {    // Keep the SD card file's HTTP credentials
+                cfg.http_username = partial.http_username;
+                cfg.http_password = partial.http_password;
+                cfg.http_keys_present = true;
+            }
+            retval = -2;
+            partial = cfg;
+            partialFromFlash = true;
+        }
+    }
+
+    if (retval == -2) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("Keeping HTTP credentials, hostname and IP settings of ") +
+                                               (partialFromFlash ? WLAN_CONFIG_FILE : WLAN_CONFIG_FILE_CARD) +
+                                               " for the WiFi settings stored by the WiFi driver");
+        std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+        wlan_config = partial;
+    }
+
+    return retval;
+}
+
+
+/* Copy the WiFi settings from the SD card into flash, then delete the SD card copy (no password stays on the card).
+ * Call only after the SD card settings got an IP address.
+ * If the SD card file has no HTTP credentials, the ones of the old flash copy are kept (appended).
+ * Returns true if the flash copy holds the SD card settings (wlanConfigSource is then WLAN_CONFIG_SOURCE_FLASH), even if
+ * the SD card copy could not be deleted (it is imported again and deleted at the next boot: same content, no flash write). */
+bool ImportWlanCardFile(void)
+{
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+
+    if (!WlanFlashCopyAvailable()) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: settings partition (flash, /sdcard/config) not mounted, "
+                                                WLAN_CONFIG_FILE_CARD " kept on the SD card and used as is");
+        return false;
+    }
+
+    RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
+    RecoverWlanFile(WLAN_CONFIG_FILE);
+
+    std::string content;
+    if (!ReadFileToString(WLAN_CONFIG_FILE_CARD, content) || content.empty()) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: Unable to read " WLAN_CONFIG_FILE_CARD);
+        return false;
+    }
+
+    struct wlan_config cardcfg;
+    if ((ParseWlanFile(WLAN_CONFIG_FILE_CARD, cardcfg, false) != -1) && !cardcfg.http_keys_present && FileExists(WLAN_CONFIG_FILE)) {
+        std::string httpLines = ReadHttpCredentialLines(WLAN_CONFIG_FILE);
+        if (!httpLines.empty()) {
+            if (content[content.length() - 1] != '\n')
+                content += "\n";
+            content += "\n;++++++++++++++++++++++++++++++++++\n"
+                       "; HTTP credentials kept from the previous WiFi settings (the imported file had none)\n";
+            content += httpLines;
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings import: " WLAN_CONFIG_FILE_CARD " has no HTTP credentials, "
+                                                   "keeping the ones of " WLAN_CONFIG_FILE);
+        }
+    }
+
+    std::string check;
+    if (ReadFileToString(WLAN_CONFIG_FILE, check) && (check == content)) {
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings import: " WLAN_CONFIG_FILE " already holds these settings");
+    }
+    else {
+        if (!WriteWlanFileSafely(WLAN_CONFIG_FILE, content)) {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: Unable to write " WLAN_CONFIG_FILE);
+            return false;
+        }
+
+        if (!ReadFileToString(WLAN_CONFIG_FILE, check) || (check != content)) {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: " WLAN_CONFIG_FILE " differs after writing, SD card copy left as is");
+            return false;
+        }
+    }
+
+    wlanConfigSource = WLAN_CONFIG_SOURCE_FLASH;    // The flash copy holds the active settings now
+
+    /* Verified copy in flash: remove the SD card copy, so no password stays on the removable card (owner's rule) */
+    if ((unlink(WLAN_CONFIG_FILE_CARD) != 0) || FileExists(WLAN_CONFIG_FILE_CARD)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "WiFi settings import: Copied into flash, but unable to delete "
+                                                WLAN_CONFIG_FILE_CARD " (tried again at the next boot)");
+        return true;
+    }
+
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "WiFi settings imported from SD card into flash (" WLAN_CONFIG_FILE "), SD card copy deleted");
+    return true;
+}
+
+
+/* Text of a new wlan.ini file holding the settings of cfg (static IP only if ip, gateway and netmask are set) */
+static std::string BuildWlanFileContent(const struct wlan_config &cfg)
+{
+    std::string text;
+
+    text  = ";++++++++++++++++++++++++++++++++++\n";
+    text += "; AI on the edge - WLAN configuration\n";
+    text += "; Created by the device from the WiFi settings in use\n";
+    text += ";++++++++++++++++++++++++++++++++++\n\n";
+    text += "ssid = \"" + cfg.ssid + "\"\n";
+    text += "password = \"" + cfg.password + "\"\n";
+    text += "\nhostname = \"" + cfg.hostname + "\"\n";
+
+    if (!cfg.ipaddress.empty() && !cfg.gateway.empty() && !cfg.netmask.empty()) {
+        text += "\nip = \"" + cfg.ipaddress + "\"\n";
+        text += "gateway = \"" + cfg.gateway + "\"\n";
+        text += "netmask = \"" + cfg.netmask + "\"\n";
+        if (!cfg.dns.empty())
+            text += "dns = \"" + cfg.dns + "\"\n";
+    }
+
+    if (!cfg.http_username.empty() || !cfg.http_password.empty()) {
+        text += "\nhttp_username = \"" + cfg.http_username + "\"\n";
+        text += "http_password = \"" + cfg.http_password + "\"\n";
+    }
+
+    text += "\nRSSIThreshold = " + std::to_string(cfg.rssi_threshold) + "\n";
+    return text;
+}
+
+
+/* Rewrite fn: lines whose key is in replaceKeys become newLine, lines whose key is in dropKeys are removed.
+ * If no line matched replaceKeys, append headerIfMissing + newLine. */
+static bool RewriteWlanFile(const std::string &fn, const std::vector<std::string> &replaceKeys, const std::vector<std::string> &dropKeys,
+                            const std::string &newLine, const std::string &headerIfMissing)
+{
+    std::vector<std::string> lines;
+    if (!ReadFileLines(fn, lines) || lines.empty()) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to read " + fn + ", or it is empty");
+        return false;
+    }
+
+    std::string content;
+    bool found = false;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string key = WlanLineKey(lines[i]);
+        if (!key.empty() && (std::find(dropKeys.begin(), dropKeys.end(), key) != dropKeys.end()))
+            continue;
+        if (!key.empty() && (std::find(replaceKeys.begin(), replaceKeys.end(), key) != replaceKeys.end())) {
+            content += newLine;
+            found = true;
+            continue;
+        }
+        content += lines[i];
+    }
+
+    if (!found) {
+        if (!content.empty() && (content[content.length() - 1] != '\n'))
+            content += "\n";
+        content += headerIfMissing + newLine;
+    }
+
+    return WriteWlanFileSafely(fn, content);
+}
+
+
+enum WlanSetting {
+    WLAN_SETTING_HOSTNAME,
+    WLAN_SETTING_RSSI_THRESHOLD
+};
+
+
+/* Value of the setting in cfg equals the new value? */
+static bool WlanSettingEquals(const struct wlan_config &cfg, WlanSetting setting, const std::string &hostname, int rssi)
+{
+    if (setting == WLAN_SETTING_HOSTNAME)
+        return cfg.hostname == hostname;
+    return cfg.rssi_threshold == rssi;
+}
+
+
+/* Change the setting in an existing wlan.ini file, compared with the value parsed from that file.
+ * Returns 1 if the file got changed, 0 if it already has the value, -1 on errors */
+static int ChangeWlanFileSetting(const std::string &fn, WlanSetting setting, const std::string &hostname, int rssi)
+{
+    struct wlan_config filecfg;
+    if (ParseWlanFile(fn, filecfg, false) == -1) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to read " + fn);
+        return -1;
+    }
+
+    if (WlanSettingEquals(filecfg, setting, hostname, rssi))
+        return 0;
+
+    bool ok;
+    if (setting == WLAN_SETTING_HOSTNAME) {
+        std::string header  = "\n;++++++++++++++++++++++++++++++++++\n";
+        header += "; Hostname: Name of device in network\n";
+        header += "; This parameter can be configured via WebUI configuration\n";
+        header += "; Default: \"watermeter\", if nothing is configured\n\n";
+        ok = RewriteWlanFile(fn, {"HOSTNAME", ";HOSTNAME"}, {}, "hostname = \"" + hostname + "\"\n", header);
+    }
+    else {
+        std::string header  = "\n;++++++++++++++++++++++++++++++++++\n";
+        header += "; WIFI Roaming:\n";
+        header += "; Network assisted roaming protocol is activated by default\n";
+        header += "; AP / mesh system needs to support roaming protocol 802.11k/v\n";
+        header += ";\n";
+        header += "; Optional feature (usually not neccessary):\n";
+        header += "; RSSI Threshold for client requested roaming query (RSSI < RSSIThreshold)\n";
+        header += "; Note: This parameter can be configured via WebUI configuration\n";
+        header += "; Default: 0 = Disable client requested roaming query\n\n";
+        /* Workaround to eliminate line with typo "RSSIThreashold" or "rssi" if existing */
+        ok = RewriteWlanFile(fn, {"RSSITHRESHOLD", ";RSSITHRESHOLD"}, {"RSSITHREASHOLD", ";RSSITHREASHOLD", "RSSI", ";RSSI"},
+                             "RSSIThreshold = " + std::to_string(rssi) + "\n", header);
+    }
+
+    return ok ? 1 : -1;
+}
+
+
+/* Reboot guard: kept over a software reset (esp_restart), random after power on (then the check value doesn't match).
+ * Holds per setting a hash of the value a reboot was last done for, so a value that does not take effect after
+ * the reboot (e.g. a card that accepts writes but doesn't keep them) never causes a second reboot. */
+#define WLAN_REBOOT_GUARD_MAGIC 0x574C4E47u     // "WLNG"
+typedef struct {
+    uint32_t magic;
+    uint32_t valueHash[2];  // Per WlanSetting
+    uint32_t check;
+} WlanRebootGuard;
+static RTC_NOINIT_ATTR WlanRebootGuard wlanRebootGuard;
+
+
+static uint32_t WlanRebootGuardCheck(void)
+{
+    return wlanRebootGuard.magic ^ wlanRebootGuard.valueHash[0] ^ (wlanRebootGuard.valueHash[1] * 31u) ^ 0xA5C3E10Fu;
+}
+
+
+static uint32_t WlanSettingHash(WlanSetting setting, const std::string &hostname, int rssi)
+{
+    std::string value = (setting == WLAN_SETTING_HOSTNAME) ? ("H" + hostname) : ("R" + std::to_string(rssi));
+    uint32_t hash = 2166136261u;    // FNV-1a
+    for (size_t i = 0; i < value.length(); ++i) {
+        hash ^= (uint8_t)value[i];
+        hash *= 16777619u;
+    }
+    return (hash == 0) ? 1 : hash;  // 0: no reboot done yet
+}
+
+
+/* True if a reboot may be done for this setting + value, and records it. False if the last reboot was for the same value */
+static bool WlanRebootGuardAllow(WlanSetting setting, uint32_t hash)
+{
+    if ((wlanRebootGuard.magic != WLAN_REBOOT_GUARD_MAGIC) || (wlanRebootGuard.check != WlanRebootGuardCheck())) {
+        wlanRebootGuard.magic = WLAN_REBOOT_GUARD_MAGIC;
+        wlanRebootGuard.valueHash[0] = 0;
+        wlanRebootGuard.valueHash[1] = 0;
+    }
+
+    if (wlanRebootGuard.valueHash[setting] == hash)
+        return false;
+
+    wlanRebootGuard.valueHash[setting] = hash;
+    wlanRebootGuard.check = WlanRebootGuardCheck();
+    return true;
+}
+
+
+/* Change the setting in the file fn, then read it back. Returns 1 if the file holds the new value now,
+ * 0 if it already had it, -1 on errors (also if the value read back differs) */
+static int ChangeAndVerifyWlanFileSetting(const std::string &fn, WlanSetting setting, const std::string &hostname, int rssi,
+                                          const std::string &name)
+{
+    int result = ChangeWlanFileSetting(fn, setting, hostname, rssi);
+    if (result != 1)
+        return result;
+
+    struct wlan_config readback;
+    if ((ParseWlanFile(fn, readback, false) == -1) || !WlanSettingEquals(readback, setting, hostname, rssi)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "New " + name + " written to " + fn + ", but reading it back gives another value");
+        return -1;
+    }
+    return 1;
+}
+
+
+/* A reboot is needed for the new value: true unless the last reboot was already for this value */
+static bool WlanRebootNeeded(WlanSetting setting, const std::string &hostname, int rssi, const std::string &name)
+{
+    if (!WlanRebootGuardAllow(setting, WlanSettingHash(setting, hostname, rssi))) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Already rebooted once for this " + name + ", but it is still not in use: no further reboot");
+        return false;
+    }
+    return true;
+}
+
+
+/* Web UI change of a WiFi setting (from config.ini at flow start). fn: the flash copy (WLAN_CONFIG_FILE).
+ * The new value is compared with the file that holds the active settings, not with the settings in memory,
+ * so a value that can't take effect this way never causes a reboot loop. The written file is read back, and
+ * a reboot is never requested twice in a row for the same value (RTC memory guard).
+ * Returns true only if a reboot is needed: a file changed that the next boot loads (flash copy in use). */
+static bool ChangeWlanSetting(std::string fn, WlanSetting setting, const std::string &hostname, int rssi, const std::string &name)
+{
+    if ((setting == WLAN_SETTING_HOSTNAME) &&
+        (hostname.empty() || (hostname.length() > WLAN_MAX_HOSTNAME_LENGTH) || (hostname.find_first_of("\r\n") != std::string::npos))) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "New hostname not used: it must have 1 to " + std::to_string(WLAN_MAX_HOSTNAME_LENGTH) + " characters");
+        return false;
+    }
+
+    std::lock_guard<std::recursive_mutex> fileLock(wlanFileMutex);
+    fn = FormatFileName(fn);
+    RecoverWlanFile(fn);
+
+    WlanConfigSource source = wlanConfigSource;
+
+    if (source == WLAN_CONFIG_SOURCE_CARD) {
+        /* SD card settings not imported yet: change the SD card copy, the import carries the change into flash and applies it.
+         * Change the flash copy too (used if the SD card settings fail). No reboot: the SD card settings are on trial */
+        RecoverWlanFile(WLAN_CONFIG_FILE_CARD);
+        int result = ChangeAndVerifyWlanFileSetting(WLAN_CONFIG_FILE_CARD, setting, hostname, rssi, name);
+        if (FileExists(fn) && (ChangeAndVerifyWlanFileSetting(fn, setting, hostname, rssi, name) == 1))
+            result = 1;
+        if (result == 1)
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New " + name + " written to " WLAN_CONFIG_FILE_CARD ", used once these settings got imported into flash");
+        return false;
+    }
+
+    if (FileExists(fn)) {
+        int result = ChangeAndVerifyWlanFileSetting(fn, setting, hostname, rssi, name);
+        if (result != 1)
+            return false;
+        if (source == WLAN_CONFIG_SOURCE_FLASH)
+            return WlanRebootNeeded(setting, hostname, rssi, name);
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "New " + name + " written to " + fn + ", but this file is not in use (no usable SSID)");
+        return false;
+    }
+
+    /* No flash copy yet: the settings come from the WiFi driver. Create the flash copy from the active settings,
+     * it becomes the master copy and gets loaded at the next boot */
+    if (source != WLAN_CONFIG_SOURCE_DRIVER)
+        return false;
+
+    struct wlan_config cfg;
+    {
+        std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+        cfg = wlan_config;
+    }
+    if (WlanSettingEquals(cfg, setting, hostname, rssi))
+        return false;
+
+    if (setting == WLAN_SETTING_HOSTNAME)
+        cfg.hostname = hostname;
+    else
+        cfg.rssi_threshold = rssi;
+
+    std::string content = BuildWlanFileContent(cfg);
+    std::string check;
+    if (!WriteWlanFileSafely(fn, content) || !ReadFileToString(fn, check) || (check != content)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to create " + fn + " for the new " + name);
+        return false;
+    }
+
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Created " + fn + " from the WiFi settings stored by the WiFi driver, with the new " + name);
+    return WlanRebootNeeded(setting, hostname, rssi, name);
+}
+
+
+bool ChangeHostName(std::string fn, std::string _newhostname)
+{
+    return ChangeWlanSetting(fn, WLAN_SETTING_HOSTNAME, _newhostname, 0, "hostname");
+}
+
 
 #if (defined WLAN_USE_ROAMING_BY_SCANNING || (defined WLAN_USE_MESH_ROAMING && defined WLAN_USE_MESH_ROAMING_ACTIVATE_CLIENT_TRIGGERED_QUERIES))
 bool ChangeRSSIThreshold(std::string fn, int _newrssithreshold)
 {
-    if (wlan_config.rssi_threshold == _newrssithreshold)
-        return false;
-
-    std::string line = "";
-    std::vector<string> splitted;
-    std::vector<string> neuesfile;
-    bool found = false;
-
-    FILE* pFile = NULL;
-
-    fn = FormatFileName(fn);
-    pFile = fopen(fn.c_str(), "r");
-    if (pFile == NULL) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ChangeRSSIThreshold: Unable to open file wlan.ini (read)"); 
-        return false;
-    }
-
-    ESP_LOGD(TAG, "ChangeRSSIThreshold: wlan.ini opened");
-
-    char zw[256];
-    if (fgets(zw, sizeof(zw), pFile) == NULL) {
-        line = "";
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ChangeRSSIThreshold: File opened, but empty or content not readable");
-        return false;
-    }
-    else {
-        line = std::string(zw);
-    }
-
-    while ((line.size() > 0) || !(feof(pFile)))
-    {
-        ESP_LOGD(TAG, "%s", line.c_str());
-        splitted = ZerlegeZeileWLAN(line, "=");
-        splitted[0] = trim(splitted[0], " ");
-
-        /* Workaround to eliminate line with typo "RSSIThreashold" or "rssi" if existing */
-        if (((splitted.size() > 1) && (toUpper(splitted[0]) == "RSSITHREASHOLD")) ||
-            ((splitted.size() > 1) && (toUpper(splitted[0]) == ";RSSITHREASHOLD")) ||
-            ((splitted.size() > 1) && (toUpper(splitted[0]) == "RSSI")) ||
-            ((splitted.size() > 1) && (toUpper(splitted[0]) == ";RSSI"))) {
-            if (fgets(zw, sizeof(zw), pFile) == NULL) {
-                line = "";
-            }
-            else {
-                line = std::string(zw);
-            }
-            continue;
-        }
-
-        if ((splitted.size() > 1) && ((toUpper(splitted[0]) == "RSSITHRESHOLD") || (toUpper(splitted[0]) == ";RSSITHRESHOLD"))) {
-            line = "RSSIThreshold = " + to_string(_newrssithreshold) + "\n";
-            found = true;
-        }
-    
-        neuesfile.push_back(line);
-        
-        if (fgets(zw, sizeof(zw), pFile) == NULL) {
-            line = "";
-        }
-        else {
-            line = std::string(zw);
-        }
-    }
-
-    if (!found)
-    {
-        line  = "\n;++++++++++++++++++++++++++++++++++\n";
-        line += "; WIFI Roaming:\n";
-        line += "; Network assisted roaming protocol is activated by default\n";
-        line += "; AP / mesh system needs to support roaming protocol 802.11k/v\n";
-        line += ";\n";
-        line += "; Optional feature (usually not neccessary):\n";
-        line += "; RSSI Threshold for client requested roaming query (RSSI < RSSIThreshold)\n";
-        line += "; Note: This parameter can be configured via WebUI configuration\n";
-        line += "; Default: 0 = Disable client requested roaming query\n\n";
-        line += "RSSIThreshold = " + to_string(_newrssithreshold) + "\n";
-        neuesfile.push_back(line);        
-    }
-
-    fclose(pFile);
-
-    pFile = fopen(fn.c_str(), "w+");
-    if (pFile == NULL) {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "ChangeRSSIThreshold: Unable to open file wlan.ini (write)"); 
-        return false;
-    }
-
-    for (int i = 0; i < neuesfile.size(); ++i)
-    {
-        //ESP_LOGD(TAG, "%s", neuesfile[i].c_str());
-        fputs(neuesfile[i].c_str(), pFile);
-    }
-
-    fclose(pFile);
-
-    ESP_LOGD(TAG, "ChangeRSSIThreshold done");
-
-    return true;
+    return ChangeWlanSetting(fn, WLAN_SETTING_RSSI_THRESHOLD, "", _newrssithreshold, "RSSI threshold");
 }
 #endif

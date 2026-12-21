@@ -2,24 +2,42 @@
 #include "read_wlanini.h"
 #include <esp_tls_crypto.h>
 #include <esp_log.h>
+#include <string.h>
+#include <stdlib.h>
+#include <mutex>
+#include <string>
 
 
 #define HTTPD_401 "401 UNAUTHORIZED"
 
 static const char *TAG = "HTTPAUTH";
 
-typedef struct {
-    const char *username;
-    const char *password;
-} basic_auth_info_t;
+/* Own copy of the credentials: the active WiFi settings (wlan_config) can get replaced at runtime (SD card -> flash fallback) */
+static std::mutex basic_auth_mutex;
+static std::string basic_auth_username = "";
+static std::string basic_auth_password = "";
 
-basic_auth_info_t basic_auth_info = { NULL, NULL };
+void set_basic_auth_credentials(const std::string &username, const std::string &password)
+{
+    std::lock_guard<std::mutex> lock(basic_auth_mutex);
+    if (!username.empty() && !password.empty()) {
+        basic_auth_username = username;
+        basic_auth_password = password;
+    }
+    else {
+        basic_auth_username = "";
+        basic_auth_password = "";
+    }
+}
 
 void init_basic_auth() {
-    if (!wlan_config.http_username.empty() && !wlan_config.http_password.empty()) {
-        basic_auth_info.username = wlan_config.http_username.c_str();
-        basic_auth_info.password = wlan_config.http_password.c_str();
+    std::string username, password;
+    {
+        std::lock_guard<std::recursive_mutex> lock(wlanConfigMutex);
+        username = wlan_config.http_username;
+        password = wlan_config.http_password;
     }
+    set_basic_auth_credentials(username, password);
 }
 
 static char *http_auth_basic(const char *username, const char *password)
@@ -56,7 +74,14 @@ esp_err_t basic_auth_request_filter(httpd_req_t *req, esp_err_t original_handler
 
     char unauthorized[] = "You are not authorized to use this website!";
 
-    if (basic_auth_info.username == NULL || basic_auth_info.password == NULL) {
+    std::string username, password;
+    {
+        std::lock_guard<std::mutex> lock(basic_auth_mutex);
+        username = basic_auth_username;
+        password = basic_auth_password;
+    }
+
+    if (username.empty() || password.empty()) {
         ret = original_handler(req);
     } else {
         buf_len = httpd_req_get_hdr_value_len(req, "Authorization") + 1;
@@ -68,12 +93,12 @@ esp_err_t basic_auth_request_filter(httpd_req_t *req, esp_err_t original_handler
             }
 
             if (httpd_req_get_hdr_value_str(req, "Authorization", buf, buf_len) == ESP_OK) {
-                ESP_LOGI(TAG, "Found header => Authorization: %s", buf);
+                ESP_LOGD(TAG, "Found header => Authorization");    // Never log the value: it holds the password
             } else {
                 ESP_LOGE(TAG, "No auth value received");
             }
 
-            char *auth_credentials = http_auth_basic(basic_auth_info.username, basic_auth_info.password);
+            char *auth_credentials = http_auth_basic(username.c_str(), password.c_str());
             if (!auth_credentials) {
                 ESP_LOGE(TAG, "No enough memory for basic authorization credentials");
                 free(buf);

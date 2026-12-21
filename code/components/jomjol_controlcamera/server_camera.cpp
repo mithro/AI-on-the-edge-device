@@ -11,6 +11,7 @@
 #include "esp_log.h"
 
 #include "basic_auth.h"
+#include "Helper.h"
 
 #include "../../include/defines.h"
 
@@ -238,6 +239,12 @@ esp_err_t handler_capture_save_to_file(httpd_req_t *req)
         else
         {
             fn.append("noname.jpg");
+        }
+
+        if (isWlanSecretFile(fn.c_str())) // Would overwrite the WiFi settings (passwords)
+        {
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to write wlan.ini");
+            return ESP_FAIL;
         }
 
         // If the camera settings were changed by creating a new reference image, they must be reset

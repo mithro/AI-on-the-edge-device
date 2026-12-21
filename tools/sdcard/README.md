@@ -178,15 +178,19 @@ zero blocks, or old data stays inside the slot files.
   (where it is mounted, holding `config/`). From the old card's `config/` it copies only
   `config.ini`, `ref*.jpg`, `reference.jpg`, `align.txt`, `prevalue.ini` and `certs/` (all of
   it) to `config_seed/`, and `*.tflite` to `models/`; it also copies the top-level `wlan.ini`
-  to `config_seed/wlan.ini`. Nothing else is taken (old logs, images, web pages and other
-  files are listed as "not copied"). The firmware copies `config_seed/` into its flash settings
-  partition on first boot (rewriting `Model = /config/...` to the models on partition 1, and
-  importing `prevalue.ini` into NVS); the WiFi work reads `wlan.ini` from flash after that
-  seeding, so the camera keeps its WiFi settings. Prepare a new card (or an image of one), so
-  the old card stays as a backup.
+  to the top of partition 2 (`/sdcard/wlan.ini` on the device), never to `config_seed/`.
+  Nothing else is taken (old logs, images, web pages and other files are listed as "not
+  copied"). The firmware copies `config_seed/` into its flash settings partition on first boot
+  (rewriting `Model = /config/...` to the models on partition 1, and importing `prevalue.ini`
+  into NVS). It connects with the card's `wlan.ini`, copies it into flash only after that
+  connection worked, and then deletes it from the card, so the camera keeps its WiFi settings
+  and no password stays on the card (see `docs-fork/wifi-in-flash.md`). Partition 1 is read
+  only, so a `wlan.ini` there could never be deleted: the firmware ignores any `wlan.ini` in
+  `config_seed/`. Prepare a new card (or an image of one), so the old card stays as a backup.
 - `--config-dir DIR`: instead of `--from-old-card`, a config folder (`config.ini`, `ref*.jpg`,
   `reference.jpg`, `certs/`, ...). Everything in it is copied to `config_seed/` on partition 1,
-  except its `*.tflite`, which go to `models/`. Put `wlan.ini` in it to seed the WiFi settings.
+  except its `*.tflite`, which go to `models/`, and `wlan.ini` (and copies such as
+  `wlan.ini.bak`): a `wlan.ini` in it goes to the top of partition 2 instead, as above.
   Default: `sd-card/config` (the upstream defaults); `--no-seed` leaves the seed out. Keep the
   seed small: the settings partition is 448 KiB.
 - `--html-dir DIR`: web pages, default `sd-card/html` (the release build's html folder is the

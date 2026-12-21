@@ -1,0 +1,160 @@
+# WiFi settings in flash, and booting without an SD card (fork design notes)
+
+Base: jomjol/AI-on-the-edge-device tag v16.1.0. Fork-only work; nothing goes upstream.
+A sibling branch (card layout work) adds, on the same v16.1.0 base:
+- A LittleFS "settings" flash partition mounted at /sdcard/config (holds config.ini,
+  reference images, certs). Mount code lives in that branch, not this one.
+- Card partition mounts, preallocated log/image writers, remote syslog, a built-in
+  "card missing" page for the "/*" file handler.
+This branch must merge cleanly with it: keep edits small and local, do not touch
+partitions.csv, the SD mount code in Init_NVS_SDCard beyond what is listed below,
+ClassLogFile, or the html/file server handlers except where listed.
+
+## Paths
+- WLAN_CONFIG_FILE           -> "/sdcard/config/wlan.ini"  (flash copy, master)
+- WLAN_CONFIG_FILE_CARD      -> "/sdcard/wlan.ini"         (card copy, import source)
+
+## Combined with the card layout (branch "combined")
+- /sdcard/config is the LittleFS settings partition in flash, so WLAN_CONFIG_FILE is in flash.
+  /sdcard is card partition 2 (FAT32, writable), so WLAN_CONFIG_FILE_CARD is the top of
+  partition 2, where the import can delete it. Partition 1 (/sdcard/ro) is read only.
+- If the settings partition is not mounted, /sdcard/config/... would resolve to card partition 2
+  (VFS longest prefix). Then the flash copy counts as unavailable (WlanFlashCopyAvailable()): it
+  is not read or written (also not by the setup access point form or a hostname / RSSI change),
+  and the card copy is used as is, not imported and not deleted.
+- tools/sdcard/prepare_sdcard.py puts an old card's (or --config-dir's) wlan.ini at the top of
+  partition 2, never into config_seed/ on the read-only partition 1. The first-boot seeding of
+  the settings partition from config_seed/ skips wlan.ini and its copies (and logs a warning if
+  a seed holds one), so WiFi settings only reach flash through the import rule below.
+- Card state flags: SYSTEM_STATUS_SDCARD_MISSING (0x20) = no card or the card does not answer.
+  SYSTEM_STATUS_SDCARD_CHECK_BAD (0x08) = the card answers but a partition is missing or not
+  mountable, or the read-only card check failed. Never both. The card is "usable" only with
+  neither flag and all three partitions mounted; the card-only boot steps, LogFile file writes,
+  the preallocated text logs / image stores (storage_service) and /ota staging need a usable card.
+  The settings partition does not depend on the card: migrateConfiguration() runs whenever it is
+  mounted, and MQTT without the flow reads config.ini and the certificates from flash, so it also
+  starts with no card.
+- "/" and the other web pages: without card partition 1 the built-in storage page (503) is served
+  (partition state, links to the API, /ota_direct). With partition 1 but a critical error the
+  error page above is served.
+- Remote syslog and the RAM log ring (/api/v1/log/recent) work with or without a card.
+
+## Rules (decided by the owner, 21 Dec 2026)
+1. WiFi settings live in flash beside config.ini. Flash copy is the master.
+2. Import: if the card has /sdcard/wlan.ini, try to connect with it. Only after a
+   successful connection (got IP), copy it to the flash path and delete the card
+   copy once the flash copy reads back equal (no password stays on the card). A later wlan.ini on
+   the card is treated as an update, same rule. If the card settings fail to
+   connect within a timeout, fall back to the flash copy and leave the card file
+   as is (log a warning).
+3. If there is no flash copy and no card copy: fall back to the WiFi settings the
+   ESP-IDF driver already keeps in NVS (default WIFI_STORAGE_FLASH;
+   esp_wifi_get_config(WIFI_IF_STA) after esp_wifi_init). If that is empty too,
+   behave as today (setup access point if ENABLE_SOFTAP, else status LED).
+4. The open setup hotspot (ENABLE_SOFTAP) stays as it is today.
+5. Web UI writes (ChangeHostName, ChangeRSSIThreshold) go to the flash copy.
+6. Never log the WiFi password or HTTP password (keep __HIDE_PASSWORD behaviour).
+
+## No-card boot (owner's rule)
+On SD card failure the device must still join WiFi and keep its API endpoints
+working (/capture, /capture_with_flashlight, /stream, /json, /value, /sysinfo,
+/metrics, /reboot, /info, /starttime, OTA, MQTT). Only the human web pages and
+the scheduled capture + AI reading may stop. "Only script/API setup needs to work."
+- Init_NVS_SDCard failure must not return from app_main. Set a new status flag
+  SYSTEM_STATUS_SDCARD_MISSING (critical, so InitializeFlowTask is skipped by the
+  existing gating) and skip card-only steps (log dirs, SDCardCheckRW, MakeDir,
+  CheckUpdate, html version file, SDCardCheckFolderFilePresence,
+  migrateConfiguration if config.ini missing). SDCARD_CHECK_BAD is never set
+  together with SDCARD_MISSING.
+- CheckOTAUpdate still runs without a card: it does not use the card, it marks a
+  freshly flashed firmware (e.g. from /ota_direct) as valid, so rollback is cancelled.
+- A card that mounts but fails SDCardCheckRW (SDCARD_CHECK_BAD, the Mar-Jun 2026
+  failure mode) is treated as unusable for MakeDir, CheckUpdate, the folder/file
+  check, the html version check, migrateConfiguration (no rewrite of config.ini on
+  a dying card) and the access point decision. LogFile skips its file writes for
+  it too (as without a card): each write on a failing card can block the calling
+  task, e.g. the single httpd task, for seconds.
+- Camera/PSRAM init, time, WiFi, web server and all URI registration still run.
+  Without config.ini, NTP starts with the defaults (pool.ntp.org, default TZ string).
+- Access point (ENABLE_SOFTAP) without a usable card: only started if there are no
+  WiFi settings at all (no wlan.ini in flash or on the card, none stored by the
+  WiFi driver); CheckStartAPMode then does not require config.ini.
+- Status LED: the card init (SDCARD_INIT 1/2/3) and card R/W check (SDCARD_CHECK
+  1/2/3) error codes blink a finite number of times (2 rounds), because boot
+  continues and later codes (WiFi errors, access point) must still be shown. The
+  missing card stays visible as status flag 0x20 and on the error page.
+- StatusLED requests are no longer dropped while a code blinks: finite requests
+  are queued (up to 4, a duplicate of a queued one is dropped, oldest dropped when
+  full) and each is shown in full; an infinite request is a lasting state (latest
+  wins) shown whenever no finite request waits, interrupted at once by any new
+  request and resumed afterwards. StatusLEDOff() clears both and no longer deletes
+  the LED task (which left a stale handle that blocked all later codes).
+- Error code (status flag) 0x20 = SYSTEM_STATUS_SDCARD_MISSING: "SD card missing
+  or not mountable, only WiFi + API available". Critical (flow not started).
+- API without the flow / card: /img_tmp/raw.jpg falls back to a plain camera
+  capture (like /capture), but only when no flow task is starting up (doInit,
+  delayed start after a crash), which may use the camera: then it answers 503
+  "Flow initialising"; /metrics sends the device metrics (no sequence metrics).
+  Without card /json, /value and /doinit reply 503 "SD card missing"; /ota with a
+  .zip/.bin replies 503 pointing to /ota_direct (also with a card that failed the
+  R/W check); /editflow?task=data|tflite reply
+  with an empty list, ?task=namenumbers with an empty string. The error page
+  served for "/" without a usable card (missing, or failed the R/W check) only
+  offers Reboot and mentions /ota_direct.
+- Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
+  built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
+  settings are only applied by ClassFlowTakeImage::ReadParameter, which also
+  allocates the raw image buffer and may enable demo mode from card files, so
+  applying them at boot needs that parsing split out first.
+- The status LED never blocks boot: StatusLED() only queues the request for the
+  LED task (see above).
+- httpd has spare URI handler slots (max_uri_handlers 56, 45 used with the card
+  layout's /api/v1/storage and syslog endpoints, 3 more planned) for new endpoints; failed registrations in server_main.cpp (incl. the catch-all /*,
+  registered last) are logged.
+
+## MQTT at boot
+Upstream only calls MQTT_Configure from ClassFlowMQTT (inside the flow), so with
+the flow skipped there is no MQTT. Add a boot-time path: read the [MQTT] section of
+config.ini (Uri, ClientID, user, password, MainTopic, CACert/ClientCert/ClientKey,
+RetainMessages...) with the existing config parser helpers, call MQTT_Configure +
+MQTT_Init after WiFi is up, and publish the device status / a "card missing" problem
+message on the existing problem/status topics (LWT already exists). When the flow
+does run normally, it must not double-configure (flow init stays the owner then,
+or reuse the boot config; no duplicate client).
+- Implemented in MQTTWithoutFlow.cpp: app_main only creates task_MQTTNoFlow, which
+  reads config.ini, starts the client and republishes the state on connect and every
+  5 minutes. HA discovery announces the per-number entities from the ROI names, so the
+  "Problem" binary sensors exist and turn on. /doinit answers 503 while it runs.
+- config.ini (/sdcard/config/config.ini) and the MQTT certificate files are in the
+  LittleFS settings partition in flash (merged card layout work), so MQTT also starts
+  with no card, as long as the settings partition holds a config.ini.
+
+## Firmware OTA without a card
+Upstream /ota stages the upload in /sdcard/firmware then flashes it. Add a
+direct-to-flash path as a separate endpoint for scripts, POST /ota_direct: stream
+the HTTP POST body (raw firmware.bin) straight into the inactive OTA slot with
+esp_ota_begin/esp_ota_write/esp_ota_end, verify, set boot partition, reply, reboot.
+/ota is unchanged when the card is present (zip/html update flow); without a card
+it answers 503 and points to /ota_direct. Respect basic auth
+(APPLY_BASIC_AUTH_FILTER). Reject bodies larger than the slot.
+- Usage: curl -H "Content-Type: application/octet-stream" --data-binary @firmware.bin http://<host>/ota_direct
+  (Content-Type is required so a browser page on another site cannot post it
+  without a CORS preflight; add -u user:pass with basic auth.)
+- Checks before anything is stopped: image and app descriptor magic, chip id of
+  this target, same project_name as the running firmware (?force=1 skips the
+  project name check).
+- A running flow is stopped at a safe point (between rounds) and parked; if no
+  round ends within 60 s, the flow task is suspended and the device restarts with
+  esp_restart() directly afterwards (no SD card, log or camera access). As the
+  suspended task may hold a lock that ESP_LOG (stdout) or esp_restart()'s shutdown
+  handlers then wait on forever, the RTC watchdog is armed as a hard-reset
+  backstop at that point (5 minutes for the update) and again before the restart
+  (15 s).
+- A flow task already in its final idle loop (autostart off, setup mode) is not
+  stopped and does not count as running, so a failed /ota_direct then answers
+  without a reboot. On every failure that does not reboot, the OTA LED code is
+  switched off again.
+- Follow-up: no app rollback yet (CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE off), so a
+  bad image that boots but never gets WiFi or the web server up is not undone.
+  Enabling it needs the new app to be marked valid only after WiFi and httpd are
+  up (today CheckOTAUpdate marks it at boot, before WiFi).

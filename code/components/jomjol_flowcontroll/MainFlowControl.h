@@ -78,12 +78,16 @@ bool getIsPlannedReboot(void);
 
 void InitializeFlowTask(void);
 void DeleteMainFlowTask(void);
+bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning);
+bool isMainFlowTaskActive(void);
 bool isSetupModusActive(void);
 
 int getCountFlowRounds(void);
 
 #ifdef ENABLE_MQTT
 esp_err_t MQTTCtrlFlowStart(std::string _topic);
+void MQTTStartWithoutFlow(void);  // Call only when the flow task is not started (MQTTWithoutFlow.cpp)
+bool MQTTNoFlowActive(void);      // True while MQTT is published without the flow (MQTTWithoutFlow.cpp)
 #endif // ENABLE_MQTT
 
 esp_err_t GetRawJPG(httpd_req_t *req);

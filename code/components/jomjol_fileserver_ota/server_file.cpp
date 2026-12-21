@@ -99,6 +99,10 @@ esp_err_t get_data_file_handler(httpd_req_t *req)
     httpd_resp_set_type(req, "text/plain");
 
     DIR *dir = opendir(verz_name);
+    if (!dir) { // e.g. no SD card: reply with an empty list
+        httpd_resp_sendstr_chunk(req, NULL);
+        return ESP_OK;
+    }
     while ((entry = readdir(dir)) != NULL) 
     {
         _filename = std::string(entry->d_name);
@@ -341,8 +345,8 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
     // Iterate over all files / folders and fetch their names and sizes
     while (pdir && (entry = readdir(pdir)) != NULL) {
-        // wlan.ini soll nicht angezeigt werden!
-        if (strcmp("wlan.ini", entry->d_name) == 0) {
+        // wlan.ini (and its copies) soll nicht angezeigt werden!
+        if (isWlanSecretFile(entry->d_name)) {
             continue;
         }
         if (is_root && is_sub_mount_name(entry->d_name)) {
@@ -625,9 +629,7 @@ static esp_err_t download_get_handler(httpd_req_t *req)
         return http_resp_dir_html(req, filepath, filename, readonly);
     }
 
-    std::string testwlan = toUpper(std::string(filename));
-
-    if ((stat(filepath, &file_stat) == -1) || (testwlan.compare("/WLAN.INI") == 0 )) {  // wlan.ini soll nicht angezeigt werden!
+    if ((stat(filepath, &file_stat) == -1) || isWlanSecretFile(filepath)) {  // wlan.ini (and its copies) soll nicht angezeigt werden!
 
         /* If file not present on SPIFFS check if URI
          * corresponds to one of the hardcoded paths */
@@ -707,6 +709,13 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Invalid filename: " + string(filename));
         /* Respond with 400 Bad Request */
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid filename");
+        return ESP_FAIL;
+    }
+
+    /* WiFi settings files can't be replaced through the file server (they hold the WiFi + HTTP passwords) */
+    if (isWlanSecretFile(filepath)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Not allowed to upload protected file: " + string(filename));
+        httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to upload wlan.ini");
         return ESP_FAIL;
     }
 
@@ -940,7 +949,7 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
             return ESP_FAIL;
         }
 
-        if (strcmp(filename, "wlan.ini") == 0) {
+        if (isWlanSecretFile(filepath)) {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete protected file : " + string(filename));
             httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to delete wlan.ini");
             return ESP_FAIL;
@@ -1013,7 +1022,7 @@ void delete_all_in_directory(std::string _directory)
     /* Iterate over all files / folders and fetch their names and sizes */
     while ((entry = readdir(dir)) != NULL) {
         if (!(entry->d_type == DT_DIR)){
-            if (strcmp("wlan.ini", entry->d_name) != 0){                    // auf wlan.ini soll nicht zugegriffen werden !!!
+            if (!isWlanSecretFile(entry->d_name)){                          // auf wlan.ini (und Kopien) soll nicht zugegriffen werden !!!
                 filename = _directory + "/" + std::string(entry->d_name);
                 LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Deleting file: " + filename);
                 /* Delete file */

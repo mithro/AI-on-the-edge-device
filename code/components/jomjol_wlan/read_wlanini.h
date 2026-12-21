@@ -4,6 +4,8 @@
 #define READ_WLANINI_H
 
 #include <string>
+#include <mutex>
+#include <atomic>
 
 struct wlan_config {
     std::string ssid = "";
@@ -16,11 +18,31 @@ struct wlan_config {
     std::string http_username = "";
     std::string http_password = "";
     int rssi_threshold = 0;                 // Default: 0 -> ROAMING disabled
+    bool http_keys_present = false;         // File has an (uncommented) http_username or http_password line, even if empty
 };
+
+/* Active WiFi settings. Once WiFi runs, an SD card -> flash fallback may replace them from another task:
+ * hold wlanConfigMutex for every access (or use getSSID() / getIPAddress() / getHostname() in connect_wlan.h).
+ * Don't log while holding the mutex. */
 extern struct wlan_config wlan_config;
+extern std::recursive_mutex wlanConfigMutex;
+
+/* Where the active WiFi settings came from */
+enum WlanConfigSource {
+    WLAN_CONFIG_SOURCE_NONE = 0,
+    WLAN_CONFIG_SOURCE_CARD,        // WLAN_CONFIG_FILE_CARD, imported into flash after a successful connection
+    WLAN_CONFIG_SOURCE_FLASH,       // WLAN_CONFIG_FILE (master copy)
+    WLAN_CONFIG_SOURCE_DRIVER       // Settings stored by the ESP-IDF WiFi driver (NVS)
+};
+extern std::atomic<WlanConfigSource> wlanConfigSource;
 
 
 int LoadWlanFromFile(std::string fn);
+int LoadWlanFromFile(std::string fn, struct wlan_config &cfg, bool verbose = true);
+int LoadWlanConfig(void);
+bool ImportWlanCardFile(void);
+bool WriteWlanFileSafely(const std::string &fn, const std::string &content);
+bool WlanFlashCopyAvailable(void);  // Settings partition (flash) mounted: WLAN_CONFIG_FILE really is in flash
 bool ChangeHostName(std::string fn, std::string _newhostname);
 bool ChangeRSSIThreshold(std::string fn, int _newrssithreshold);
 

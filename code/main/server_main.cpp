@@ -96,22 +96,22 @@ esp_err_t info_get_handler(httpd_req_t *req)
     else if (_task.compare("Hostname") == 0)
     {
         std::string zw;
-        zw = std::string(wlan_config.hostname);
+        zw = getHostname();
         httpd_resp_sendstr(req, zw.c_str());
         return ESP_OK;        
     }
     else if (_task.compare("IP") == 0)
     {
-        std::string *zw;
+        std::string zw;
         zw = getIPAddress();
-        httpd_resp_sendstr(req, zw->c_str());
+        httpd_resp_sendstr(req, zw.c_str());
         return ESP_OK;        
     }
     else if (_task.compare("SSID") == 0)
     {
-        std::string *zw;
+        std::string zw;
         zw = getSSID();
-        httpd_resp_sendstr(req, zw->c_str());
+        httpd_resp_sendstr(req, zw.c_str());
         return ESP_OK;        
     }
     else if (_task.compare("FlowStatus") == 0)
@@ -261,7 +261,8 @@ esp_err_t hello_main_handler(httpd_req_t *req)
         if (isSetSystemStatusFlag(SYSTEM_STATUS_PSRAM_BAD) || // Initialization failed with crritical errors!
             isSetSystemStatusFlag(SYSTEM_STATUS_CAM_BAD) ||
             isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD) ||
-            isSetSystemStatusFlag(SYSTEM_STATUS_FOLDER_CHECK_BAD)) 
+            isSetSystemStatusFlag(SYSTEM_STATUS_FOLDER_CHECK_BAD) ||
+            isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) 
         {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "We have a critical error, not serving main page!");
 
@@ -275,11 +276,28 @@ esp_err_t hello_main_handler(httpd_req_t *req)
                 }
             }
 
-            message += "<br>Please check logs with log viewer and/or <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
-            message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
-            message += "&nbsp;<button onclick=\"window.open('/ota_page.html');\">OTA Update</button>";
-            message += "&nbsp;<button onclick=\"window.open('/log.html');\">Log Viewer</button>";
-            message += "&nbsp;<button onclick=\"window.open('/info.html');\">Show System Info</button>";
+            if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING) || isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD)) {
+                if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) {
+                    message += "<br><b>SD card missing or unreadable</b> (API endpoints still work)<br>";
+                }
+                else {
+                    message += "<br><b>SD card failed the card check (a partition is missing or unreadable)</b> (API endpoints still work)<br>";
+                }
+                // /ota stages the update on the card and the log viewer reads the card: only offer what works
+                // without a usable card. Card state and the recent log lines (RAM) are in the API.
+                message += "<br>Card and partition state: <a href=\"/api/v1/storage\">/api/v1/storage</a>, "
+                           "recent log lines: <a href=\"/api/v1/log/recent\">/api/v1/log/recent</a>";
+                message += "<br>Please check <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
+                message += "<br>Firmware update without SD card: POST the firmware .bin to /ota_direct, e.g. curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin http://&lt;host&gt;/ota_direct";
+                message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
+            }
+            else {
+                message += "<br>Please check logs with log viewer and/or <a href=\"https://jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes\" target=_blank>jomjol.github.io/AI-on-the-edge-device-docs/Error-Codes</a> for more information!";
+                message += "<br><br><button onclick=\"window.location.href='/reboot';\">Reboot</button>";
+                message += "&nbsp;<button onclick=\"window.open('/ota_page.html');\">OTA Update</button>";
+                message += "&nbsp;<button onclick=\"window.open('/log.html');\">Log Viewer</button>";
+                message += "&nbsp;<button onclick=\"window.open('/info.html');\">Show System Info</button>";
+            }
             httpd_resp_send(req, message.c_str(), message.length());
             return ESP_OK;
         }
@@ -402,8 +420,8 @@ esp_err_t sysinfo_handler(httpd_req_t *req)
         "\"gitrevision\": \"" + gitrevision + "\"," +
         "\"html\": \"" + htmlversion + "\"," +
         "\"cputemp\": \"" + cputemp + "\"," +
-        "\"hostname\": \"" + *getHostname() + "\"," +
-        "\"IPv4\": \"" + *getIPAddress() + "\"," +
+        "\"hostname\": \"" + getHostname() + "\"," +
+        "\"IPv4\": \"" + getIPAddress() + "\"," +
         "\"freeHeapMem\": \"" + freeheapmem + "\"" +
         "}]";
 
@@ -505,6 +523,17 @@ esp_err_t storage_api_handler(httpd_req_t *req)
 }
 
 
+// Register a URI handler and log a failure (e.g. no free slot left: raise max_uri_handlers in start_webserver)
+static void registerMainUriHandler(httpd_handle_t server, const httpd_uri_t *uri_handler)
+{
+    esp_err_t err = httpd_register_uri_handler(server, uri_handler);
+    if (err != ESP_OK) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Failed to register URI handler ") + uri_handler->uri +
+                            ": " + esp_err_to_name(err));
+    }
+}
+
+
 void register_server_main_uri(httpd_handle_t server, const char *base_path)
 {
     register_syslog_uri(server); // GET /api/v1/log/recent (RAM log ring, works with no card)
@@ -515,7 +544,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(storage_api_handler),
         .user_ctx  = NULL
     };
-    httpd_register_uri_handler(server, &storage_api_handle);
+    registerMainUriHandler(server, &storage_api_handle);
 
     httpd_uri_t info_get_handle = {
         .uri       = "/info",  // Match all URIs of type /path/to/file
@@ -523,7 +552,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(info_get_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &info_get_handle);
+    registerMainUriHandler(server, &info_get_handle);
 
     httpd_uri_t sysinfo_handle = {
         .uri       = "/sysinfo",  // Match all URIs of type /path/to/file
@@ -531,7 +560,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(sysinfo_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &sysinfo_handle);
+    registerMainUriHandler(server, &sysinfo_handle);
 
     httpd_uri_t starttime_tmp_handle = {
         .uri       = "/starttime",  // Match all URIs of type /path/to/file
@@ -539,7 +568,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(starttime_get_handler),
         .user_ctx  = NULL    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &starttime_tmp_handle);
+    registerMainUriHandler(server, &starttime_tmp_handle);
 
     httpd_uri_t img_tmp_handle = {
         .uri       = "/img_tmp/*",  // Match all URIs of type /path/to/file
@@ -547,7 +576,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(img_tmp_virtual_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &img_tmp_handle);
+    registerMainUriHandler(server, &img_tmp_handle);
 
     httpd_uri_t main_rest_handle = {
         .uri       = "/*",  // Match all URIs of type /path/to/file
@@ -555,7 +584,7 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
         .handler = APPLY_BASIC_AUTH_FILTER(hello_main_handler),
         .user_ctx  = (void*) base_path    // Pass server data as context
     };
-    httpd_register_uri_handler(server, &main_rest_handle);
+    registerMainUriHandler(server, &main_rest_handle);
 
 }
 
@@ -571,11 +600,13 @@ httpd_handle_t start_webserver(void)
     config.server_port = 80;
     config.ctrl_port = 32768;
     config.max_open_sockets = 5; //20210921 --> previously 7   
-    // 44 handlers are registered today with ENABLE_MQTT: camera 5, main flow 20, file server 7,
-    // OTA 2, MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent, /api/v1/log/stats) and server_main 6
-    // (incl. /api/v1/storage and the "/*" catch-all). Planned next: /api/v1/log, /api/v1/image,
-    // /api/v1/images (47). 52 leaves 5 spare. Memory usage in bytes: about 6 * max_uri_handlers.
-    config.max_uri_handlers = 52;
+    // 45 handlers are registered today with ENABLE_MQTT: camera 5, main flow 20, file server 7,
+    // OTA 3 (/ota, /reboot, /ota_direct), MQTT 1, GPIO 1, syslog 2 (/api/v1/log/recent,
+    // /api/v1/log/stats) and server_main 6 (incl. /api/v1/storage and the "/*" catch-all, registered
+    // last, so it is the one dropped if the table is full; failures are logged). Planned next:
+    // /api/v1/log, /api/v1/image, /api/v1/images (48). 56 leaves 11 spare.
+    // Memory usage in bytes: about 6 * max_uri_handlers.
+    config.max_uri_handlers = 56;
     config.max_resp_headers = 8;                        
     config.backlog_conn = 5;                        
     config.lru_purge_enable = true; // this cuts old connections if new ones are needed.               

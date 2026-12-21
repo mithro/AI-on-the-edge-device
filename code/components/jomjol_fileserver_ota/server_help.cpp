@@ -40,6 +40,12 @@ esp_err_t send_file(httpd_req_t *req, std::string filename)
     struct stat file_stat;
     bool _gz_file_exists = false;
 
+    // Never serve the WiFi settings (passwords), whatever handler built the path
+    if (isWlanSecretFile(filename.c_str())) {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, get404());
+        return ESP_FAIL;
+    }
+
     ESP_LOGD(TAG, "old filename: %s", filename.c_str());
     std::string _filename_temp = std::string(filename) + ".gz";
 
@@ -215,9 +221,13 @@ static const char STORAGE_PAGE_TAIL[] =
     "</ul><p>The camera and the API still work:</p><ul>"
     "<li><a href=\"/sysinfo\">/sysinfo</a> (system information)</li>"
     "<li><a href=\"/capture\">/capture</a> (camera image, no card needed)</li>"
-    "<li><a href=\"/json\">/json</a> (last reading)</li>"
+    "<li><a href=\"/json\">/json</a> (last reading; only while the flow runs)</li>"
     "<li><a href=\"/api/v1/storage\">/api/v1/storage</a> (card and partition state)</li>"
-    "</ul><p>Prepare or replace the card on a PC with tools/sdcard, then "
+    "<li><a href=\"/api/v1/log/recent\">/api/v1/log/recent</a> (recent log lines, kept in RAM)</li>"
+    "</ul><p>Firmware update without a card: POST the firmware .bin to /ota_direct, e.g. "
+    "<code>curl -H \"Content-Type: application/octet-stream\" --data-binary @firmware.bin "
+    "http://&lt;host&gt;/ota_direct</code></p>"
+    "<p>Prepare or replace the card on a PC with tools/sdcard, then "
     "<a href=\"/reboot\">reboot</a>.</p></body></html>";
 
 esp_err_t send_storage_unavailable_page(httpd_req_t *req)

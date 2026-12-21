@@ -124,12 +124,23 @@ def parse_image_kind(spec):
 # ---------------------------------------------------------------------------------------------
 # Partition 1 contents
 
+def is_wlan_file(name):
+    """wlan.ini and its copies (wlan.ini.bak, ...), any case: they hold the WiFi and HTTP
+    passwords and never go to partition 1 (read only, so the firmware could not delete them)."""
+    return name.lower().startswith("wlan.ini")
+
+
 def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=True,
                      include_seed=True, old_card=None):
-    """Returns ([(path on P1, bytes)], [warnings]).
+    """Returns ([(path on P1, bytes)], [warnings], wlan) where wlan is the bytes of a wlan.ini
+    for partition 2 (or None).
 
     old_card: an OldCard (from --from-old-card); its seed files and models replace config_dir.
+    wlan.ini never goes to config_seed/: it is placed at the top of partition 2 (/sdcard/wlan.ini
+    on the device), where the firmware tries it, copies it into flash after a successful WiFi
+    connection and then deletes it from the card (docs-fork/wifi-in-flash.md).
     """
+    wlan = None
     files = []
     warnings = []
     html_dir = html_dir or os.path.join(sd_card_dir, "html")
@@ -172,6 +183,7 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
         files.append(("models/" + n, models[n]))
 
     if include_seed and old_card is not None:
+        wlan = old_card.wlan
         seed_bytes = 0
         for rel, data in old_card.seed:
             files.append(("config_seed/" + rel, data))
@@ -184,9 +196,15 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
         if config_dir and not os.path.isfile(os.path.join(config_dir, "config.ini")):
             raise PrepError("--config-dir %s has no config.ini" % config_dir)
         if os.path.isdir(seed_src):
+            if config_dir:
+                names = {n.lower(): n for n in os.listdir(config_dir)}
+                if "wlan.ini" in names and os.path.isfile(os.path.join(config_dir, names["wlan.ini"])):
+                    with open(os.path.join(config_dir, names["wlan.ini"]), "rb") as f:
+                        wlan = f.read()
             before = len(files)
             add_tree(seed_src, "config_seed",
-                     skip=lambda p: p.lower().endswith(".tflite"))
+                     skip=lambda p: p.lower().endswith(".tflite") or
+                     is_wlan_file(os.path.basename(p)))
             seed_bytes = sum(len(d) for _, d in files[before:])
             if seed_bytes > 400 * 1024:
                 warnings.append("config_seed is %s; the settings flash partition is 448 KiB"
@@ -195,7 +213,7 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
     demo = os.path.join(sd_card_dir, "demo")
     if include_demo and os.path.isdir(demo):
         add_tree(demo, "demo")
-    return files, warnings
+    return files, warnings, wlan
 
 
 # ---------------------------------------------------------------------------------------------
@@ -214,6 +232,7 @@ class OldCard:
     def __init__(self, source):
         self.source = source
         self.seed = []
+        self.wlan = None      # top-level wlan.ini: goes to partition 2, never to config_seed/
         self.models = {}
         self.skipped = []
 
@@ -258,7 +277,7 @@ def read_old_card(source):
                     oc.take(os.path.relpath(full, cfg).replace(os.sep, "/"), f.read())
         if "wlan.ini" in names and os.path.isfile(os.path.join(source, names["wlan.ini"])):
             with open(os.path.join(source, names["wlan.ini"]), "rb") as f:
-                oc.seed.append(("wlan.ini", f.read()))
+                oc.wlan = f.read()
         return oc.finish()
     try:
         f = open(source, "rb")
@@ -275,7 +294,7 @@ def read_old_card(source):
                 oc.take(path.lstrip("/"), vol.read_file(e))
         for e in vol.listdir(0):
             if not e.is_dir and e.name.lower() == "wlan.ini":
-                oc.seed.append(("wlan.ini", vol.read_file(e)))
+                oc.wlan = vol.read_file(e)
                 break
     return oc.finish()
 
@@ -378,12 +397,16 @@ def build_p1(sectors, first_lba, files, stamp, prepared_txt):
     return b
 
 
-def build_p2(sectors, first_lba, text_kinds, stamp):
+def build_p2(sectors, first_lba, text_kinds, stamp, wlan=None):
     cb = fatfs.choose_cluster_bytes(32, sectors, 4096, ALIGN)
     geo = FatGeometry(32, sectors, cb, ALIGN, hidden_sectors=first_lba)
     b = FatBuilder(geo, "AIOTE_LOG", _vol_id(), stamp)
     b.pad_alignment(tail_align=ALIGN)
     b.add_file("log/manifest.txt", data="".join(k.manifest_line() for k in text_kinds).encode())
+    if wlan is not None:
+        # /sdcard/wlan.ini on the device: imported into flash after a successful connection,
+        # then deleted from the card (partition 2 is writable, partition 1 is not)
+        b.add_file("wlan.ini", data=wlan)
     for k in text_kinds:
         b.mkdir(k.dir)
     for k in text_kinds:
@@ -507,8 +530,8 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
                                                    ALIGN) * 4))
     warnings = []
 
-    files, w = collect_ro_files(sd_card_dir, html_dir, config_dir, include_demo, include_seed,
-                                old_card)
+    files, w, wlan = collect_ro_files(sd_card_dir, html_dir, config_dir, include_demo,
+                                      include_seed, old_card)
     warnings += w
     prepared = ("created=%s\ntool=tools/sdcard/prepare_sdcard.py\ncard_bytes=%d\n"
                 % (time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(stamp)), card_bytes))
@@ -517,7 +540,7 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     except FatError as e:
         raise PrepError("partition 1 (%s): %s; try a bigger --ro-mib" % (fmt_size(p1_size), e))
     try:
-        b2 = build_p2(p2_size // SECTOR, p2_start // SECTOR, text_kinds, stamp)
+        b2 = build_p2(p2_size // SECTOR, p2_start // SECTOR, text_kinds, stamp, wlan)
     except FatError as e:
         raise PrepError("partition 2 (%s): %s; try a bigger --log-mib or fewer text slots"
                         % (fmt_size(p2_size), e))
@@ -946,7 +969,9 @@ def main(argv=None):
                     help="take the settings from a camera's existing (single partition) card: "
                          "an image of it, or its top folder. Copies config/config.ini, ref*.jpg, "
                          "reference.jpg, align.txt, prevalue.ini, certs/ and the top-level "
-                         "wlan.ini to config_seed/, config/*.tflite to models/; nothing else")
+                         "wlan.ini to the top of partition 2 (imported into flash by the firmware "
+                         "after a successful WiFi connection, then deleted from the card), "
+                         "config/*.tflite to models/; nothing else")
     ap.add_argument("--no-seed", action="store_true", help="no config_seed/ on partition 1")
     ap.add_argument("--no-demo", action="store_true", help="leave out demo/")
     ap.add_argument("--ro-mib", type=int, default=64, help="partition 1 size (default 64)")
@@ -984,9 +1009,10 @@ def main(argv=None):
                             "--no-seed")
         old_card = read_old_card(args.from_old_card) if args.from_old_card else None
         if old_card is not None and not args.quiet:
-            print("From the old card %s: config_seed/ gets %s; models/ gets %s"
+            print("From the old card %s: config_seed/ gets %s; models/ gets %s; wlan.ini %s"
                   % (args.from_old_card, ", ".join(r for r, _ in old_card.seed),
-                     ", ".join(sorted(old_card.models)) or "nothing"))
+                     ", ".join(sorted(old_card.models)) or "nothing",
+                     "goes to partition 2" if old_card.wlan is not None else "not found"))
             if old_card.skipped:
                 print("  not copied: %s" % ", ".join(old_card.skipped[:20]) +
                       (" and %d more" % (len(old_card.skipped) - 20)

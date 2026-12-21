@@ -16,6 +16,7 @@ std::size_t file_size(const std::string& file_name);
 void FindReplace(std::string& line, std::string& oldString, std::string& newString);
 
 bool CopyFile(string input, string output);
+bool isWlanSecretFile(const char* path);    // Path names or may resolve to wlan.ini or a copy (.tmp, .bak, ...) in any folder: hold the WiFi + HTTP passwords
 bool DeleteFile(string filename);
 bool RenameFile(string from, string to);
 bool RenameFolder(string from, string to);
@@ -79,6 +80,7 @@ enum SystemStatusFlag_t {          // One bit per error
     SYSTEM_STATUS_CAM_BAD           = 1 << 2, //  4, Critical Error
     SYSTEM_STATUS_SDCARD_CHECK_BAD  = 1 << 3, //  8, Critical Error
     SYSTEM_STATUS_FOLDER_CHECK_BAD  = 1 << 4, //  16, Critical Error
+    SYSTEM_STATUS_SDCARD_MISSING    = 1 << 5, //  32, Critical Error (SD card missing or not mountable, only WiFi + API available)
 
     // Second Byte
     SYSTEM_STATUS_CAM_FB_BAD        = 1 << (0+8), //  8, Flow still might work

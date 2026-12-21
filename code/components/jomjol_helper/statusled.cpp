@@ -15,138 +15,219 @@
 
 static const char* TAG = "STATUSLED";
 
+// Handle of the LED task, NULL while no LED task exists (also read by CCamera::LEDOnOff)
 TaskHandle_t xHandle_task_StatusLED = NULL;
-struct StatusLEDData StatusLEDData = {};
+
+// Request handling (all fields below are guarded by s_ledMux):
+// - Finite requests are queued (FIFO, a request equal to one already queued is dropped, when full
+//   the oldest is dropped) and each is shown completely (2 rounds), so a code raised while another
+//   code blinks is shown afterwards instead of being lost.
+// - An infinite request is a lasting state (latest infinite request wins). It is shown whenever no
+//   finite request is queued and is interrupted at once by any new request; it resumes after the
+//   queued finite requests. StatusLEDOff() clears the queue and the infinite request.
+#define STATUSLED_QUEUE_LEN 4
+
+static portMUX_TYPE s_ledMux = portMUX_INITIALIZER_UNLOCKED;
+static StatusLEDData s_queue[STATUSLED_QUEUE_LEN];
+static int s_queueHead = 0;
+static int s_queueCount = 0;
+static StatusLEDData s_infinite = {};
+static bool s_hasInfinite = false;
+static bool s_runningInfinite = false; // LED task currently shows the infinite request
+static bool s_abort = false;           // abort the request the LED task currently shows
+static bool s_taskAlive = false;       // LED task exists or is being created
+
+
+static bool sameRequest(const StatusLEDData &a, const StatusLEDData &b)
+{
+	return a.iSourceBlinkCnt == b.iSourceBlinkCnt && a.iCodeBlinkCnt == b.iCodeBlinkCnt &&
+		   a.iBlinkTime == b.iBlinkTime && a.bInfinite == b.bInfinite;
+}
+
+
+// Wait _ms, return early with true if the current request got aborted
+static bool ledWait(int _ms)
+{
+	TickType_t start = xTaskGetTickCount();
+	TickType_t total = _ms / portTICK_PERIOD_MS;
+
+	for (;;) {
+		taskENTER_CRITICAL(&s_ledMux);
+		bool abort = s_abort;
+		taskEXIT_CRITICAL(&s_ledMux);
+		if (abort)
+			return true;
+
+		TickType_t elapsed = xTaskGetTickCount() - start;
+		if (elapsed >= total)
+			return false;
+		ulTaskNotifyTake(pdTRUE, total - elapsed); // woken early by StatusLED() / StatusLEDOff()
+	}
+}
+
+
+// Show one request, return false if it got aborted
+static bool ledBlink(const StatusLEDData &_req, int _rounds)
+{
+	for (int i = 0; i < _rounds; ++i)
+	{
+		for (int j = 0; j < _req.iSourceBlinkCnt; ++j)
+		{
+			gpio_set_level(BLINK_GPIO, 0);
+			if (ledWait(_req.iBlinkTime)) return false;
+			gpio_set_level(BLINK_GPIO, 1);
+			if (ledWait(_req.iBlinkTime)) return false;
+		}
+
+		if (ledWait(500)) return false;	// Delay between module code and error code
+
+		for (int j = 0; j < _req.iCodeBlinkCnt; ++j)
+		{
+			gpio_set_level(BLINK_GPIO, 0);
+			if (ledWait(_req.iBlinkTime)) return false;
+			gpio_set_level(BLINK_GPIO, 1);
+			if (ledWait(_req.iBlinkTime)) return false;
+		}
+		if (ledWait(1500)) return false;	// Delay to signal new round
+	}
+	return true;
+}
 
 
 void task_StatusLED(void *pvParameter)
 {
-    //ESP_LOGD(TAG, "task_StatusLED - create");
-	while (StatusLEDData.bProcessingRequest) 
+	bool bIdleWaited = false;
+
+	gpio_pad_select_gpio(BLINK_GPIO); // Init the GPIO
+	gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT); // Set the GPIO as a push/pull output
+	gpio_set_level(BLINK_GPIO, 1);// LED off
+
+	for (;;)
 	{
-		//ESP_LOGD(TAG, "task_StatusLED - start");
-		struct StatusLEDData StatusLEDDataInt = StatusLEDData;
+		StatusLEDData req = {};
+		bool bHaveRequest = false;
+		bool bInfinite = false;
 
-		gpio_pad_select_gpio(BLINK_GPIO); // Init the GPIO
-		gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT); // Set the GPIO as a push/pull output
-		gpio_set_level(BLINK_GPIO, 1);// LED off
-
-		for (int i=0; i<2; ) // Default: repeat 2 times
-		{
-			if (!StatusLEDDataInt.bInfinite)
-				++i;
-
-			for (int j = 0; j < StatusLEDDataInt.iSourceBlinkCnt; ++j)
-			{
-				gpio_set_level(BLINK_GPIO, 0);
-				vTaskDelay(StatusLEDDataInt.iBlinkTime / portTICK_PERIOD_MS);
-				gpio_set_level(BLINK_GPIO, 1);      
-				vTaskDelay(StatusLEDDataInt.iBlinkTime / portTICK_PERIOD_MS);
-			}
-
-			vTaskDelay(500 / portTICK_PERIOD_MS);	// Delay between module code and error code
-
-			for (int j = 0; j < StatusLEDDataInt.iCodeBlinkCnt; ++j)
-			{
-				gpio_set_level(BLINK_GPIO, 0);      
-				vTaskDelay(StatusLEDDataInt.iBlinkTime / portTICK_PERIOD_MS);
-				gpio_set_level(BLINK_GPIO, 1);
-				vTaskDelay(StatusLEDDataInt.iBlinkTime / portTICK_PERIOD_MS);
-			}
-			vTaskDelay(1500 / portTICK_PERIOD_MS);	// Delay to signal new round
+		taskENTER_CRITICAL(&s_ledMux);
+		s_abort = false;
+		if (s_queueCount > 0) {
+			req = s_queue[s_queueHead];
+			s_queueHead = (s_queueHead + 1) % STATUSLED_QUEUE_LEN;
+			s_queueCount--;
+			bHaveRequest = true;
 		}
+		else if (s_hasInfinite) {
+			req = s_infinite;
+			bHaveRequest = true;
+			bInfinite = true;
+		}
+		else if (bIdleWaited) {
+			// Nothing to show for a while: delete task to save memory
+			s_taskAlive = false;
+			s_runningInfinite = false;
+			xHandle_task_StatusLED = NULL;
+			taskEXIT_CRITICAL(&s_ledMux);
+			vTaskDelete(NULL);
+			return; // not reached
+		}
+		s_runningInfinite = bInfinite;
+		taskEXIT_CRITICAL(&s_ledMux);
 
-		StatusLEDData.bProcessingRequest = false;
-		//ESP_LOGD(TAG, "task_StatusLED - done/wait");
-		vTaskDelay(10000 / portTICK_PERIOD_MS);	// Wait for an upcoming request otherwise continue and delete task to save memory
+		if (!bHaveRequest) {
+			// Wait for an upcoming request otherwise continue and delete task to save memory
+			ulTaskNotifyTake(pdTRUE, 10000 / portTICK_PERIOD_MS);
+			bIdleWaited = true;
+			continue;
+		}
+		bIdleWaited = false;
+
+		gpio_set_level(BLINK_GPIO, 1);// LED off
+		ledBlink(req, bInfinite ? 1 : 2); // Infinite: one round, then look for new requests and repeat
+		gpio_set_level(BLINK_GPIO, 1);// LED off (also after an abort)
 	}
-	//ESP_LOGD(TAG, "task_StatusLED - delete");
-	xHandle_task_StatusLED = NULL;
-    vTaskDelete(NULL); // Delete this task due to no request
 }
 
 
 void StatusLED(StatusLedSource _eSource, int _iCode, bool _bInfinite)
 {
-	//ESP_LOGD(TAG, "StatusLED - start");
+	StatusLEDData req = {};
+	req.iSourceBlinkCnt = _eSource;
+	req.iCodeBlinkCnt = _iCode;
+	req.iBlinkTime = (_eSource == AP_OR_OTA) ? 350 : 250;
+	req.bInfinite = _bInfinite;
 
-    if (_eSource == WLAN_CONN) {
-		StatusLEDData.iSourceBlinkCnt = WLAN_CONN;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 250;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
-	else if (_eSource == WLAN_INIT) {
-		StatusLEDData.iSourceBlinkCnt = WLAN_INIT;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 250;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
-	else if (_eSource == SDCARD_INIT) {
-		StatusLEDData.iSourceBlinkCnt = SDCARD_INIT;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 250;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
-	else if (_eSource == SDCARD_CHECK) {
-		StatusLEDData.iSourceBlinkCnt = SDCARD_CHECK;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 250;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
-    else if (_eSource == CAM_INIT) {
-		StatusLEDData.iSourceBlinkCnt = CAM_INIT;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 250;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
-    else if (_eSource == PSRAM_INIT) {
-		StatusLEDData.iSourceBlinkCnt = PSRAM_INIT;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 250;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
-	else if (_eSource == TIME_CHECK) {
-		StatusLEDData.iSourceBlinkCnt = TIME_CHECK;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 250;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
-	else if (_eSource == AP_OR_OTA) {
-		StatusLEDData.iSourceBlinkCnt = AP_OR_OTA;
-		StatusLEDData.iCodeBlinkCnt = _iCode;
-		StatusLEDData.iBlinkTime = 350;
-		StatusLEDData.bInfinite = _bInfinite;
-	}
+	bool bCreateTask = false;
+	TaskHandle_t xWake = NULL;
 
-	if (xHandle_task_StatusLED && !StatusLEDData.bProcessingRequest) {
-		StatusLEDData.bProcessingRequest = true;
-		BaseType_t xReturned = xTaskAbortDelay(xHandle_task_StatusLED);	// Reuse still running status LED task
-		/*if (xReturned == pdPASS)
-			ESP_LOGD(TAG, "task_StatusLED - abort waiting delay");*/
-	}
-	else if (xHandle_task_StatusLED == NULL) {
-		StatusLEDData.bProcessingRequest = true;
-		BaseType_t xReturned = xTaskCreate(&task_StatusLED, "task_StatusLED", 1280, NULL, tskIDLE_PRIORITY+1, &xHandle_task_StatusLED);
-		if(xReturned != pdPASS)
-		{
-			xHandle_task_StatusLED = NULL;
-			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "task_StatusLED failed to create");
-        	LogFile.WriteHeapInfo("task_StatusLED failed");
-		}
+	taskENTER_CRITICAL(&s_ledMux);
+	if (_bInfinite) {
+		s_infinite = req;
+		s_hasInfinite = true;
 	}
 	else {
-		ESP_LOGD(TAG, "task_StatusLED still processing, request skipped");	// Requests with high frequency could be skipped, but LED is only helpful for static states 
+		bool bQueued = false;
+		for (int i = 0; i < s_queueCount; ++i) {
+			if (sameRequest(s_queue[(s_queueHead + i) % STATUSLED_QUEUE_LEN], req)) {
+				bQueued = true; // Requests with high frequency (e.g. WiFi reconnects) are shown once
+				break;
+			}
+		}
+		if (!bQueued) {
+			if (s_queueCount == STATUSLED_QUEUE_LEN) { // full: drop the oldest
+				s_queueHead = (s_queueHead + 1) % STATUSLED_QUEUE_LEN;
+				s_queueCount--;
+			}
+			s_queue[(s_queueHead + s_queueCount) % STATUSLED_QUEUE_LEN] = req;
+			s_queueCount++;
+		}
 	}
-	//ESP_LOGD(TAG, "StatusLED - done");
+
+	if (s_runningInfinite) // a lasting state is shown: show the new request at once
+		s_abort = true;
+
+	if (!s_taskAlive) {
+		s_taskAlive = true;
+		bCreateTask = true;
+	}
+	else {
+		xWake = xHandle_task_StatusLED; // NULL while the task is being created: it reads the queue on start
+	}
+	taskEXIT_CRITICAL(&s_ledMux);
+
+	if (bCreateTask) {
+		BaseType_t xReturned = xTaskCreate(&task_StatusLED, "task_StatusLED", 1280, NULL, tskIDLE_PRIORITY+1, &xHandle_task_StatusLED);
+		if (xReturned != pdPASS)
+		{
+			taskENTER_CRITICAL(&s_ledMux);
+			xHandle_task_StatusLED = NULL;
+			s_taskAlive = false; // a later request tries again
+			taskEXIT_CRITICAL(&s_ledMux);
+			LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "task_StatusLED failed to create");
+			LogFile.WriteHeapInfo("task_StatusLED failed");
+		}
+	}
+	else if (xWake) {
+		xTaskNotifyGive(xWake);
+	}
 }
 
 
 void StatusLEDOff(void)
 {
-	if (xHandle_task_StatusLED)
-		vTaskDelete(xHandle_task_StatusLED); // Delete task for StatusLED to force stop of blinking
-	
+	TaskHandle_t xWake = NULL;
+
+	// Stop blinking: drop all requests and abort the shown one. The LED task stays alive
+	// (deleted by itself when idle), so it is never deleted while it holds the lock.
+	taskENTER_CRITICAL(&s_ledMux);
+	s_queueCount = 0;
+	s_hasInfinite = false;
+	s_abort = true;
+	xWake = xHandle_task_StatusLED;
+	taskEXIT_CRITICAL(&s_ledMux);
+
+	if (xWake)
+		xTaskNotifyGive(xWake);
+
 	gpio_pad_select_gpio(BLINK_GPIO); // Init the GPIO
 	gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT); // Set the GPIO as a push/pull output
 	gpio_set_level(BLINK_GPIO, 1);// LED off

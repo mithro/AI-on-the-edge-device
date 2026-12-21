@@ -12,6 +12,7 @@
 #include "sd_partitions.h"
 #include "settings_fs.h"
 #include "storage_paths.h"
+#include "../../include/defines.h"
 
 static const char *TAG = "SDCARD";
 
@@ -133,8 +134,12 @@ bool SDCardCheckFolderFilePresence()
     bRetval &= check_path(STORAGE_LOG_MOUNT "/log", "Folder");
     bRetval &= check_path(STORAGE_LOG_MOUNT "/firmware", "Folder");
     bRetval &= check_path(STORAGE_LOG_MOUNT "/img_tmp", "Folder");
-    /* wlan.ini: still on the card until the "WiFi config into ESP32 flash" work moves it */
-    bRetval &= check_path(STORAGE_LOG_MOUNT "/wlan.ini", "File");
+    /* wlan.ini (flash copy or card copy to be imported). Warning only: WiFi can also use the
+       settings stored by the WiFi driver (see docs-fork/wifi-in-flash.md) */
+    struct stat sb;
+    if ((!settings_fs_mounted() || (stat(WLAN_CONFIG_FILE, &sb) != 0)) && (stat(WLAN_CONFIG_FILE_CARD, &sb) != 0)) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Folder/file check: File wlan.ini not found (" WLAN_CONFIG_FILE " or " WLAN_CONFIG_FILE_CARD ")");
+    }
 
     /* Card partition 3 (images) */
     bRetval &= check_path(STORAGE_IMG_MANIFEST, "File");

@@ -1115,7 +1115,7 @@ class Helpers(unittest.TestCase):
         "html/index.html": b"old html", "img_tmp/x.jpg": b"junk",
     }
     WANT_SEED = {"config.ini", "ref0.jpg", "ref1_org.jpg", "reference.jpg", "align.txt",
-                 "prevalue.ini", "certs/ca.crt", "certs/client/key.pem", "wlan.ini"}
+                 "prevalue.ini", "certs/ca.crt", "certs/client/key.pem"}
 
     def old_card_image(self, mbr=True, upper=False):
         sectors = 64 * MIB // SECTOR
@@ -1147,7 +1147,9 @@ class Helpers(unittest.TestCase):
             self.assertEqual(seed, self.WANT_SEED)
             self.assertEqual(v.read_path("/config_seed/config.ini"),
                              self.OLD_FILES["config/config.ini"])
-            self.assertEqual(v.read_path("/config_seed/wlan.ini"), self.OLD_FILES["wlan.ini"])
+            # wlan.ini (passwords) never goes to the read-only partition 1: it is put at the top
+            # of partition 2 (/sdcard/wlan.ini), which the firmware imports and then deletes
+            self.assertEqual(card.vols[2].read_path("/wlan.ini"), self.OLD_FILES["wlan.ini"])
             self.assertEqual(v.read_path("/config_seed/certs/client/key.pem"), b"KEY")
             self.assertEqual(v.read_path("/models/dig-cont.tflite"), b"TFL3model")
             if not upper:
@@ -1192,6 +1194,25 @@ class Helpers(unittest.TestCase):
         r = self.cli("--size", "1GB", "--from-old-card", root, os.path.join(self.tmp, "z.img"),
                      "-q")
         self.assertIn("no config/config.ini", r.stderr)
+
+    def test_config_dir_wlan_goes_to_partition_2(self):
+        cfg = os.path.join(self.tmp, "cfgdir")
+        os.makedirs(cfg)
+        files = {"config.ini": b"[Digits]\n", "WLAN.INI": b'ssid = "x"\n', "wlan.ini.bak": b"old"}
+        for n, data in files.items():
+            with open(os.path.join(cfg, n), "wb") as f:
+                f.write(data)
+        out = os.path.join(self.tmp, "cfg.img")
+        r = self.cli("--size", "1GB", "--config-dir", cfg, out, "-q")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        card = read_card.Card(out)
+        try:
+            v = card.vols[1]
+            seed = {p for p, e in v.walk() if not e.is_dir and p.startswith("/config_seed/")}
+            self.assertEqual(seed, {"/config_seed/config.ini"})
+            self.assertEqual(card.vols[2].read_path("/wlan.ini"), files["WLAN.INI"])
+        finally:
+            card.close()
 
     # -- test infrastructure ------------------------------------------------------------
     def test_host_fatfs_skip_reason(self):

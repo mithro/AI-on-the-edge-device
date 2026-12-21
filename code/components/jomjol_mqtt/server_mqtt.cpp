@@ -158,7 +158,7 @@ bool sendHomeAssistantDiscoveryTopic(std::string group, std::string field,
         "\"model\": \"Meter Digitizer\","  +
         "\"manufacturer\": \"AI on the Edge Device\","  +
       "\"sw_version\": \"" + version + "\","  +
-      "\"configuration_url\": \"http://" + *getIPAddress() + "\""  +
+      "\"configuration_url\": \"http://" + getIPAddress() + "\""  +
     "}"  +
     "}";
 
@@ -292,8 +292,8 @@ bool publishStaticData(int qos) {
 
     allSendsSuccessed |= MQTTPublish(maintopic + "/" + "fwVersion", getFwVersion().c_str(), qos, retainFlag);
     allSendsSuccessed |= MQTTPublish(maintopic + "/" + "MAC", getMac(), qos, retainFlag);
-    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "IP", *getIPAddress(), qos, retainFlag);
-    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "hostname", wlan_config.hostname, qos, retainFlag);
+    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "IP", getIPAddress(), qos, retainFlag);
+    allSendsSuccessed |= MQTTPublish(maintopic + "/" + "hostname", getHostname(), qos, retainFlag);
 
     std::stringstream stream;
     stream << std::fixed << std::setprecision(1) << roundInterval; // minutes
@@ -317,6 +317,16 @@ esp_err_t scheduleSendingDiscovery_and_static_Topics(httpd_req_t *req) {
     char msg[] = "MQTT Homeassistant Discovery and Static Topics scheduled";
     httpd_resp_send(req, msg, strlen(msg));  
     return ESP_OK;
+}
+
+
+/* Fork addition (MQTTWithoutFlow.cpp): read / set the "send discovery and static topics" flag without a request */
+bool mqttServer_isDiscoveryScheduled(void) {
+    return sendingOf_DiscoveryAndStaticTopics_scheduled;
+}
+
+void mqttServer_scheduleDiscovery(void) {
+    sendingOf_DiscoveryAndStaticTopics_scheduled = true;
 }
 
 

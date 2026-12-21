@@ -1,7 +1,11 @@
 #ifdef ENABLE_MQTT
 #include "interface_mqtt.h"
 
+#include <atomic>
+
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #if DEBUG_DETAIL_ON
     #include "esp_timer.h"
 #endif
@@ -21,7 +25,9 @@ static const char *TAG = "MQTT IF";
 std::map<std::string, std::function<void()>>* connectFunktionMap = NULL;  
 std::map<std::string, std::function<bool(std::string, char*, int)>>* subscribeFunktionMap = NULL;
 
-int failedOnRound = -1;
+// Shared between the flow / no-flow MQTT tasks, httpd and the MQTT event task: atomic, so each task sees the
+// latest value (no read-modify-write is needed, plain loads and stores are enough)
+std::atomic<int> failedOnRound(-1);
 int MQTTReconnectCnt = 0;
  
 esp_mqtt_event_id_t esp_mqtt_ID = MQTT_EVENT_ANY;
@@ -29,8 +35,8 @@ esp_mqtt_event_id_t esp_mqtt_ID = MQTT_EVENT_ANY;
 
 bool mqtt_enabled = false;
 bool mqtt_configOK = false;
-bool mqtt_initialized = false;
-bool mqtt_connected = false;
+std::atomic<bool> mqtt_initialized(false);    // See failedOnRound
+std::atomic<bool> mqtt_connected(false);
 
 esp_mqtt_client_handle_t client = NULL;
 std::string uri, client_id, lwt_topic, lwt_connected, lwt_disconnected, user, password, maintopic, domoticz_in_topic;
@@ -93,6 +99,30 @@ bool MQTTPublish(std::string _key, std::string _content, int qos, bool retained_
         return false;
     }
 }
+
+/* Fork addition: MQTTPublish() skips all publishing for the rest of a flow round after a failure. Without the flow
+ * there are no rounds, so the caller resets this before each publish cycle (see MQTTWithoutFlow.cpp) */
+void MQTTresetPublishFailure() {
+    failedOnRound = -1;
+}
+
+/* Fork addition: true if a publish failed since MQTTresetPublishFailure() (later ones in the cycle returned true quietly) */
+bool MQTTpublishFailedSinceReset() {
+    return (failedOnRound != -1);
+}
+
+/* Fork addition: MQTT_Init() and MQTTdestroy_client() can be called from several tasks at once (the WiFi "got IP"
+ * hook on the event loop task, MQTTPublish() from the flow or the no-flow task, the reboot task). Serialise them so
+ * only one client gets created. Function-local static: created on first use, thread-safe in ESP-IDF (cxx_guards).
+ * Not taken on the MQTT client task: MQTT_Init() returns before locking while the client is initialised (the only
+ * case in which the client task runs our handlers), so MQTTdestroy_client() holding this while it waits for the
+ * client task to stop cannot deadlock with it. */
+static SemaphoreHandle_t mqttClientLock(void) {
+    static SemaphoreHandle_t lock = xSemaphoreCreateMutex();
+    return lock;
+}
+
+static void MQTTdestroy_client_locked(bool _disable);
 
 static esp_err_t mqtt_event_handler_cb(esp_mqtt_event_handle_t event) {
     std::string topic = "";
@@ -277,8 +307,24 @@ bool MQTT_Configure(std::string _mqttURI, std::string _clientid, std::string _us
     return true;
 }
 
-int MQTT_Init() { 
-    if (mqtt_initialized) {
+static int MQTT_Init_locked(void);
+
+int MQTT_Init() {
+    if (mqtt_initialized) {     // Fast path without the lock, see mqttClientLock()
+        return 0;
+    }
+
+    SemaphoreHandle_t lock = mqttClientLock();
+    if ((lock == NULL) || (xSemaphoreTake(lock, portMAX_DELAY) != pdTRUE)) {
+        return -1;
+    }
+    int ret = MQTT_Init_locked();
+    xSemaphoreGive(lock);
+    return ret;
+}
+
+static int MQTT_Init_locked(void) {
+    if (mqtt_initialized) {     // Started by another task while this one waited for the lock
         return 0;
     }
 
@@ -295,7 +341,7 @@ int MQTT_Init() {
     }
 
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Init");
-    MQTTdestroy_client(false);
+    MQTTdestroy_client_locked(false);
 
     esp_mqtt_client_config_t mqtt_cfg = { };
 
@@ -374,7 +420,16 @@ int MQTT_Init() {
 
 }
 
-void MQTTdestroy_client(bool _disable = false) {
+void MQTTdestroy_client(bool _disable) {
+    SemaphoreHandle_t lock = mqttClientLock();
+    if ((lock == NULL) || (xSemaphoreTake(lock, portMAX_DELAY) != pdTRUE)) {
+        return;
+    }
+    MQTTdestroy_client_locked(_disable);
+    xSemaphoreGive(lock);
+}
+
+static void MQTTdestroy_client_locked(bool _disable) {
     if (client) {
         if (mqtt_connected) {
             MQTTdestroySubscribeFunction();      
