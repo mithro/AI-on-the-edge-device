@@ -18,6 +18,7 @@ real card needs --device PATH --yes-really-erase, then typing the device name (o
 """
 
 import argparse
+import errno
 import fnmatch
 import os
 import re
@@ -27,15 +28,19 @@ import sys
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import cardfmt  # noqa: E402
 import fatfs  # noqa: E402
 from fatfs import (MIB, SECTOR, FatBuilder, FatError, FatGeometry, FatVolume,  # noqa: E402
                    ceil_div, fmt_size)
 
 ALIGN = 4 * MIB                     # partition and data-region alignment (SD allocation unit)
 P1_START = 4 * MIB
-MAX_IMAGE_SLOTS = 1000000           # NNNNNN six digits, DDD three digits
+MAX_IMAGE_SLOTS = cardfmt.MAX_SLOTS  # NNNNNN six digits, DDD three digits
 FILES_PER_DIR = 1000
-MAX_TEXT_SLOTS = 100                # slot_NN.txt two digits
+MAX_TEXT_SLOTS = 100                # slot_NN.txt two digits (the firmware takes up to 400)
+MAX_TEXT_BYTES = cardfmt.MAX_TEXT_BYTES     # the firmware's caps (manifest.cpp)
+MAX_IMAGE_BYTES = cardfmt.MAX_IMAGE_BYTES
+MIN_IMAGE_BYTES = 4096              # the firmware takes 1 KiB; a JPEG needs more
 
 PTYPE_FAT16_LBA = 0x0E
 PTYPE_FAT32_LBA = 0x0C
@@ -97,6 +102,9 @@ def parse_text_kind(spec):
         raise PrepError("text kind %s: 1..%d slots" % (name, MAX_TEXT_SLOTS))
     if size < 4096 or size % 4096:
         raise PrepError("text kind %s: slot size must be a multiple of 4 KiB" % name)
+    if size > MAX_TEXT_BYTES:
+        raise PrepError("text kind %s: slot size %s is over the firmware's limit of %s"
+                        % (name, fmt_size(size), fmt_size(MAX_TEXT_BYTES)))
     return TextKind(name, count, size)
 
 
@@ -110,6 +118,12 @@ def parse_image_kind(spec):
         raise PrepError("image kind name %r must be 1-8 chars of a-z 0-9 _ (not tmp)" % name)
     if size < SECTOR or size % SECTOR:
         raise PrepError("image kind %s: slot size must be a multiple of 512" % name)
+    if size < MIN_IMAGE_BYTES:
+        raise PrepError("image kind %s: slot size below %s is too small for a JPEG"
+                        % (name, fmt_size(MIN_IMAGE_BYTES)))
+    if size > MAX_IMAGE_BYTES:
+        raise PrepError("image kind %s: slot size %s is over the firmware's limit of %s"
+                        % (name, fmt_size(size), fmt_size(MAX_IMAGE_BYTES)))
     if m.group(3) is not None:
         pct = float(m.group(3))
         if not 0 < pct <= 100:
@@ -124,10 +138,12 @@ def parse_image_kind(spec):
 # ---------------------------------------------------------------------------------------------
 # Partition 1 contents
 
-def is_wlan_file(name):
-    """wlan.ini and its copies (wlan.ini.bak, ...), any case: they hold the WiFi and HTTP
-    passwords and never go to partition 1 (read only, so the firmware could not delete them)."""
-    return name.lower().startswith("wlan.ini")
+def is_wlan_file(path):
+    """wlan.ini and its copies (wlan.ini.bak, WLANIN~1.BAK, ...), any case, as any component of
+    the path: the firmware's own test (Helper.cpp isWlanSecretFile, mirrored in cardfmt.py).
+    They hold the WiFi and HTTP passwords and never go to partition 1: it is read only to the
+    firmware, so it could never delete them, and the firmware ignores them there anyway."""
+    return cardfmt.is_wlan_secret_path(path)
 
 
 def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=True,
@@ -198,13 +214,14 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
         if os.path.isdir(seed_src):
             if config_dir:
                 names = {n.lower(): n for n in os.listdir(config_dir)}
-                if "wlan.ini" in names and os.path.isfile(os.path.join(config_dir, names["wlan.ini"])):
-                    with open(os.path.join(config_dir, names["wlan.ini"]), "rb") as f:
+                wpath = os.path.join(config_dir, names.get("wlan.ini", "wlan.ini"))
+                if "wlan.ini" in names and os.path.isfile(wpath):
+                    with open(wpath, "rb") as f:
                         wlan = f.read()
             before = len(files)
             add_tree(seed_src, "config_seed",
                      skip=lambda p: p.lower().endswith(".tflite") or
-                     is_wlan_file(os.path.basename(p)))
+                     is_wlan_file(os.path.relpath(p, seed_src)))
             seed_bytes = sum(len(d) for _, d in files[before:])
             if seed_bytes > 400 * 1024:
                 warnings.append("config_seed is %s; the settings flash partition is 448 KiB"
@@ -213,7 +230,16 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
     demo = os.path.join(sd_card_dir, "demo")
     if include_demo and os.path.isdir(demo):
         add_tree(demo, "demo")
-    return files, warnings, wlan
+    # Last guard for every source (html, demo, models, seed): nothing that the firmware treats
+    # as a wlan.ini copy may land on the read-only partition 1.
+    kept = []
+    for path, data in files:
+        if is_wlan_file(path):
+            warnings.append("%s left out: wlan.ini copies (WiFi passwords) never go to the "
+                            "read-only partition 1" % path)
+        else:
+            kept.append((path, data))
+    return kept, warnings, wlan
 
 
 # ---------------------------------------------------------------------------------------------
@@ -241,7 +267,12 @@ class OldCard:
         parts = rel.split("/")
         name = parts[-1]
         low = name.lower()
-        if len(parts) == 1 and low in OLD_FIXED:
+        if is_wlan_file(rel):
+            # Never seeded: partition 1 is read only. Only the card's top-level wlan.ini (the
+            # one the old firmware used) goes to partition 2, see read_old_card().
+            self.skipped.append("config/" + rel + " (WiFi settings: only the top-level "
+                                "wlan.ini is taken)")
+        elif len(parts) == 1 and low in OLD_FIXED:
             self.seed.append((low, data))     # the firmware opens these by lower-case name
         elif len(parts) == 1 and fnmatch.fnmatch(low, "ref*.jpg"):
             self.seed.append((name, data))
@@ -384,6 +415,18 @@ def _dir_clusters_for(count, cb):
     return total
 
 
+def check_manifest(data, kinds, ext, where):
+    """The firmware must read back exactly these kinds (cardfmt mirrors its parser and caps)."""
+    try:
+        entries = cardfmt.parse_manifest_file(data)
+    except cardfmt.ManifestError as e:
+        raise PrepError("%s would be rejected by the firmware: %s" % (where, e))
+    got = [(e.kind, e.dir, e.slots, e.slot_bytes, e.ext) for e in entries]
+    want = [(k.name, k.dir, k.slots, k.slot_bytes, ext) for k in kinds]
+    if got != want:
+        raise PrepError("internal: %s reads back as %s, not %s" % (where, got, want))
+
+
 def build_p1(sectors, first_lba, files, stamp, prepared_txt):
     cb = fatfs.choose_cluster_bytes(16, sectors, 4096, ALIGN)
     geo = FatGeometry(16, sectors, cb, ALIGN, hidden_sectors=first_lba)
@@ -495,10 +538,15 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
         names = [k.name for k in kinds]
         if len(set(names)) != len(names):
             raise PrepError("duplicate %s kind names" % what)
-    for k in image_kinds:
-        if k.slot_bytes < 4096:
-            raise PrepError("image kind %s: slot size below 4 KiB is too small for a JPEG"
-                            % k.name)
+    for kinds, what in ((text_kinds, "--text"), (image_kinds, "--image")):
+        if len(kinds) > cardfmt.MAX_KINDS:
+            raise PrepError("at most %d %s kinds (the firmware reads no more)"
+                            % (cardfmt.MAX_KINDS, what))
+    text_names = [k.name for k in text_kinds]
+    if image_kinds and cardfmt.INDEX_KIND not in text_names:
+        raise PrepError("--text needs an '%s' kind (the image index): without it the firmware "
+                        "saves no images; add e.g. --text %s=32x1MiB"
+                        % (cardfmt.INDEX_KIND, cardfmt.INDEX_KIND))
 
     for name, val in (("--ro-mib", ro_mib), ("--log-mib", log_mib)):
         if val <= 0 or val % 4:
@@ -529,6 +577,10 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
                                           ceil_div(text_need + 8 * MIB + len(text_kinds) * ALIGN,
                                                    ALIGN) * 4))
     warnings = []
+    for want in ("message", "data"):
+        if want not in text_names:
+            warnings.append("no '%s' text kind: the firmware's %s log is not kept on the card"
+                            % (want, want))
 
     files, w, wlan = collect_ro_files(sd_card_dir, html_dir, config_dir, include_demo,
                                       include_seed, old_card)
@@ -558,11 +610,27 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     for p in parts:
         if p.builder.geo.fat_type != p.fat_type:
             raise PrepError("internal: partition %d has the wrong FAT type" % p.index)
+    for kinds, ext, where in ((text_kinds, "txt", "log/manifest.txt"),
+                              (image_kinds, "jpg", "manifest.txt")):
+        check_manifest("".join(k.manifest_line() for k in kinds).encode(), kinds, ext, where)
     return CardPlan(card_bytes, parts, text_kinds, image_kinds, warnings, _vol_id())
 
 
 # ---------------------------------------------------------------------------------------------
 # Targets
+
+def pwrite_all(fd, data, off):
+    """os.pwrite until every byte is written (a write may be short); raises OSError if a write
+    makes no progress."""
+    view = memoryview(data)
+    while len(view):
+        n = os.pwrite(fd, view, off)
+        if n <= 0:
+            raise OSError(errno.EIO, "write at offset %d made no progress (%d bytes left)"
+                          % (off, len(view)))
+        view = view[n:]
+        off += n
+
 
 class ImageTarget:
     """A new sparse image file. Zero ranges need no write: they are holes."""
@@ -583,7 +651,7 @@ class ImageTarget:
     def write(self, off, data):
         if off + len(data) > self.size:
             raise PrepError("internal: write beyond the end of the image")
-        os.pwrite(self.fd, data, off)
+        pwrite_all(self.fd, data, off)
 
     def zero(self, off, length):
         pass  # freshly truncated file: already reads as zero
@@ -612,13 +680,17 @@ class DeviceTarget:
     SYNC_EVERY = 64 * MIB
 
     def __init__(self, path, allow_large=False, allow_fixed=False, quiet=False,
-                 sys_root="/sys", mounts="/proc/mounts"):
+                 sys_root="/sys", mounts="/proc/mounts", allow_file=False):
         st = os.stat(path)
         self.path = path
         self.quiet = quiet
         self.is_block = stat.S_ISBLK(st.st_mode)
         if not self.is_block and not stat.S_ISREG(st.st_mode):
             raise PrepError("%s is neither a block device nor a regular file" % path)
+        if not self.is_block and not allow_file:
+            raise PrepError("%s is an ordinary file, not a card device: --device would overwrite "
+                            "it in place; add --force if that is really meant (to make a new "
+                            "image file, give it as IMAGE instead of --device)" % path)
         if self.is_block:
             check_device_safe(path, allow_fixed, sys_root, mounts)
         flags = os.O_RDWR | (os.O_EXCL if self.is_block else 0)
@@ -653,7 +725,7 @@ class DeviceTarget:
             self._progress()
 
     def write(self, off, data):
-        os.pwrite(self.fd, data, off)
+        pwrite_all(self.fd, data, off)
         self._wrote(len(data))
 
     def zero(self, off, length):
@@ -661,7 +733,7 @@ class DeviceTarget:
         end = off + length
         while off < end:
             n = min(self.CHUNK, end - off)
-            os.pwrite(self.fd, buf[:n] if n < self.CHUNK else buf, off)
+            pwrite_all(self.fd, buf[:n] if n < self.CHUNK else buf, off)
             off += n
             self._wrote(n)
 
@@ -956,7 +1028,9 @@ def main(argv=None):
     zg.add_argument("--no-zero-images", dest="zero_images", action="store_const", const=False,
                     help="leave old data in the image slots (default with --device; readers "
                          "use only the index length)")
-    ap.add_argument("--force", action="store_true", help="replace an existing image file")
+    ap.add_argument("--force", action="store_true",
+                    help="replace an existing image file; with --device, allow a target that "
+                         "is an ordinary file rather than a block device")
     ap.add_argument("--plan-only", action="store_true", help="print the layout, write nothing")
     ap.add_argument("--sd-card-dir", default=default_sd,
                     help="the repo's sd-card/ folder (default %(default)s)")
@@ -1029,7 +1103,7 @@ def main(argv=None):
                 os.close(fd)
             else:
                 target = DeviceTarget(args.device, args.allow_large, args.allow_fixed,
-                                      args.quiet)
+                                      args.quiet, allow_file=args.force)
                 try:
                     confirm_device(target, args.expect_size,
                                    device_identity(args.device) if target.is_block else ())

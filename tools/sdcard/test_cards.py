@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -177,14 +178,19 @@ def fw_append_text(img, part_index, path, text):
             f.write(bytes(tail_end - pos - len(data)))
 
 
-def fw_write_image(img, path, jpeg):
+def fw_write_image(img, path, jpeg, unix_time):
+    """Like PreallocImageStore::save(): the JPEG from the slot's start in whole sectors, then
+    the 20-byte trailer (AIMG, length, time, CRC-32) at the end of the last sector written
+    (one more sector when the JPEG's last sector has no room), the rest of it zero."""
     off, size = slot_extent(img, 3, path)
-    assert len(jpeg) <= size
+    nsec = (len(jpeg) + 20 + SECTOR - 1) // SECTOR
+    assert nsec * SECTOR <= size
+    buf = bytearray(nsec * SECTOR)
+    buf[:len(jpeg)] = jpeg
+    buf[-20:] = b"AIMG" + struct.pack("<IqI", len(jpeg), unix_time, zlib.crc32(jpeg))
     with open(img, "r+b") as f:
         f.seek(off)
-        f.write(jpeg)
-        pad = (-len(jpeg)) % SECTOR
-        f.write(b"\0" * pad)        # only the final sector is padded
+        f.write(buf)
 
 
 def fake_jpeg(rng, n):
@@ -492,8 +498,8 @@ class SimulatedFirmware(unittest.TestCase):
                        hdr % ("2026-12-22", "message") + "next\n")
         raw0 = fake_jpeg(rng, 200000)
         roi0 = fake_jpeg(rng, 4000)
-        fw_write_image(img, "/raw/000/000000.jpg", raw0)
-        fw_write_image(img, "/roi/000/000000.jpg", roi0)
+        fw_write_image(img, "/raw/000/000000.jpg", raw0, t0)
+        fw_write_image(img, "/roi/000/000000.jpg", roi0, t0)
         fw_append_text(img, 2, "/log/images/slot_01.txt", hdr % ("2026-12-21", "images") +
                        "%d,raw,0,%d,r.jpg\n%d,roi,0,%d,a.jpg\n" % (t0, len(raw0), t0, len(roi0)))
         self.break_chain(img, 2, "/log/message/slot_01.txt", 1)
@@ -527,12 +533,12 @@ class SimulatedFirmware(unittest.TestCase):
         a, b, c, d = (fake_jpeg(rng, n) for n in (3000, 3100, 3200, 3300))
         # Slot 03 holds an older day (2026-12-20) than slot 01 (2026-12-21): slot numbers wrap.
         # Its line for roi slot 2 has the largest unix time but is the oldest line.
-        fw_write_image(img, "/roi/000/000002.jpg", a)
+        fw_write_image(img, "/roi/000/000002.jpg", a, t + 10 ** 6)
         fw_append_text(img, 2, "/log/images/slot_03.txt", hdr % ("2026-12-20", "images") +
                        "%d,roi,2,%d,old.jpg\n" % (t + 10 ** 6, len(a)))
-        fw_write_image(img, "/roi/000/000002.jpg", b)
-        fw_write_image(img, "/roi/000/000003.jpg", c)
-        fw_write_image(img, "/roi/000/000003.jpg", d)
+        fw_write_image(img, "/roi/000/000002.jpg", b, t - 86400 * 400)
+        fw_write_image(img, "/roi/000/000003.jpg", c, t + 600)
+        fw_write_image(img, "/roi/000/000003.jpg", d, t - 86400 * 400)
         # The clock jumped back during 2026-12-21: later lines carry smaller times.
         fw_append_text(img, 2, "/log/images/slot_01.txt", hdr % ("2026-12-21", "images") +
                        "%d,roi,3,%d,c.jpg\n" % (t + 600, len(c)) +
@@ -550,6 +556,157 @@ class SimulatedFirmware(unittest.TestCase):
                 got[n.split("_", 1)[1]] = f.read()
         self.assertEqual(got, {"new.jpg": b, "d.jpg": d}, summary)
         self.assertIn("4 index lines, 2 extracted, 2 older lines", summary)
+
+    def extract_summary(self, img, name):
+        out = os.path.join(self.tmp, name)
+        card = read_card.Card(img)
+        try:
+            summary = read_card.extract(card, out)
+        finally:
+            card.close()
+        return out, summary
+
+    def test_image_rewritten_after_its_index_line(self):
+        # A power cut lost the index lines of newer images: each slot now holds an image other
+        # than the one its newest index line names. Extract must skip it, as the firmware's
+        # read() does, not cut the new image to the old length.
+        rng = random.Random(3)
+        img = self.fresh("trailer.img")
+        hdr = "# aiote slot day=%s kind=%s\n"
+        t = 1797840000
+        olds = [fake_jpeg(rng, n) for n in (3000, 9000, 5000, 7000)]
+        news = [fake_jpeg(rng, n) for n in (9000, 3000, 5000, 7000)]
+        lines = ""
+        for i, (a, b) in enumerate(zip(olds, news)):
+            path = "/roi/000/%06d.jpg" % i
+            fw_write_image(img, path, a, t)
+            lines += "%d,roi,%d,%d,old%d.jpg\n" % (t, i, len(a), i)
+            fw_write_image(img, path, b, t + 300)          # its index line was lost
+        # Slot 3: the trailer is right but the image was torn (data not what the CRC says).
+        off, _ = slot_extent(img, 3, "/roi/000/000003.jpg")
+        with open(img, "r+b") as f:
+            f.seek(off + 1000)
+            f.write(b"torn")
+        lines = lines.replace("%d,roi,3,%d" % (t, len(olds[3])),
+                              "%d,roi,3,%d" % (t + 300, len(news[3])))
+        # Slot 4: fine, for contrast.
+        good = fake_jpeg(rng, 4000)
+        fw_write_image(img, "/roi/000/000004.jpg", good, t)
+        lines += "%d,roi,4,%d,good.jpg\n" % (t, len(good))
+        fw_append_text(img, 2, "/log/images/slot_01.txt", hdr % ("2026-12-21", "images") + lines)
+        out, summary = self.extract_summary(img, "out_trailer")
+        self.assertEqual(os.listdir(os.path.join(out, "images", "roi")),
+                         ["20261221T080000Z_good.jpg"], summary)
+        self.assertIn("4 image(s) skipped", summary)
+        self.assertIn("roi slot 0 (old0.jpg, 2026-12-21T08:00:00Z): no image trailer", summary)
+        self.assertIn("roi slot 1 (old1.jpg, 2026-12-21T08:00:00Z): CRC-32 does not match",
+                      summary)
+        self.assertIn("roi slot 2 (old2.jpg, 2026-12-21T08:00:00Z): trailer time %d, index "
+                      "time %d" % (t + 300, t), summary)
+        self.assertIn("roi slot 3 (old3.jpg, 2026-12-21T08:05:00Z): CRC-32 does not match",
+                      summary)
+
+    def test_text_holes(self):
+        # Card faults leave zeroed sectors (or NUL runs) inside the text. The firmware skips
+        # them and finds the end past them; so must extract and verify --deep.
+        img = self.fresh("holes.img")
+        path = "/log/message/slot_01.txt"
+        hdr = "# aiote slot day=2026-12-21 kind=message\n"
+        lines = ["2026-12-21T08:%02d:%02d INF line %d %s" % (i // 60 % 60, i % 60, i, "y" * 40)
+                 for i in range(289)]
+        fw_append_text(img, 2, path, hdr + "".join(ln + "\n" for ln in lines))
+        off, _ = slot_extent(img, 2, path)
+        with open(img, "r+b") as f:
+            f.seek(off + 10 * SECTOR)
+            f.write(bytes(SECTOR))
+            f.seek(off + 20 * SECTOR + 7)
+            f.write(bytes(30))
+            f.seek(off)
+            raw = f.read(100 * SECTOR)
+        out, summary = self.extract_summary(img, "out_holes")
+        with open(os.path.join(out, "logs", "message", "2026-12-21.txt"), "rb") as f:
+            got = f.read()
+        self.assertEqual(got, raw.rstrip(b"\0").replace(b"\0", b""))
+        intact = [ln for ln in lines if (ln + "\n").encode() in got]
+        self.assertGreaterEqual(len(intact), 278)   # all but the lines the holes hit
+        self.assertTrue(got.endswith((lines[-1] + "\n").encode()))
+        self.assertIn("2 hole(s) skipped", summary)
+        self.assertEqual(read_card.verify_path(img, deep=True, quiet=True), [])
+        r = subprocess.run([sys.executable, os.path.join(HERE, "read_card.py"), "verify",
+                            "--deep", img], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("note: %s: 2 hole(s) of NUL bytes" % path, r.stdout)
+        self.assertEqual(r.stdout.count("hole(s)"), 1, r.stdout)   # empty slots have none
+
+    def test_text_end_like_firmware(self):
+        # An unfinished last line is not read (the firmware's end is after the last '\n'), and
+        # text beyond a zero run longer than the end search looks past is not either; verify
+        # --deep reports that text.
+        img = self.fresh("tail.img")
+        path = "/log/message/slot_02.txt"
+        hdr = "# aiote slot day=2026-12-22 kind=message\n"
+        fw_append_text(img, 2, path, hdr + "complete\nunfinish")
+        out, summary = self.extract_summary(img, "out_tail")
+        with open(os.path.join(out, "logs", "message", "2026-12-22.txt"), "rb") as f:
+            self.assertEqual(f.read(), (hdr + "complete\n").encode())
+        self.assertIn("unfinished last line of 8 bytes not extracted", summary)
+        self.assertEqual(read_card.verify_path(img, deep=True, quiet=True), [])
+        off, _ = slot_extent(img, 2, path)
+        with open(img, "r+b") as f:
+            f.seek(off + 100 * SECTOR)
+            f.write(b"stray\n")
+        probs = read_card.verify_path(img, deep=True, quiet=True)
+        self.assertEqual(len(probs), 1, probs)
+        self.assertIn("%s: non-zero data at offset %d" % (path, 100 * SECTOR), probs[0])
+
+    def test_index_lines_like_firmware(self):
+        rng = random.Random(4)
+        img = self.fresh("index.img")
+        hdr = "# aiote slot day=%s kind=%s\n"
+        t = 1797840000
+        big = fake_jpeg(rng, 16384 - 20)               # the largest a 16 KiB slot takes
+        fw_write_image(img, "/roi/000/000000.jpg", big, t)
+        a = fake_jpeg(rng, 2000)
+        fw_write_image(img, "/roi/000/000001.jpg", a, t)
+        fw_append_text(img, 2, "/log/images/slot_01.txt", hdr % ("2026-12-21", "images") +
+                       "%d,roi,0,%d,max.jpg\n" % (t, len(big)) +
+                       "%d,roi,1,%d,a.jpg\n" % (t, len(a)) +
+                       # cut short by a write failure: the firmware ignores it, so the line
+                       # before stays the newest for slot 1
+                       "%d,roi,1,%d,b.jp#TRUNC\n" % (t + 60, len(a)) +
+                       "%d,roi,2,%d,toolong.jpg\n" % (t, 16384 - 19) +
+                       " %d,roi,3,100,space.jpg\n" % t)
+        out, summary = self.extract_summary(img, "out_index")
+        got = sorted(os.listdir(os.path.join(out, "images", "roi")))
+        self.assertEqual(got, ["20261221T080000Z_a.jpg", "20261221T080000Z_max.jpg"], summary)
+        with open(os.path.join(out, "images", "roi", "20261221T080000Z_max.jpg"), "rb") as f:
+            self.assertEqual(f.read(), big)
+        self.assertIn("roi slot 2: length 16365 does not fit the slot (4..16364)", summary)
+        self.assertIn("2 index line(s) ignored", summary)
+        self.assertIn("#TRUNC", summary)
+
+    def test_verify_firmware_store_limits(self):
+        # A manifest the parser takes (no ext=, so only the 256 MiB cap) but whose kind the
+        # firmware's image store then disables (slot over 8 MiB) is reported.
+        img = self.fresh("limits.img")
+        card = read_card.Card(img)
+        try:
+            v = card.vols[3]
+            e = v.lookup("/manifest.txt")
+            off, _, _ = v.extent(e)
+            base = v.offset + off
+            text = v.read_file(e)
+        finally:
+            card.close()
+        line = [ln for ln in text.split(b"\n") if ln.startswith(b"kind=raw")][0]
+        new = line.replace(b"bytes=262144 ext=jpg", b"bytes=16777216").ljust(len(line))
+        self.assertEqual(len(new), len(line))
+        with open(img, "r+b") as f:
+            f.seek(base)
+            f.write(text.replace(line, new))
+        probs = read_card.verify_path(img, quiet=True)
+        self.assertTrue(any("kind raw: slot size 16777216; the firmware disables" in p
+                            for p in probs), probs)
 
     def test_write_and_extract(self):
         rng = random.Random(1)
@@ -579,11 +736,11 @@ class SimulatedFirmware(unittest.TestCase):
         old = fake_jpeg(rng, 16000)
         new = fake_jpeg(rng, 3001)
         raw0 = fake_jpeg(rng, 200000)
-        fw_write_image(img, "/roi/000/000000.jpg", old)
-        fw_write_image(img, "/roi/000/000000.jpg", new)
+        fw_write_image(img, "/roi/000/000000.jpg", old, t0)
+        fw_write_image(img, "/roi/000/000000.jpg", new, t0 + 1800)
         roi1 = fake_jpeg(rng, 5000)
-        fw_write_image(img, "/roi/000/000001.jpg", roi1)
-        fw_write_image(img, "/raw/000/000000.jpg", raw0)
+        fw_write_image(img, "/roi/000/000001.jpg", roi1, t0)
+        fw_write_image(img, "/raw/000/000000.jpg", raw0, t0)
         index = (hdr % ("2026-12-21", "images") +
                  "%d,roi,0,%d,20261221-080000_dig1.jpg\n" % (t0, len(old)) +
                  "%d,roi,1,%d,20261221-080000_dig2.jpg\n" % (t0, len(roi1)) +
@@ -721,6 +878,14 @@ class DeviceAndCli(unittest.TestCase):
         r = self.cli(*(args + ["-q"]))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("--yes-really-erase", r.stderr)
+        # An ordinary file given as --device is overwritten in place only with --force.
+        r = self.cli(*(args + ["--yes-really-erase", "--expect-size", str(size), "-q"]))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("is an ordinary file, not a card device", r.stderr)
+        self.assertIn("--force", r.stderr)
+        with open(dev, "rb") as f:
+            self.assertEqual(f.read(MIB), b"\xa5" * MIB)
+        args.append("--force")
         # Not on a terminal: --expect-size is required and must match.
         r = self.cli(*(args + ["--yes-really-erase", "-q"]))
         self.assertNotEqual(r.returncode, 0)
@@ -767,13 +932,37 @@ class DeviceAndCli(unittest.TestCase):
         self.assertIn("the largest --log-mib that fits with --ro-mib 64 is", r.stderr)
         r = self.cli("--size", "2GB", "--plan-only", "--log-mib", "6", "-q")
         self.assertIn("--log-mib must be a positive multiple of 4", r.stderr)
-        r = self.cli("--size", "2GB", "--plan-only", "--text", "message=64x4MiB", "-q")
+        r = self.cli("--size", "2GB", "--plan-only", "--text", "message=63x4MiB",
+                     "--text", "images=1x4MiB", "-q")
         self.assertIn("the text slots need 256 MiB", r.stderr)
         self.assertIn("use --log-mib 2", r.stderr)
         r = self.cli("--size", "1GB", "--plan-only", "--image", "roi=16KiBx100000", "-q")
         self.assertIn("the fixed image slot counts (roi x100000) need", r.stderr)
         r = self.cli("--size", "2GB", "--plan-only", "--img-free-mib", "-1", "-q")
         self.assertIn("must not be negative", r.stderr)
+
+    def test_firmware_caps(self):
+        # Layouts the firmware would reject (manifest.cpp, storage_service.cpp) are refused.
+        def err(*args):
+            r = self.cli("--size", "2GB", "--plan-only", "-q", *args)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            return r.stderr
+        self.assertIn("raw: slot size 16 MiB is over the firmware's limit of 8 MiB",
+                      err("--image", "raw=16MiB@25", "--image", "roi=16KiB@75"))
+        self.assertIn("message: slot size 512 MiB is over the firmware's limit of 256 MiB",
+                      err("--text", "message=1x512MiB", "--text", "images=1x1MiB"))
+        self.assertIn("--text needs an 'images' kind",
+                      err("--text", "message=4x1MiB", "--text", "data=4x1MiB"))
+        self.assertIn("too small for a JPEG", err("--image", "roi=2KiBx10"))
+        self.assertIn("at most 8 --text kinds",
+                      err(*sum((["--text", "k%d=1x4KiB" % i] for i in range(8)),
+                               ["--text", "images=1x4KiB"])))
+        r = self.cli("--size", "2GB", "--plan-only", "-q", "--text", "images=8x1MiB")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("no 'message' text kind", r.stderr)
+        self.assertIn("no 'data' text kind", r.stderr)
+        r = self.cli("--size", "2GB", "--plan-only", "-q", "--image", "raw=8MiBx10")
+        self.assertEqual(r.returncode, 0, r.stderr)
 
     def test_guard_rails(self):
         img = os.path.join(self.tmp, "a.img")
@@ -1075,7 +1264,7 @@ class Helpers(unittest.TestCase):
             if req == prep.BLKRRPART:
                 raise OSError(16, "Device or resource busy")
 
-        t = prep.DeviceTarget(dev, quiet=True)
+        t = prep.DeviceTarget(dev, quiet=True, allow_file=True)
         t.is_block = True
         t.ioctl = ioctl
         t.warn = warnings.append
@@ -1093,7 +1282,7 @@ class Helpers(unittest.TestCase):
             if req == prep.BLKFLSBUF:
                 raise OSError(25, "Inappropriate ioctl")
 
-        t = prep.DeviceTarget(dev, quiet=True)
+        t = prep.DeviceTarget(dev, quiet=True, allow_file=True)
         t.is_block = True
         t.ioctl = no_flush
         t.warn = warnings.append
@@ -1213,6 +1402,79 @@ class Helpers(unittest.TestCase):
             self.assertEqual(card.vols[2].read_path("/wlan.ini"), files["WLAN.INI"])
         finally:
             card.close()
+
+    def test_wlan_never_on_partition_1(self):
+        # Copies of wlan.ini anywhere in an old card's config/ (certs/ included), in a config
+        # folder or among the web pages stay off the read-only partition 1: the firmware could
+        # never delete them there. Only the old card's top-level wlan.ini (the one the old
+        # firmware used) goes to partition 2, where the firmware imports it into flash and
+        # deletes it.
+        root = os.path.join(self.tmp, "oldwlan")
+        files = dict(self.OLD_FILES)
+        files.update({"config/certs/wlan.ini": b"WLAN-SECRET-1",
+                      "config/WLAN.INI": b"WLAN-SECRET-2",
+                      "config/wlanin~1.bak": b"WLAN-SECRET-3",
+                      "config/ wlan.ini.old": b"WLAN-SECRET-4"})
+        for rel, data in files.items():
+            p = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "wb") as f:
+                f.write(data)
+        html = os.path.join(self.tmp, "html")
+        os.makedirs(os.path.join(html, "sub"))
+        for n in ("index.html", "sub/Wlan.ini.bak"):
+            with open(os.path.join(html, n), "wb") as f:
+                f.write(b"WLAN-SECRET-5" if "lan" in n else b"<html>")
+        out = os.path.join(self.tmp, "wl.img")
+        r = self.cli("--size", "1GB", "--from-old-card", root, "--html-dir", html, out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("config/certs/wlan.ini (WiFi settings", r.stdout)
+        self.assertIn("html/sub/Wlan.ini.bak left out", r.stderr)
+        card = read_card.Card(out)
+        try:
+            v1 = card.vols[1]
+            for path, e in v1.walk():
+                if not e.is_dir:
+                    self.assertFalse(b"WLAN-SECRET" in v1.read_file(e), path)
+                    self.assertFalse(prep.is_wlan_file(path), path)
+            self.assertEqual(card.vols[2].read_path("/wlan.ini"), self.OLD_FILES["wlan.ini"])
+            self.assertEqual(v1.read_path("/html/index.html"), b"<html>")
+        finally:
+            card.close()
+
+    def test_wlan_secret_names(self):
+        # Helper.cpp isWlanSecretFile(): every path component, any case, copies, short names.
+        for path in ("wlan.ini", "WLAN.INI", "config/Wlan.Ini.bak", "a/wlan.ini/b",
+                     " wlan.ini", "WLANIN~1.TMP", "x\\wlan.ini", "wlan.ini.",
+                     "certs/wla~2"):
+            self.assertTrue(prep.is_wlan_file(path), path)
+        for path in ("wlan.in", "mywlan.ini", "config/config.ini", "wla.ini", "x/wl~1",
+                     "wlan_ini", ""):
+            self.assertFalse(prep.is_wlan_file(path), path)
+
+    def test_pwrite_all(self):
+        path = os.path.join(self.tmp, "pw")
+        with open(path, "wb") as f:
+            f.truncate(64)
+        fd = os.open(path, os.O_RDWR)
+        real = os.pwrite
+        calls = []
+
+        def short(fd_, data, off):
+            calls.append(len(data))
+            return real(fd_, bytes(data[:3]), off)      # at most 3 bytes per call
+        try:
+            prep.os.pwrite = short
+            prep.pwrite_all(fd, b"0123456789", 5)
+            self.assertEqual(calls, [10, 7, 4, 1])
+            prep.os.pwrite = lambda fd_, data, off: 0
+            with self.assertRaisesRegex(OSError, "made no progress"):
+                prep.pwrite_all(fd, b"x", 0)
+        finally:
+            prep.os.pwrite = real
+            os.close(fd)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read()[:16], bytes(5) + b"0123456789" + bytes(1))
 
     # -- test infrastructure ------------------------------------------------------------
     def test_host_fatfs_skip_reason(self):
