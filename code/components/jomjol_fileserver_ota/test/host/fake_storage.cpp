@@ -33,6 +33,10 @@ bool SdExtentResolver::resolve(const std::string &, Extent &)
 {
     return false;
 }
+ExtentResolver::Status SdExtentResolver::resolve_status(const std::string &, Extent &)
+{
+    return RESOLVE_ERROR;
+}
 SdExtentResolver *sd_extent_resolver(void)
 {
     static SdExtentResolver r;
