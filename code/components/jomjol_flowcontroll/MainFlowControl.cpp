@@ -827,19 +827,27 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
             return ESP_OK;
         }
 
-        std::string *status = flowctrl.getActStatus();
+        const std::string status = flowctrl.getActStatus(); // one copy for the whole reply
         std::string query = std::string(_query);
         //    ESP_LOGD(TAG, "Query: %s, query.c_str());
+        const bool full = (query.find("full") != std::string::npos);
+        // First round not completed yet
+        const bool firstRoundRunning = (countRounds <= 1) && !ClassFlowControll::isIdleStatus(status);
+        // Every round so far ended without a camera image (FLOW_STATUS_NO_CAMERA_IMAGE): no values to show yet
+        const bool noImageYet = !firstRoundRunning && !flowctrl.hadRoundWithImage();
 
-        if (query.find("full") != std::string::npos)
+        if (full)
         {
             std::string txt;
             txt = "<body style=\"font-family: arial\">";
 
-            if ((countRounds <= 1) && (!flowctrl.isFlowIdle()))
+            if (firstRoundRunning)
             {
-                // First round not completed yet
-                txt += "<h3>Please wait for the first round to complete!</h3><h3>Current state: " + *status + "</h3>\n";
+                txt += "<h3>Please wait for the first round to complete!</h3><h3>Current state: " + status + "</h3>\n";
+            }
+            else if (noImageYet)
+            {
+                txt += "<h3>No camera image yet</h3><h3>Current state: " + status + "</h3>\n";
             }
             else
             {
@@ -849,21 +857,23 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
             httpd_resp_sendstr_chunk(req, txt.c_str());
         }
 
-        zw = flowctrl.getReadout(_rawValue, _noerror, 0);
-
-        if (zw.length() > 0)
+        if (!(full && noImageYet)) // the full page has no empty values to show then
         {
-            httpd_resp_sendstr_chunk(req, zw.c_str());
+            zw = flowctrl.getReadout(_rawValue, _noerror, 0);
+
+            if (zw.length() > 0)
+            {
+                httpd_resp_sendstr_chunk(req, zw.c_str());
+            }
         }
 
-        if (query.find("full") != std::string::npos)
+        if (full)
         {
             std::string txt, zw;
 
-            if ((countRounds <= 1) && (!flowctrl.isFlowIdle()))
+            if (firstRoundRunning || noImageYet)
             {
-                // First round not completed yet
-                // Nothing to do
+                // No round with an image yet: no ROIs to show
             }
             else
             {
@@ -945,11 +955,11 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
                  * Only show it after the image got taken */
                 txt = "<hr><h3>Full Image (current round)</h3>\n";
 
-                if ((*status == std::string("Initialization")) ||
-                    (*status == std::string("Initialization (delayed)")) ||
-                    (*status == std::string("Take Image")))
+                if ((status == std::string("Initialization")) ||
+                    (status == std::string("Initialization (delayed)")) ||
+                    (status == std::string("Take Image")))
                 {
-                    txt += "<p>Current state: " + *status + "</p>\n";
+                    txt += "<p>Current state: " + status + "</p>\n";
                 }
                 else
                 {
@@ -1136,7 +1146,7 @@ esp_err_t handler_editflow(httpd_req_t *req)
         }
         else
         {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("Taking image for Alignment Mark not possible while device") + " is busy with a round (Current State: '" + *flowctrl.getActStatus() + "')!");
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("Taking image for Alignment Mark not possible while device") + " is busy with a round (Current State: '" + flowctrl.getActStatus() + "')!");
             zw = "Device Busy";
         }
 
@@ -1145,9 +1155,9 @@ esp_err_t handler_editflow(httpd_req_t *req)
     }
 
     // wird beim Erstellen eines neuen Referenzbildes aufgerufen
-    std::string *sys_status = flowctrl.getActStatus();
+    const std::string sys_status = flowctrl.getActStatus(); // a copy (the flow task changes it)
 
-    if ((sys_status->c_str() != std::string("Take Image")) && (sys_status->c_str() != std::string("Aligning")))
+    if ((sys_status != std::string("Take Image")) && (sys_status != std::string("Aligning")))
     {
         if ((_task.compare("test_take") == 0) || (_task.compare("cam_settings") == 0))
         {
@@ -1166,7 +1176,8 @@ esp_err_t handler_editflow(httpd_req_t *req)
                 std::string _waitb = std::string(_valuechar);
                 if (isStringNumeric(_waitb))
                 {
-                    CFstatus.WaitBeforePicture = std::stoi(_valuechar);
+                    // Capped at 10 s here (one ERROR; the flash wait holds the camera lock); 0 stays 0
+                    CFstatus.WaitBeforePicture = WaitBeforePictureFromText(_waitb, 0, "setup page");
                 }
             }
 
@@ -1652,10 +1663,8 @@ esp_err_t handler_statusflow(httpd_req_t *req)
         ESP_LOGD(TAG, "handler_statusflow: %s", req->uri);
 #endif
 
-        string *zw = flowctrl.getActStatusWithTime();
-        resp_str = zw->c_str();
-
-        httpd_resp_send(req, resp_str, HTTPD_RESP_USE_STRLEN);
+        const std::string zw = flowctrl.getActStatusWithTime(); // a copy (the flow task changes it)
+        httpd_resp_send(req, zw.c_str(), HTTPD_RESP_USE_STRLEN);
     }
     else
     {

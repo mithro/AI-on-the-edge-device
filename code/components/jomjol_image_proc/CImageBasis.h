@@ -43,6 +43,8 @@ class CImageBasis
         int channels;
         int width, height, bpp; 
 
+        // Advisory only (as in stock): nothing sets islocked to true, so RGBImageLock() neither locks nor waits; it
+        // returns rgb_image (NULL only without a buffer). RGBImageRelease() clears islocked.
         uint8_t * RGBImageLock(int _waitmaxsec = 60);
         void RGBImageRelease();
         uint8_t * RGBImageGet();

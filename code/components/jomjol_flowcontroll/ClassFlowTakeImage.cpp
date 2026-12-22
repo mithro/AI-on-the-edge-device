@@ -24,6 +24,26 @@
 
 static const char *TAG = "TAKEIMAGE";
 
+int WaitBeforePictureFromText(const std::string &text, int zeroValue, const char *source)
+{
+    // As std::stoi() did ("2.5" gives 2), but strtol() saturates where std::stoi() would throw (no C++ exceptions
+    // here: an abort)
+    const long seconds = strtol(text.c_str(), NULL, 10);
+    if (seconds == 0)
+    {
+        return zeroValue;
+    }
+    const int stored = waitBeforePictureClampS(seconds);
+    if (stored != seconds)
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(source) + ": WaitBeforeTakingPicture = " + text +
+                                                    " s is outside 0 .. " + std::to_string(WAIT_BEFORE_PICTURE_MAX_S) +
+                                                    " s (the flash wait holds the camera lock), using " +
+                                                    std::to_string(stored) + " s");
+    }
+    return stored;
+}
+
 void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
 {
     if (rawImage == NULL)
@@ -70,7 +90,8 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
     {
         // rawImage is the alignment's ImageBasis (served as /img_tmp/alg.jpg): after a skipped round it would still
         // hold the last round's aligned (possibly flipped) image under the unflipped size set above, so it is blanked
-        // (as stock did before every capture). A round with a picture overwrites all of it (no blanking needed).
+        // (stock blanked it before every capture). A round with a picture overwrites all of it (no blanking needed),
+        // so during a capture /img_tmp/alg.jpg still shows the previous round's image; black only after a skipped one.
         // Only a buffer that holds the size (no buffer: nothing to blank)
         if ((rawImage->rgb_image != NULL) &&
             ((int64_t)rawImage->width * rawImage->height * rawImage->channels <= (int64_t)rawImage->getMemsize()))
@@ -119,6 +140,8 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
     }
 
     // Defaults when the line is missing (also on a config reload that removed it)
+    // Demo mode only with a Demo line that enables it and demo files that could be read (useDemoMode() sets it)
+    CCstatus.DemoMode = false;
     int cameraPowerDownIdle = CAMERA_IDLE_DEFAULT;
     int camXclkMHz = CAMERA_XCLK_MHZ_DEFAULT;
 
@@ -152,15 +175,8 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
         {
             if (isStringNumeric(splitted[1]))
             {
-                int _WaitBeforePicture = std::stoi(splitted[1]);
-                if (_WaitBeforePicture != 0)
-                {
-                    CCstatus.WaitBeforePicture = _WaitBeforePicture;
-                }
-                else
-                {
-                    CCstatus.WaitBeforePicture = 2;
-                }
+                // 0: 2 s (as stock); capped at 10 s here, once (one ERROR), so the capture's own cap stays quiet
+                CCstatus.WaitBeforePicture = WaitBeforePictureFromText(splitted[1], 2, "config.ini [TakeImage]");
             }
         }
 
@@ -577,8 +593,10 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
 
         else if ((toUpper(splitted[0]) == "DEMO") && (splitted.size() > 1))
         {
-            CCstatus.DemoMode = alphanumericToBoolean(splitted[1]);
-            if (CCstatus.DemoMode == true)
+            // DemoMode is only set by useDemoMode() when the demo files were read (list not empty, buffer there):
+            // demo mode that could not start runs with the camera instead of reading from an empty list
+            CCstatus.DemoMode = false;
+            if (alphanumericToBoolean(splitted[1]))
             {
                 Camera.useDemoMode();
             }
@@ -623,7 +641,8 @@ bool ClassFlowTakeImage::doFlow(string zwtime)
 {
     psram_init_shared_memory_for_take_image_step();
 
-    int flash_duration = (int)(CCstatus.WaitBeforePicture * 1000);
+    // Seconds to ms without int overflow, capped (WaitBeforeTakingPicture is capped where it is read already)
+    int flash_duration = waitBeforePictureMs(CCstatus.WaitBeforePicture);
 
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("ClassFlowTakeImage::doFlow - Before takePictureWithFlash");
@@ -668,7 +687,7 @@ bool ClassFlowTakeImage::doFlow(string zwtime)
 
 esp_err_t ClassFlowTakeImage::SendRawJPG(httpd_req_t *req)
 {
-    int flash_duration = (int)(CCstatus.WaitBeforePicture * 1000);
+    int flash_duration = waitBeforePictureMs(CCstatus.WaitBeforePicture); // as doFlow()
     time(&TimeImageTaken);
     localtime(&TimeImageTaken);
 

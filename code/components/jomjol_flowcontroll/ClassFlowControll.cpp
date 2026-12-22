@@ -211,6 +211,19 @@ bool ClassFlowControll::StartMQTTService()
     } 
     return false;
 }
+
+void ClassFlowControll::publishNoCameraImageError(void)
+{
+    // The round ended before the MQTT step, which publishes each number's error text (ClassFlowMQTT::doFlow()): the
+    // same topics get "No camera image (round skipped)" instead (as MQTTWithoutFlow does), and the next round with
+    // an image publishes the post-processing's text over it ("no error" or the reading's error)
+    for (int i = 0; i < FlowControll.size(); ++i) {
+        if (FlowControll[i]->name().compare("ClassFlowMQTT") == 0) {
+            ((ClassFlowMQTT*) (FlowControll[i]))->PublishRoundError(FLOW_STATUS_NO_CAMERA_IMAGE);
+            return;
+        }
+    }
+}
 #endif //ENABLE_MQTT
 
 void ClassFlowControll::SetInitialParameter(void)
@@ -223,8 +236,7 @@ void ClassFlowControll::SetInitialParameter(void)
     flowpostprocessing = NULL;
     disabled = false;
     aktRunNr = 0;
-    aktstatus = "Flow task not yet created";
-    aktstatusWithTime = aktstatus;
+    setStatus("Flow task not yet created", "Flow task not yet created");
 }
 
 bool ClassFlowControll::getIsAutoStart(void)
@@ -321,8 +333,7 @@ ClassFlow* ClassFlowControll::CreateClassFlow(std::string _type)
 
 void ClassFlowControll::InitFlow(std::string config)
 {
-    aktstatus = "Initialization";
-    aktstatusWithTime = aktstatus;
+    setStatus("Initialization", "Initialization");
 
     //#ifdef ENABLE_MQTT
         //MQTTPublish(mqttServer_getMainTopic() + "/" + "status", "Initialization", 1, false); // Right now, not possible -> MQTT Service is going to be started later
@@ -376,25 +387,38 @@ void ClassFlowControll::InitFlow(std::string config)
     }
 }
 
-std::string* ClassFlowControll::getActStatusWithTime()
+void ClassFlowControll::setStatus(const std::string &status, const std::string &statusWithTime)
 {
-    return &aktstatusWithTime;
+    std::lock_guard<std::mutex> lock(statusMutex);
+    aktstatus = status;
+    aktstatusWithTime = statusWithTime;
 }
 
-std::string* ClassFlowControll::getActStatus()
+std::string ClassFlowControll::getActStatusWithTime()
 {
-    return &aktstatus;
+    std::lock_guard<std::mutex> lock(statusMutex);
+    return aktstatusWithTime;
+}
+
+std::string ClassFlowControll::getActStatus()
+{
+    std::lock_guard<std::mutex> lock(statusMutex);
+    return aktstatus;
 }
 
 void ClassFlowControll::setActStatus(std::string _aktstatus)
 {
-    aktstatus = _aktstatus;
-    aktstatusWithTime = aktstatus;
+    setStatus(_aktstatus, _aktstatus);
+}
+
+bool ClassFlowControll::isIdleStatus(const std::string &status)
+{
+    return (status == FLOW_STATUS_FINISHED) || (status == FLOW_STATUS_NO_CAMERA_IMAGE);
 }
 
 bool ClassFlowControll::isFlowIdle(void)
 {
-    return (aktstatus == FLOW_STATUS_FINISHED) || (aktstatus == FLOW_STATUS_NO_CAMERA_IMAGE);
+    return isIdleStatus(getActStatus());
 }
 
 void ClassFlowControll::doFlowTakeImageOnly(string time)
@@ -404,10 +428,10 @@ void ClassFlowControll::doFlowTakeImageOnly(string time)
     for (int i = 0; i < FlowControll.size(); ++i) {
         if (FlowControll[i]->name() == "ClassFlowTakeImage") {
             zw_time = getCurrentTimeString("%H:%M:%S");
-            aktstatus = TranslateAktstatus(FlowControll[i]->name());
-            aktstatusWithTime = aktstatus + " (" + zw_time + ")";
+            const std::string status = TranslateAktstatus(FlowControll[i]->name());
+            setStatus(status, status + " (" + zw_time + ")");
             #ifdef ENABLE_MQTT
-                MQTTPublish(mqttServer_getMainTopic() + "/" + "status", aktstatus, 1, false);
+                MQTTPublish(mqttServer_getMainTopic() + "/" + "status", status, 1, false);
             #endif //ENABLE_MQTT
 
             FlowControll[i]->doFlow(time);
@@ -437,11 +461,11 @@ bool ClassFlowControll::doFlow(string time)
 
     for (int i = 0; i < FlowControll.size(); ++i) {
         zw_time = getCurrentTimeString("%H:%M:%S");
-        aktstatus = TranslateAktstatus(FlowControll[i]->name());
-        aktstatusWithTime = aktstatus + " (" + zw_time + ")";
-        LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Status: " + aktstatusWithTime);
+        const std::string status = TranslateAktstatus(FlowControll[i]->name());
+        setStatus(status, status + " (" + zw_time + ")");
+        LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Status: " + status + " (" + zw_time + ")");
         #ifdef ENABLE_MQTT
-            MQTTPublish(mqttServer_getMainTopic() + "/" + "status", aktstatus, qos, false);
+            MQTTPublish(mqttServer_getMainTopic() + "/" + "status", status, qos, false);
         #endif //ENABLE_MQTT
 
         #ifdef DEBUG_DETAIL_ON
@@ -494,11 +518,16 @@ bool ClassFlowControll::doFlow(string time)
     zw_time = getCurrentTimeString("%H:%M:%S");
     // Round ended: "Flow finished", or after a skipped round (no camera image) a status that says so (also on MQTT),
     // so a lasting "no picture" state is visible without the log; both count as idle (isFlowIdle())
-    aktstatus = captureSkipped ? FLOW_STATUS_NO_CAMERA_IMAGE : FLOW_STATUS_FINISHED;
-    aktstatusWithTime = aktstatus + " (" + zw_time + ")";
-    //LogFile.WriteToFile(ESP_LOG_INFO, TAG, aktstatusWithTime);
+    if (!captureSkipped) {
+        roundWithImageDone.store(true); // before the status: /value?full sees "Flow finished" only with this set
+    }
+    const std::string status = captureSkipped ? FLOW_STATUS_NO_CAMERA_IMAGE : FLOW_STATUS_FINISHED;
+    setStatus(status, status + " (" + zw_time + ")");
     #ifdef ENABLE_MQTT
-        MQTTPublish(mqttServer_getMainTopic() + "/" + "status", aktstatus, qos, false);
+        MQTTPublish(mqttServer_getMainTopic() + "/" + "status", status, qos, false);
+        if (captureSkipped) {
+            publishNoCameraImageError(); // the error topics (Home Assistant "Problem" sensors), every skipped round
+        }
     #endif //ENABLE_MQTT
 
     return result;
@@ -771,7 +800,8 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
     }
     else if (_fn == "alg_roi.jpg") {
         #ifdef ALGROI_LOAD_FROM_MEM_AS_JPG      // no CImageBasis needed to create alg_roi.jpg (ca. 790kB less RAM)
-            if (aktstatus.find("Initialization (delayed)") != -1) {
+            const std::string status = getActStatus(); // a copy: the flow task changes it meanwhile
+            if (status.find("Initialization (delayed)") != -1) {
                 std::string filename = STORAGE_HTML_DIR "/Flowstate_initialization_delayed.jpg";
                 result = send_file(req, filename);
                 /*    
@@ -802,7 +832,7 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
                 free(fileBuffer);
                 */
             }
-            else if (aktstatus.find("Initialization") != -1) {
+            else if (status.find("Initialization") != -1) {
                 std::string filename = STORAGE_HTML_DIR "/Flowstate_initialization.jpg";
                 result = send_file(req, filename);
                 /*
@@ -833,7 +863,7 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
                 free(fileBuffer);
                 */
             }
-            else if (aktstatus.find("Take Image") != -1) {
+            else if (status.find("Take Image") != -1) {
                 if (flowalignment && flowalignment->AlgROI) {
                     std::string filename = STORAGE_HTML_DIR "/Flowstate_take_image.jpg";
                     result = send_file(req, filename);

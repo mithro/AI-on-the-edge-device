@@ -9,6 +9,13 @@
 
 #include <string>
 
+// WaitBeforeTakingPicture (seconds) as stored (CCstatus / CFstatus): text parsed without exceptions (a number
+// too large for a long saturates instead of throwing), then limited to 0 .. WAIT_BEFORE_PICTURE_MAX_S (10 s: the flash
+// wait holds the camera lock) with one ERROR naming the setting, the value and the cap (source: where it came from).
+// zeroValue: what 0 stands for (config.ini: 2 s, as stock; setup page: 0). Only call with text isStringNumeric()
+// accepted.
+int WaitBeforePictureFromText(const std::string &text, int zeroValue, const char *source);
+
 class ClassFlowTakeImage : public ClassFlowImage
 {
 protected:

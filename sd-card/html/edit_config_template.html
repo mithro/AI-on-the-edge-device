@@ -299,8 +299,8 @@
                 <class id="TakeImage_WaitBeforeTakingPicture_text" style="color:black;">Wait Before Taking Picture</class>
             </td>
             <td>
-                <input required type="number" id="TakeImage_WaitBeforeTakingPicture_value1" size="13" min="0" step="any" onchange="cameraParameterChanged()"
-                    oninput="(!validity.rangeUnderflow||(value=0));">Seconds
+                <input required type="number" id="TakeImage_WaitBeforeTakingPicture_value1" size="13" min="0" max="10" step="any" onchange="cameraParameterChanged()"
+                    oninput="(!validity.rangeUnderflow||(value=0)) && (!validity.rangeOverflow||(value=10));">Seconds
             </td>
             <td>$TOOLTIP_TakeImage_WaitBeforeTakingPicture</td>
         </tr>

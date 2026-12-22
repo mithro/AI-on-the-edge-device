@@ -251,6 +251,23 @@ bool ClassFlowMQTT::Start(float AutoInterval)
 }
 
 
+void ClassFlowMQTT::PublishRoundError(const std::string &text)
+{
+    if (!flowpostprocessing || !getMQTTisConnected())
+    {
+        return;
+    }
+    const int qos = 1;
+    std::vector<NumberPost*>* NUMBERS = flowpostprocessing->GetNumbers();
+    for (int i = 0; i < (*NUMBERS).size(); ++i)
+    {
+        const std::string &number = (*NUMBERS)[i]->name;
+        const std::string topic = (number == "default") ? (maintopic + "/error") : (maintopic + "/" + number + "/error");
+        MQTTPublish(topic, text, qos, SetRetainFlag);
+    }
+    roundErrorPublished = true;
+}
+
 bool ClassFlowMQTT::doFlow(string zwtime)
 {
     bool success;
@@ -305,6 +322,8 @@ bool ClassFlowMQTT::doFlow(string zwtime)
                 success |= MQTTPublish(namenumber + "value", result, qos, SetRetainFlag);
             if (resulterror.length() > 0)  
                 success |= MQTTPublish(namenumber + "error", resulterror, qos, SetRetainFlag);
+            else if (roundErrorPublished) // clear "No camera image" (PublishRoundError()) even without a text
+                success |= MQTTPublish(namenumber + "error", "no error", qos, SetRetainFlag);
 
             if (resultrate.length() > 0) {
                 success |= MQTTPublish(namenumber + "rate", resultrate, qos, SetRetainFlag);
@@ -333,6 +352,7 @@ bool ClassFlowMQTT::doFlow(string zwtime)
             std::string json = flowpostprocessing->getJsonFromNumber(i, "\n");
             success |= MQTTPublish(namenumber + "json", json, qos, SetRetainFlag);
         }
+        roundErrorPublished = false; // the error topics carry this round's text now
     }
     
     /* Disabled because this is no longer a use case */

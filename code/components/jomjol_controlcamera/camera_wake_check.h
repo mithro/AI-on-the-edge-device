@@ -46,6 +46,23 @@ int cameraXclkMhzInForce(int overrideMhz, bool fallback, int configured);
 // CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS) wins
 int cameraWakeSettleMs(int xclkMhz, int overrideMs);
 
+// Longest flash LED wait before a grab (ms): CaptureToHTTP() (/capture_with_flashlight `delay`), CaptureToFile()
+// (/save `delay`) and CaptureToBasisImage() (flow: WaitBeforeTakingPicture x 1000) wait it with the camera lock held,
+// so a larger value would hold up the flow round and every other camera user (stream, settings, /capture) for that
+// long. WaitBeforeTakingPicture (seconds) is capped once where it is read (config.ini, setup page: one ERROR);
+// CCamera::ClampCaptureDelay() caps every capture's delay again as a quiet safety net.
+#define CAPTURE_FLASH_DELAY_MAX_MS 10000
+#define WAIT_BEFORE_PICTURE_MAX_S (CAPTURE_FLASH_DELAY_MAX_MS / 1000)
+
+// Capture delay (ms) capped at CAPTURE_FLASH_DELAY_MAX_MS; smaller values (also <= 0: no flash wait) unchanged
+int captureFlashDelayClampMs(int delayMs);
+// WaitBeforeTakingPicture (s) as stored: limited to 0 .. WAIT_BEFORE_PICTURE_MAX_S (a negative value waits no more
+// than 0, i.e. no flash wait, as before)
+int waitBeforePictureClampS(long seconds);
+// WaitBeforeTakingPicture (s) to the flow's flash wait in ms, without int overflow for any value: clamped first
+// (waitBeforePictureClampS()), then x 1000
+int waitBeforePictureMs(long seconds);
+
 // OV2640 register map used by the light wake check (esp32-camera sensors/ov2640.c ov2640_detect(),
 // sensors/private_include/ov2640_regs.h). Register 0xFF (BANK_SEL) selects the bank every other address refers to:
 //   0xFF BANK_SEL         0x00 = DSP bank (BANK_DSP), 0x01 = sensor bank (BANK_SENSOR)

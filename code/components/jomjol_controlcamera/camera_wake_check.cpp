@@ -89,6 +89,25 @@ int cameraWakeSettleMs(int xclkMhz, int overrideMs)
     return CAMERA_WAKE_SETTLE_MS * CAMERA_WAKE_SETTLE_REF_MHZ / mhz;
 }
 
+int captureFlashDelayClampMs(int delayMs)
+{
+    return (delayMs > CAPTURE_FLASH_DELAY_MAX_MS) ? CAPTURE_FLASH_DELAY_MAX_MS : delayMs;
+}
+
+int waitBeforePictureClampS(long seconds)
+{
+    if (seconds < 0)
+    {
+        return 0;
+    }
+    return (seconds > WAIT_BEFORE_PICTURE_MAX_S) ? WAIT_BEFORE_PICTURE_MAX_S : (int)seconds;
+}
+
+int waitBeforePictureMs(long seconds)
+{
+    return waitBeforePictureClampS(seconds) * 1000;
+}
+
 camera_wake_check_t ov2640LightWakeVerdict(int pid, int ver, int imageMode, uint16_t expectedPid, uint8_t expectedVer,
                                            bool jpeg)
 {

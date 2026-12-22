@@ -1065,8 +1065,11 @@ void CCamera::CheckWakeRebootGuard(void)
 void CCamera::FlowRoundDone(void)
 {
     // Rounds without an image do not count, and the 24 h are only checked below: the fallback / probation period
-    // (rounds and time) advances only in rounds with an image
-    if (!flowCaptureOk)
+    // (rounds and time) advances only in rounds with an image. Read and cleared (flow task only, like every other
+    // access to flowCaptureOk, so no lock needed): each capture counts once, even if this ran twice for one capture
+    const bool ok = flowCaptureOk;
+    flowCaptureOk = false;
+    if (!ok)
     {
         return;
     }
@@ -1896,14 +1899,22 @@ static esp_err_t flowWakeFailedLocked(CameraLockGuard &lock, const char *what)
 
 int CCamera::ClampCaptureDelay(int delay, const char *who)
 {
-    if (delay <= CAPTURE_FLASH_DELAY_MAX_MS)
+    const int capped = captureFlashDelayClampMs(delay);
+    if (capped == delay)
     {
         return delay;
     }
-    LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": flash delay " + std::to_string(delay) +
-                                               " ms capped to " + std::to_string(CAPTURE_FLASH_DELAY_MAX_MS) +
-                                               " ms (the wait holds the camera lock)");
-    return CAPTURE_FLASH_DELAY_MAX_MS;
+    // A quiet safety net: WaitBeforeTakingPicture is capped where it is read (config.ini, setup page; one ERROR there)
+    // and the handlers' query values come through here first, so one warning per new capped value, not per call
+    static std::atomic<int> lastLogged{0}; // 0 is never capped
+    if (lastLogged.exchange(delay) != delay)
+    {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": flash delay " + std::to_string(delay) +
+                                                   " ms capped to " + std::to_string(CAPTURE_FLASH_DELAY_MAX_MS) +
+                                                   " ms (the wait holds the camera lock; logged again only for "
+                                                   "another value)");
+    }
+    return capped;
 }
 
 void CCamera::FlowCaptureFailed(void)
@@ -2133,13 +2144,17 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     // since the target was allocated, without a reboot; in demo mode a demo JPEG whose size is not ImageSize's) is
     // not copied, so no mixed or cut picture is read; the round is skipped. A lasting state (every round until a
     // reboot, or in demo mode until ImageSize or the demo pictures change), so one ERROR line (visible at the default
-    // LogLevel 1) until a picture of the right size comes again.
+    // LogLevel 1) until a picture of the right size comes again (in demo mode: once per boot).
+    // In demo mode the line is latched for the whole boot (never reset): the demo pictures cycle, so pictures of the
+    // right size between them would otherwise log it again every cycle.
     static std::atomic<bool> sizeMismatchLogged{false};
+    static std::atomic<bool> demoSizeMismatchLogged{false};
     if ((_zwImage->width != _Image->width) || (_zwImage->height != _Image->height))
     {
-        if (!sizeMismatchLogged.exchange(true))
+        const bool demo = CCstatus.DemoMode;
+        if (!(demo ? demoSizeMismatchLogged : sizeMismatchLogged).exchange(true))
         {
-            if (CCstatus.DemoMode)
+            if (demo)
             {
                 LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: demo picture size " +
                                                             std::to_string(_zwImage->width) + "x" +
@@ -2147,10 +2162,9 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
                                                             " differs from the raw image's " +
                                                             std::to_string(_Image->width) + "x" +
                                                             std::to_string(_Image->height) +
-                                                            " (ImageSize): no picture, every round skipped. Demo mode "
+                                                            " (ImageSize): no picture, round skipped. Demo mode "
                                                             "needs demo pictures of ImageSize's size (the bundled "
-                                                            "ones are 640x480: ImageSize VGA) (logged once until the "
-                                                            "sizes match)");
+                                                            "ones are 640x480: ImageSize VGA) (logged once per boot)");
             }
             else
             {
@@ -2181,11 +2195,13 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 #endif
 
     // Same size and both RGB with a buffer of at least width x height x 3 bytes (captureTargetFits(); _zwImage was
-    // decoded to exactly that): one copy of the whole picture
+    // decoded to exactly that): one copy of the whole picture. RGBImageLock() / RGBImageRelease() are advisory only
+    // (CImageBasis never sets its islocked flag, so this neither locks nor waits; it returns the buffer): the copy is
+    // safe because rawImage is only used by the flow task (this one) during a round.
     uint8_t *target = _Image->RGBImageLock();
     if (target == NULL)
     {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: raw image locked: no picture");
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: raw image has no buffer: no picture");
         delete _zwImage;
         flowCaptureOk = false; // no picture
         return ESP_FAIL;
@@ -2756,9 +2772,14 @@ framesize_t CCamera::TextToFramesize(const char *_size)
 
 std::vector<std::string> demoFiles;
 
+// Sets CCstatus.DemoMode only when the demo files were read (at least one listed) and the buffer is there; the caller
+// clears it first (ClassFlowTakeImage::ReadParameter()). Runs again on a config reload: the list is read anew and the
+// buffer kept.
 void CCamera::useDemoMode(void)
 {
     char line[50];
+
+    demoFiles.clear();
 
     FILE *fd = fopen(DEMO_DIR "/files.txt", "r");
 
@@ -2769,21 +2790,35 @@ void CCamera::useDemoMode(void)
         return;
     }
 
-    demoImage = (uint8_t *)malloc(DEMO_IMAGE_SIZE);
+    if (demoImage == NULL)
+    {
+        demoImage = (uint8_t *)malloc(DEMO_IMAGE_SIZE);
+    }
 
     if (demoImage == NULL)
     {
+        fclose(fd);
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Unable to acquire required memory for demo image!");
         return;
     }
 
     while (fgets(line, sizeof(line), fd) != NULL)
     {
-        line[strlen(line) - 1] = '\0';
+        line[strcspn(line, "\r\n")] = '\0'; // also a last line without a newline, and CR LF files
+        if (line[0] == '\0')
+        {
+            continue; // empty line
+        }
         demoFiles.push_back(line);
     }
 
     fclose(fd);
+
+    if (demoFiles.empty())
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can not start Demo mode, '" DEMO_DIR "/files.txt' lists no files!");
+        return;
+    }
 
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Using Demo mode (" + std::to_string(demoFiles.size()) + " files) instead of real camera image!");
 
@@ -2800,6 +2835,12 @@ bool CCamera::loadNextDemoImage(camera_fb_t *fb)
     char filename[80];
     int readBytes;
     long fileSize;
+
+    // No list or no buffer (demo mode not started: useDemoMode() did not set DemoMode): no demo picture
+    if (demoFiles.empty() || (demoImage == NULL))
+    {
+        return false;
+    }
 
     snprintf(filename, sizeof(filename), DEMO_DIR "/%s", demoFiles[getCountFlowRounds() % demoFiles.size()].c_str());
 
@@ -2822,6 +2863,7 @@ bool CCamera::loadNextDemoImage(camera_fb_t *fb)
         char buf[100];
         snprintf(buf, sizeof(buf), "Demo Image (%d bytes) is larger than provided buffer (%d bytes)!", (int)fileSize, DEMO_IMAGE_SIZE);
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(buf));
+        fclose(fp); // was left open (one file handle lost per round)
         return false;
     }
 

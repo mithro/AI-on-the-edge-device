@@ -163,7 +163,7 @@ esp_err_t handler_capture_with_light(httpd_req_t *req)
                 }
                 // The flash wait runs with the camera lock held (CaptureToHTTP(), which clamps it too): every other
                 // camera user (flow round, stream, settings) waits for it, so it is capped (CAPTURE_FLASH_DELAY_MAX_MS,
-                // one warning)
+                // one warning per new value)
                 delay = CCamera::ClampCaptureDelay(delay, "/capture_with_flashlight");
             }
         }
@@ -261,7 +261,7 @@ esp_err_t handler_capture_save_to_file(httpd_req_t *req)
                 delay = 0;
             }
             // Flash wait with the camera lock held (CaptureToFile(), which clamps it too): capped as for
-            // /capture_with_flashlight (CAPTURE_FLASH_DELAY_MAX_MS, one warning)
+            // /capture_with_flashlight (CAPTURE_FLASH_DELAY_MAX_MS, one warning per new value)
             delay = CCamera::ClampCaptureDelay(delay, "/save");
         }
     }

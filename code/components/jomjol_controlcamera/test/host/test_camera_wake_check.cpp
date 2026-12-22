@@ -1,5 +1,5 @@
-// Host tests of camera_wake_check.cpp (idle mode / camera clock settings and defaults, settle time, light wake check
-// verdicts, reboot-loop guard recovery period, guard-reboot flag and boot mode)
+// Host tests of camera_wake_check.cpp (idle mode / camera clock settings and defaults, settle time, flash wait cap,
+// light wake check verdicts, reboot-loop guard recovery period, guard-reboot flag and boot mode)
 #include "camera_wake_check.h"
 
 #include <cstdio>
@@ -100,6 +100,33 @@ static void testSettleTime(void)
     EXPECT(cameraWakeSettleMs(10, 500) == 500);
     EXPECT(cameraWakeSettleMs(20, 10000) == 10000);
     EXPECT(cameraWakeSettleMs(20, 20000) == CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS);
+}
+
+static void testFlashWait(void)
+{
+    // Capture delay (ms): capped, smaller values (no flash wait at <= 0) unchanged
+    EXPECT(captureFlashDelayClampMs(0) == 0);
+    EXPECT(captureFlashDelayClampMs(-5) == -5);
+    EXPECT(captureFlashDelayClampMs(2500) == 2500);
+    EXPECT(captureFlashDelayClampMs(CAPTURE_FLASH_DELAY_MAX_MS) == CAPTURE_FLASH_DELAY_MAX_MS);
+    EXPECT(captureFlashDelayClampMs(CAPTURE_FLASH_DELAY_MAX_MS + 1) == CAPTURE_FLASH_DELAY_MAX_MS);
+    EXPECT(captureFlashDelayClampMs(2147483647) == CAPTURE_FLASH_DELAY_MAX_MS);
+    // WaitBeforeTakingPicture (s): 0 .. 10 s
+    EXPECT(WAIT_BEFORE_PICTURE_MAX_S == 10);
+    EXPECT(waitBeforePictureClampS(2) == 2);
+    EXPECT(waitBeforePictureClampS(10) == 10);
+    EXPECT(waitBeforePictureClampS(11) == 10);
+    EXPECT(waitBeforePictureClampS(600) == 10);
+    EXPECT(waitBeforePictureClampS(0) == 0);
+    EXPECT(waitBeforePictureClampS(-3) == 0);
+    EXPECT(waitBeforePictureClampS(2147483647L) == 10);
+    EXPECT(waitBeforePictureClampS(-2147483647L - 1) == 0);
+    // ... to ms without overflow (2147484 s x 1000 would overflow an int)
+    EXPECT(waitBeforePictureMs(2) == 2000);
+    EXPECT(waitBeforePictureMs(10) == CAPTURE_FLASH_DELAY_MAX_MS);
+    EXPECT(waitBeforePictureMs(2147484L) == CAPTURE_FLASH_DELAY_MAX_MS);
+    EXPECT(waitBeforePictureMs(2147483647L) == CAPTURE_FLASH_DELAY_MAX_MS);
+    EXPECT(waitBeforePictureMs(-2147483647L - 1) == 0);
 }
 
 static void testOv2640(void)
@@ -515,6 +542,7 @@ int main(void)
     testIdleModeSetting();
     testXclkSetting();
     testSettleTime();
+    testFlashWait();
     testOv2640();
     testOv16();
     testGuardPeriod();

@@ -4,6 +4,8 @@
 #define CLASSFLOWCONTROLL_H
 
 #include <string>
+#include <mutex>
+#include <atomic>
 
 #include "ClassFlow.h"
 #include "ClassFlowTakeImage.h"
@@ -43,10 +45,19 @@ protected:
 	bool AutoStart;
 	float AutoInterval;
 	void SetInitialParameter(void);	
+	// The flow's state: written by the flow task (doFlow(), InitFlow(), ...) and setActStatus() (main task), read by
+	// the web server and MQTT tasks. Only through setStatus() / getActStatus() / getActStatusWithTime(), which copy
+	// them under statusMutex (held for the copy only: no other lock or call inside, so no deadlock).
 	std::string aktstatusWithTime;
 	std::string aktstatus;
+	mutable std::mutex statusMutex;
+	void setStatus(const std::string &status, const std::string &statusWithTime);
 	int aktRunNr;
 	int skippedRoundsInRow = 0;	// rounds in a row without a camera image (doFlow(): one line at the start and end of a streak)
+	std::atomic<bool> roundWithImageDone{false};	// a round with a camera image has ended since boot (/value?full)
+	#ifdef ENABLE_MQTT
+	void publishNoCameraImageError(void);	// skipped round: "No camera image" on the MQTT error topics
+	#endif //ENABLE_MQTT
 
 public:
 	bool SetupModeActive;
@@ -79,12 +90,17 @@ public:
 	bool getIsAutoStart();
 	void setAutoStartInterval(long &_interval);
 
-	std::string* getActStatusWithTime();
-	std::string* getActStatus();
+	// Copies, taken under the status lock (the flow task changes the status while the web server reads it)
+	std::string getActStatusWithTime();
+	std::string getActStatus();
 	void setActStatus(std::string _aktstatus);
 	// true between rounds: the last round ended ("Flow finished", or FLOW_STATUS_NO_CAMERA_IMAGE when its capture
 	// gave no picture and the rest of the round was skipped)
 	bool isFlowIdle(void);
+	// The same test on a status copy (getActStatus()), so one copy answers both
+	static bool isIdleStatus(const std::string &status);
+	// true once a round with a camera image has ended (since boot); false while every round so far was skipped
+	bool hadRoundWithImage(void) { return roundWithImageDone.load(); }
 
 	std::vector<HTMLInfo*> GetAllDigit();
 	std::vector<HTMLInfo*> GetAllAnalog();	

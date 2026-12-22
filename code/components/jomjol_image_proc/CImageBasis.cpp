@@ -475,18 +475,14 @@ void CImageBasis::EmptyImage()
         LogFile.WriteHeapInfo("EmptyImage");
     #endif
 
-    stbi_uc* p_source;
+    // No buffer or no size: nothing to blank
+    if ((rgb_image == NULL) || (width <= 0) || (height <= 0) || (channels <= 0))
+    {
+        return;
+    }
 
-    RGBImageLock();
-
-    for (int x = 0; x < width; ++x)
-        for (int y = 0; y < height; ++y)
-        {
-            p_source = rgb_image + (channels * (y * width + x));
-            for (int _channels = 0; _channels < channels; ++_channels)
-                p_source[_channels] = (uint8_t) 0;
-        }
-
+    RGBImageLock(); // advisory only (islocked is never set: neither locks nor waits)
+    memset(rgb_image, 0, (size_t)width * (size_t)height * (size_t)channels);
     RGBImageRelease();
 }
 

@@ -136,11 +136,7 @@ typedef struct
 
 #define CAMERA_BURST_MAX 30
 
-// Longest flash LED wait before a grab (ms): CaptureToHTTP() (/capture_with_flashlight `delay`), CaptureToFile()
-// (/save `delay`) and CaptureToBasisImage() (flow: WaitBeforeTakingPicture x 1000) wait it with the camera lock held,
-// so a larger value would hold up the flow round and every other camera user (stream, settings, /capture) for that
-// long. Each of them clamps its delay to this (CCamera::ClampCaptureDelay(): one warning per clamped call).
-#define CAPTURE_FLASH_DELAY_MAX_MS 10000
+// CAPTURE_FLASH_DELAY_MAX_MS (longest flash LED wait before a grab) and WAIT_BEFORE_PICTURE_MAX_S: camera_wake_check.h
 
 class CCamera
 {
@@ -278,7 +274,8 @@ public:
     // The flow round's capture gave no picture without calling CaptureToBasisImage() (e.g. no raw image buffer):
     // the round does not count as one with an image (FlowRoundDone())
     void FlowCaptureFailed(void);
-    // delay (ms) limited to CAPTURE_FLASH_DELAY_MAX_MS; a larger value logs one warning (who: caller) per call
+    // delay (ms) limited to CAPTURE_FLASH_DELAY_MAX_MS. A quiet safety net (the settings are capped where they are
+    // read, the handlers cap their query values): one warning only when the capped input value changes
     static int ClampCaptureDelay(int delay, const char *who);
 };
 

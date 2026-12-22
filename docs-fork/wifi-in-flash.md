@@ -245,8 +245,8 @@ CCstatus when `changedCameraSettings` is set, as stock), which also ends the pen
 The frame is taken only `settle_ms` after the wake (1000 ms at 20 MHz, scaled by 20 / XCLK MHz, so
 2000 ms at the default 10 MHz and 2500 ms at 8 MHz: the frame rate follows the clock, so auto
 exposure needs the same number of frames), so exposure, gain and white balance have settled; the
-flash LED wait (WaitBeforeTakingPicture, at least 1 s in the flow) counts towards it, so flow rounds
-pay the wake and the rest of the settle time beyond the flash wait. /stream waits the settle time
+flash LED wait (WaitBeforeTakingPicture, 0 to 10 s; 0 in config.ini means 2 s) counts towards it,
+so flow rounds pay the wake and the rest of the settle time beyond the flash wait. /stream waits the settle time
 before its first frame after a wake. The first frame of each capture is dropped as before
 (fb_get / fb_return / fb_get): after a light wake it can be one queued before the power-down.
 Measured values are in /api/v1/diag (`last_wake_ms`, `max_wake_ms`).
@@ -275,39 +275,68 @@ respected) before the bytes are used:
   via diag or not initialised, camera lock busy, no raw image buffer, or a decoded picture whose
   size differs from the raw image's, e.g. after the camera resolution was changed without a reboot:
   the raw image is allocated at start, so the new size needs a reboot) skips the rest of the round
-  and does not count as a round with an image for the wake reboot guard. No partial or mixed
-  picture is copied (a picture of the raw image's size is copied whole with one memcpy). Lasting
+  and does not count as a round with an image for the wake reboot guard (FlowRoundDone() reads
+  and clears the capture's result, so each capture counts at most once). No partial or mixed
+  picture is copied (a picture of the raw image's size is copied whole with one memcpy; the
+  RGBImageLock() / RGBImageRelease() around it are advisory only, as everywhere in CImageBasis:
+  nothing sets its lock flag, so they neither lock nor wait, and rawImage is only used by the
+  flow task during a round). Lasting
   "no picture" states are visible at the default LogLevel 1 (errors only): the size and buffer
   problems are logged once at ERROR until they clear (picture size differs from the raw image, the
   camera's size differs from the one allocated at start, raw image buffer too small); and every
   skipped round ends with the status `No camera image (round skipped)` (status page /statusflow
   and MQTT `<main topic>/status`) in place of `Flow finished` (both count as "round ended" for the
-  status checks: first-round wait on /value?full, alignment mark update in /editflow). The flow
+  status checks: first-round wait on /value?full, alignment mark update in /editflow). A skipped
+  round also publishes `No camera image (round skipped)` to each number's MQTT error topic
+  (`<main topic>/error`, or `<main topic>/<number>/error`; the topics the Home Assistant "Problem"
+  sensors read, as MQTT without the flow does), with the [MQTT] retain setting; the next round with
+  an image publishes the reading's own error text over it (`no error` when the reading is fine,
+  also where the post-processing left no text). Until a round with an image has ended since boot,
+  /value?full shows "No camera image yet" with the current state instead of empty values and ROI
+  tables (before the first round has ended it still asks to wait for it). The status (`aktstatus`
+  and the one with the time) is written by the flow task and read by the web server and MQTT
+  tasks: it is now copied under a small mutex (getActStatus() / getActStatusWithTime() return
+  copies; before, a pointer to the string the flow task was changing). The flow
   logs one WARN at the first skipped round of a streak and one WARN "Camera image again after N
   skipped round(s)" when an image comes again (before, one WARN every skipped round). The raw image
   is no longer blanked before every capture (a picture overwrites all of it); after a skipped
-  round it is blanked, so /img_tmp/alg.jpg shows a black image as stock did, not the last round's
-  aligned (possibly flipped) image.
+  round it is blanked (one memset), so /img_tmp/alg.jpg shows a black image after a skipped round,
+  not the last round's aligned (possibly flipped) image. During a capture it still shows the
+  previous round's image (stock blanked it before every capture, so stock showed black then).
 - No PSRAM for the copy (one warning with the free memory): the old way, the bytes are sent or
   decoded from the frame buffer with the camera awake and the lock held.
 - CaptureToFile() (/save) writes the frame buffer to the card with the camera awake (no network).
 
 Flash wait cap: every capture that waits with the flash LED on before the grab does so with the
 camera lock held, so the wait is capped at CAPTURE_FLASH_DELAY_MAX_MS (10000 ms,
-ClassControllCamera.h) inside CCamera itself: CaptureToHTTP() (/capture_with_flashlight `delay`),
-CaptureToFile() (/save `delay`, before uncapped) and CaptureToBasisImage() (the flow's
-WaitBeforeTakingPicture in seconds x 1000, so a mistyped value such as 600 cannot hold the camera
-for 10 minutes; a setting above 10 s now waits 10 s). A larger value is capped with one WARN per
-call (the /capture_with_flashlight and /save handlers cap the query value the same way, one WARN
-per request, before passing it on).
+camera_wake_check.h). WaitBeforeTakingPicture (seconds) is capped once where it is read: config.ini
+[TakeImage] and the setup page's `waitb` store at most 10 s (WAIT_BEFORE_PICTURE_MAX_S; a negative
+value is stored as 0, i.e. no flash wait as before; 0 in config.ini still means 2 s), with one
+ERROR naming the setting, the value and the cap, so a mistyped value such as 600 cannot hold the
+camera for 10 minutes. The value is parsed with strtol() (a huge number saturates; std::stoi()
+would have aborted, the firmware has no C++ exceptions), and the flow converts it to ms after the
+cap (no int overflow for absurd values). The setup page's input has max="10". Inside CCamera
+CaptureToHTTP() (/capture_with_flashlight `delay`), CaptureToFile() (/save `delay`, before
+uncapped) and CaptureToBasisImage() (flow) cap their delay again as a quiet safety net
+(ClampCaptureDelay(): one WARN only when the capped input value differs from the last one logged,
+not per call or per round); the /capture_with_flashlight and /save handlers cap the query value
+the same way before passing it on.
 - /stream keeps the camera awake for the whole stream (frames sent straight from the frame buffer).
 
 Demo mode: the demo image now only stands in for the frame while it is used; the frame buffer's
 own pointer and length are put back before it is returned (esp_camera_deinit(), i.e. every full
 power-down, frees that pointer: before, it would have freed the demo image buffer).
 Demo mode needs demo pictures of the configured ImageSize's size: the raw image is allocated at
-ImageSize, and a decoded picture of another size is not copied (see above), so every round is
-skipped, with one ERROR line naming the demo picture's size and the raw image's. The bundled demo
+ImageSize, and a decoded picture of another size is not copied (see above), so every such round is
+skipped, with one ERROR line per boot naming the demo picture's size and the raw image's (latched:
+not logged again when demo pictures of the right size come between them).
+Demo mode starts only when it can run: CCstatus.DemoMode is cleared when [TakeImage] is read (also
+on a reload without the Demo line) and set only by useDemoMode() after the demo buffer is there
+and `files.txt` listed at least one file (empty lines skipped, CR LF and a last line without a
+newline handled; the list is read anew on a reload, the buffer kept). Before, `Demo = true` set
+it whatever happened, so an empty or missing list divided by zero in loadNextDemoImage(), which
+now also returns false without a list or buffer. A demo picture larger than the buffer no longer
+leaves its file open. The bundled demo
 pictures (sd-card/demo) are 640x480, so demo mode needs ImageSize VGA (the default). Before, a
 picture of another size was cropped to the smaller of the two (or copied into the top-left corner
 of a larger raw image, the rest black) with one WARN; such a picture was never read correctly.
