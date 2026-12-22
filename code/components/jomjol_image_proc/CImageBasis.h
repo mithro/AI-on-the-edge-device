@@ -98,8 +98,15 @@ class CImageBasis
 
         ~CImageBasis();
 
-        void SaveToFile(std::string _imageout);
+        // Writes the image as _imageout (.jpg or .bmp, by its extension). False if nothing usable was written (no
+        // image, another extension, the file could not be created or a write / close failed, e.g. a full card); a
+        // partial file is removed then.
+        bool SaveToFile(std::string _imageout);
 };
+
+// Writes an RGB buffer as a JPEG (jpg true, quality 1..100; 0: stb's default) or BMP file, checking every write and
+// the close (stb's own file writers ignore write errors). False on any failure; a partial file is removed then.
+bool ImageWriteFileChecked(const std::string &path, bool jpg, int w, int h, int comp, const void *data, int quality);
 
 
 #endif //CIMAGEBASIS_H

@@ -254,6 +254,7 @@ certificate keys that can never be deleted there. A WiFi password left on partit
 - Models uploaded through `/ota` (`.tflite` / `.tfl`) are installed into the **448K settings
   partition** in flash (`/sdcard/config/<name>`, copied to a temporary file and renamed, old model
   kept until then), next to config.ini, the reference images and the certificates. The upload is
-  refused if it would leave less than 32 KiB free. Larger or several models belong on the
+  refused (507) if it would leave less than 32 KiB plus the size of the current reference image free
+  (replacing `reference.jpg` later needs room for it and its temporary copy at the same time). Larger or several models belong on the
   card's read-only partition (`/sdcard/ro/models`, written by `tools/sdcard`). Model uploads need a
   usable card for the staging file.

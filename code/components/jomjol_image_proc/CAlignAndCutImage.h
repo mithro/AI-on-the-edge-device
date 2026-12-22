@@ -18,7 +18,9 @@ class CAlignAndCutImage : public CImageBasis
 
         bool Align(RefInfo *_temp1, RefInfo *_temp2);
 //        void Align(std::string _template1, int x1, int y1, std::string _template2, int x2, int y2, int deltax = 40, int deltay = 40, std::string imageROI = "");
-        void CutAndSave(std::string _template1, int x1, int y1, int dx, int dy);
+        // Cuts (x1, y1, dx, dy) out of the image (clipped to it) and writes it as _template1. False if there is no
+        // image, the corner is outside it, the buffer cannot be allocated or the file cannot be written.
+        bool CutAndSave(std::string _template1, int x1, int y1, int dx, int dy);
         CImageBasis* CutAndSave(int x1, int y1, int dx, int dy);
         void CutAndSave(int x1, int y1, int dx, int dy, CImageBasis *_target);
         void GetRefSize(int *ref_dx, int *ref_dy);

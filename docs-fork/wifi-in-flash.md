@@ -658,9 +658,17 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
     through to the "DeviceIsBusy" answer of the flow steps); an unknown or
     missing task= answers 400 instead of no answer.
   - Refused copy / cutref requests (and cutref while a round runs) log one WARN
-    per minute at most in the log file on the card, without the requested
-    paths (those go to the console at DEBUG level only), so repeated requests
-    cannot wear the card; the refusals in between are counted in the next WARN.
+    per minute per kind at most (three kinds: refused copy, refused cutref,
+    cutref while busy) in the log file on the card, without the requested
+    paths (those go to the serial console only, ESP_LOGI, never the card log),
+    so repeated requests cannot wear the card; the refusals in between are
+    counted in the next WARN of that kind.
+  - cutref answers "Device Busy" (200) only while a round runs; if the shared
+    PSRAM for the image work cannot be had it answers 500 "Out of memory" (and
+    logs that). Every step is checked: cutting the marker out of in= (corner
+    inside the image), loading the "_org.jpg" and writing out= (every write and
+    the close; a partial file is removed); a failure answers 500 "CutImage
+    failed: ..." instead of "CutImage Done", which the page treats as failure.
   - Paths are checked as written: exact "/sdcard/img/tmp/" or "/sdcard/config/"
     prefix (after the page path is mapped below /sdcard), no "//", no "." /
     ".." / '~' / '\\' / control or non-ASCII names, never a protected path
@@ -675,7 +683,12 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   "Copy failed: ..." with the target kept when the copy fails (it always
   answered "Copy Done" before). The copy needs free room for both the target
   and "<out>.tmp" until the rename (a few KB for config.ini or a marker; a full
-  settings partition makes the copy fail, target kept). A leftover
+  settings partition makes the copy fail, target kept). When the copy into the
+  settings partition fails for want of room (ENOSPC, reported by
+  CopyFileReplace(in, out, &error)) it answers 507 "Copy failed: not enough
+  space in the settings partition" (and logs that); the pages then say "not
+  enough room in the settings partition" (FileCopyOnServer keeps the status,
+  FileCopyFailReason() in readconfigcommon.js). A leftover
   "<name>.jpg.tmp" in /config/ (a reboot during a marker copy) is removed at
   boot (RemoveLeftoverJpgTmpFiles, main.cpp); wlan.ini.tmp is left to the WiFi
   file recovery. RenameFile() across file systems (EXDEV: card <-> settings
@@ -712,8 +725,20 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   /config/reference.jpg with /editflow?task=copy (img/tmp -> plain
   /config/<name>.jpg is allowed; replaced only once complete), and the staging
   file is deleted. The image is saved before config.ini; if it fails, config.ini
-  is not saved either and the page shows an error, not "saved". Needs a usable
-  card (the staging file is on it), like taking the reference image itself.
+  is not saved either and the page shows an error, not "saved"; if the image
+  was saved but config.ini was not, the page says "Reference image saved,
+  settings not saved - please save again". Needs a usable card (the staging
+  file is on it), like taking the reference image itself.
+  Room: until the rename the settings partition (448 KiB) holds reference.jpg
+  and reference.jpg.tmp at the same time, so replacing it needs about one more
+  image size free. A model install therefore leaves at least 32 KiB plus the
+  size of the current /config/reference.jpg free (ota_model_reserve_bytes in
+  server_ota.cpp; the current size, not a fixed allowance, because the image
+  size follows the camera resolution / quality and a new image is about as
+  large), else 507. If the reference image does not fit anyway (e.g. a larger
+  image after a resolution change), the copy answers 507 as above, the
+  previous reference.jpg and config.ini are kept and the page says that the
+  settings partition has no room.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also

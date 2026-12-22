@@ -860,11 +860,14 @@
             WriteConfigININew();
             // The image first: if it fails, config.ini is not saved either (the device keeps both as they were)
             if (!SaveCanvasToImage(canvas, "/config/reference.jpg", domainname)) {
-                firework.launch('Saving the reference image failed, the device kept the previous reference image and config.ini. Please try again.', 'danger', 30000);
+                firework.launch('Saving the reference image failed' + FileCopyFailReason() + ', the device kept the previous reference image and config.ini. Please try again.', 'danger', 30000);
                 return;
             }
             if (!SaveConfigToServer(domainname)) {
-                return; // error shown, the device kept the previous config.ini (the new reference image is saved)
+                // SaveConfigToServer showed its error; the device kept the previous config.ini, but the new reference
+                // image is saved, so the two may not match until saved again
+                firework.launch('Reference image saved, settings not saved – please save again.', 'danger', 30000);
+                return;
             }
             				
             camSettingsSet();
@@ -919,12 +922,15 @@
         // Saves the canvas as _filename (a plain /config/<name>.jpg) without a moment in which it is missing or half
         // written: uploaded to /img/tmp/<name> on the card first (a leftover of an earlier attempt deleted first), then
         // the device copies that over _filename (/editflow?task=copy: replaced only once the copy is complete, kept if
-        // it fails), and the staging file is deleted again. Returns true if _filename was replaced; shows no message.
+        // it fails), and the staging file is deleted again. Returns true if _filename was replaced; shows no message
+        // (on failure, FileCopyFailReason() tells if the settings partition had no room).
         function SaveCanvasToImage(_canvas, _filename, _domainname = ""){
             var JPEG_QUALITY=0.8;
             var dataUrl = _canvas.toDataURL('image/jpeg', JPEG_QUALITY);	
             var rtn = dataURLtoBlob(dataUrl);
             var staging = "/img/tmp/" + _filename.substring(_filename.lastIndexOf("/") + 1);
+
+            fileCopyLastStatus = 0; // FileCopyFailReason() only for this copy (the upload may fail before it)
 
             FileDeleteOnServer(staging, _domainname);
             var ok = FileSendContent(rtn, staging, _domainname, true) && FileCopyOnServer(staging, _filename, _domainname);

@@ -36,18 +36,12 @@ function SaveConfigTextToServer(_text, _domainname) {
      }
 
      var ok = FileCopyOnServer(tmpname, "/config/config.ini", _domainname);
+     var reason = FileCopyFailReason(); // before the delete below (it does not change it, but keep it obvious)
      FileDeleteOnServer(tmpname, _domainname);
      if (!ok) {
-          firework.launch('Saving config.ini failed, the device kept the previous config.ini. Please try again.', 'danger', 30000);
+          firework.launch('Saving config.ini failed' + reason + ', the device kept the previous config.ini. Please try again.', 'danger', 30000);
      }
      return ok;
-}
-
-function UpdateConfig(zw, _index, _enhance, _domainname){
-     var namezw = zw["name"];
-     FileCopyOnServer("/img/tmp/ref_zw.jpg", namezw, _domainname);
-     var namezw = zw["name"].replace(".jpg", "_org.jpg");
-     FileCopyOnServer("/img/tmp/ref_zw_org.jpg", namezw, _domainname);     
 }
 
 
@@ -186,17 +180,30 @@ function dataURLtoBlob(dataurl) {
 
 // Copies _source over _target on the device (/editflow?task=copy). The device replaces an existing _target only
 // once the copy is complete, and keeps it if the copy fails. Returns true if the device answered 200 (copied).
+// HTTP status of the last FileCopyOnServer() answer (0: none, e.g. no connection)
+var fileCopyLastStatus = 0;
+
+// Copies _source over _target on the device (/editflow?task=copy). Returns true if the device answered 200; the
+// status is kept in fileCopyLastStatus (507: the copy did not fit in the settings partition), see FileCopyFailReason().
 function FileCopyOnServer(_source, _target, _domainname = "") {
     var url = _domainname + "/editflow?task=copy&in=" + _source + "&out=" + _target;
     var xhttp = new XMLHttpRequest();  
     
+    fileCopyLastStatus = 0;
 	try {
         xhttp.open("GET", url, false);
         xhttp.send();
 	} catch (error) {
         return false;
     }
+    fileCopyLastStatus = xhttp.status;
     return (xhttp.status == 200);
+}
+
+// Why the last FileCopyOnServer() failed, to add to an error message: ": not enough room in the settings partition"
+// for 507 (the device kept the previous file), else "".
+function FileCopyFailReason() {
+    return (fileCopyLastStatus == 507) ? ": not enough room in the settings partition" : "";
 }
 
 

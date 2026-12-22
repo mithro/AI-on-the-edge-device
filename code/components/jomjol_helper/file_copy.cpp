@@ -30,14 +30,32 @@ std::string FormatFileName(std::string input); // Helper.cpp (the host tests: id
 
 static const char *TAG = "HELPER";
 
-bool CopyFile(string input, string output)
+// The write function CopyFile() uses: fwrite(), or a host test's (file_copy_set_write_fn_for_test)
+static file_write_fn copy_write_fn = fwrite;
+
+void file_copy_set_write_fn_for_test(file_write_fn fn)
 {
+	copy_write_fn = (fn != NULL) ? fn : fwrite;
+}
+
+// errno of a failed step, never 0 (a step that failed without setting errno: EIO)
+static int failed_errno(int e)
+{
+	return (e != 0) ? e : EIO;
+}
+
+// CopyFile() with the reason of a failure in *error (0 on success, else an errno value, ENOSPC if the target file
+// system ran out of room)
+static bool copy_file(string input, string output, int *error)
+{
+	*error = 0;
 	input = FormatFileName(input);
 	output = FormatFileName(output);
 
 	if (isWlanSecretFile(input.c_str()) || isWlanSecretFile(output.c_str()))
 	{
 		ESP_LOGW(TAG, "CopyFile: wlan.ini must not be copied");
+		*error = EPERM;
 		return false;
 	}
 
@@ -46,14 +64,17 @@ bool CopyFile(string input, string output)
 	// Sourcefile existiert nicht sonst gibt es einen Fehler beim Kopierversuch!
 	if (!fpSourceFile)
 	{
+		*error = failed_errno(errno);
 		ESP_LOGD(TAG, "File %s existiert nicht!", input.c_str());
 		return false;
 	}
 
+	errno = 0;
 	FILE *fpTargetFile = fopen(output.c_str(), "wb");
 	if (!fpTargetFile)
 	{
-		ESP_LOGE(TAG, "CopyFile: cannot create %s", output.c_str());
+		*error = failed_errno(errno); // ENOSPC: no room for the new file
+		ESP_LOGE(TAG, "CopyFile: cannot create %s: %s", output.c_str(), strerror(*error));
 		fclose(fpSourceFile);
 		return false;
 	}
@@ -62,18 +83,29 @@ bool CopyFile(string input, string output)
 	const size_t chunk = 1024;
 	char *buf = (char *)malloc(chunk);
 	bool ok = (buf != NULL);
+	if (!ok)
+	{
+		*error = ENOMEM;
+	}
 
 	while (ok)
 	{
 		size_t n = fread(buf, 1, chunk, fpSourceFile);
-		if (n > 0 && fwrite(buf, 1, n, fpTargetFile) != n)
+		if (n > 0)
 		{
-			ok = false;
+			errno = 0;
+			if (copy_write_fn(buf, 1, n, fpTargetFile) != n)
+			{
+				*error = failed_errno(errno); // ENOSPC: the target file system is full
+				ok = false;
+				break;
+			}
 		}
 		if (n < chunk)
 		{
 			if (ferror(fpSourceFile))
 			{
+				*error = EIO;
 				ok = false;
 			}
 			break;
@@ -82,16 +114,18 @@ bool CopyFile(string input, string output)
 	free(buf);
 
 	// Close The Files. No fsync() needed: FatFS f_close() and LittleFS lfs_file_close() write the file out (sync), and
-	// the fclose() error of the target is checked below.
+	// the fclose() error of the target is checked below (the last buffered data is written there: ENOSPC too).
 	fclose(fpSourceFile);
-	if (fclose(fpTargetFile) != 0)
+	errno = 0;
+	if (fclose(fpTargetFile) != 0 && ok)
 	{
+		*error = failed_errno(errno);
 		ok = false;
 	}
 
 	if (!ok)
 	{
-		ESP_LOGE(TAG, "CopyFile: copying %s to %s failed", input.c_str(), output.c_str());
+		ESP_LOGE(TAG, "CopyFile: copying %s to %s failed: %s", input.c_str(), output.c_str(), strerror(*error));
 		unlink(output.c_str());
 		return false;
 	}
@@ -99,6 +133,12 @@ bool CopyFile(string input, string output)
 	ESP_LOGD(TAG, "File copied: %s to %s", input.c_str(), output.c_str());
 
 	return true;
+}
+
+bool CopyFile(string input, string output)
+{
+	int error;
+	return copy_file(input, output, &error);
 }
 
 /* Copy input over output without ever losing output (e.g. a reference image in the settings partition): CopyFile()
@@ -109,26 +149,38 @@ bool CopyFile(string input, string output)
  * the card only). The copy needs room for both files (output and "<output>.tmp") until the rename.
  * False if any step fails; output is then unchanged, except when the FatFS rename fails after output was removed
  * (the complete copy is then left in "<output>.tmp"). wlan.ini (any variant), a directory output and an input that is
- * "<output>.tmp" itself (it would be removed as a leftover) are refused. */
-bool CopyFileReplaceWith(string input, string output, file_rename_fn rename_fn)
+ * "<output>.tmp" itself (it would be removed as a leftover) are refused.
+ * error (may be NULL): 0 on success, else the errno of the failed step; ENOSPC means the copy did not fit (no room
+ * for "<output>.tmp" next to output), EPERM a refused input / output. */
+bool CopyFileReplaceWith(string input, string output, file_rename_fn rename_fn, int *error)
 {
+	int dummy;
+	if (error == NULL)
+	{
+		error = &dummy;
+	}
+	*error = 0;
 	input = FormatFileName(input);
 	output = FormatFileName(output);
 
 	if (isWlanSecretFile(input.c_str()) || isWlanSecretFile(output.c_str()))
 	{
 		ESP_LOGW(TAG, "CopyFileReplace: wlan.ini must not be copied");
+		*error = EPERM;
 		return false;
 	}
 
 	const string tmp = output + ".tmp";
-	if (input == tmp) // would unlink the source as a "leftover" below
+	// Would unlink the source as a "leftover" below. Any case: FatFS (card) names are case-insensitive, so there
+	// "X.JPG.TMP" is the same file as "x.jpg.tmp" (on LittleFS this also refuses a distinct name, harmlessly)
+	if (strcasecmp(input.c_str(), tmp.c_str()) == 0)
 	{
 		ESP_LOGE(TAG, "CopyFileReplace: source %s is the temporary copy of %s, refused", input.c_str(), output.c_str());
+		*error = EPERM;
 		return false;
 	}
 	unlink(tmp.c_str()); // leftover of an interrupted earlier copy
-	if (!CopyFile(input, tmp)) // removes its partial copy itself
+	if (!copy_file(input, tmp, error)) // removes its partial copy itself
 	{
 		return false;
 	}
@@ -147,10 +199,12 @@ bool CopyFileReplaceWith(string input, string output, file_rename_fn rename_fn)
 			return true;
 		}
 		// output is gone now: keep the complete copy in <output>.tmp rather than lose both
+		*error = failed_errno(errno);
 		ESP_LOGE(TAG, "CopyFileReplace: %s -> %s failed after removing the target: %s, copy kept in %s", tmp.c_str(),
 				 output.c_str(), strerror(errno), tmp.c_str());
 		return false;
 	}
+	*error = failed_errno(err);
 	ESP_LOGE(TAG, "CopyFileReplace: %s -> %s failed: %s, target kept", tmp.c_str(), output.c_str(), strerror(err));
 	unlink(tmp.c_str());
 	return false;
@@ -158,7 +212,12 @@ bool CopyFileReplaceWith(string input, string output, file_rename_fn rename_fn)
 
 bool CopyFileReplace(string input, string output)
 {
-	return CopyFileReplaceWith(input, output, rename);
+	return CopyFileReplaceWith(input, output, rename, NULL);
+}
+
+bool CopyFileReplace(string input, string output, int *error)
+{
+	return CopyFileReplaceWith(input, output, rename, error);
 }
 
 bool RenameFileWith(string from, string to, file_rename_fn rename_fn)
@@ -186,7 +245,7 @@ bool RenameFileWith(string from, string to, file_rename_fn rename_fn)
 	if (errno == EXDEV)
 	{
 		ESP_LOGI(TAG, "RenameFile: %s -> %s crosses file systems, copying", from.c_str(), to.c_str());
-		if (!CopyFileReplaceWith(from, to, rename_fn))
+		if (!CopyFileReplaceWith(from, to, rename_fn, NULL))
 		{
 			ESP_LOGE(TAG, "RenameFile: copying %s over %s failed, source kept", from.c_str(), to.c_str());
 			return false;

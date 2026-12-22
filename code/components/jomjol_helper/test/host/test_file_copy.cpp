@@ -1,6 +1,7 @@
 // Host tests of file_copy.cpp: CopyFileReplace() keeps its target when the copy fails, refuses wlan.ini and a
 // directory target, falls back to remove + rename where rename() refuses an existing target (FatFS: EEXIST), and
-// RenameFile() across file systems (EXDEV) never loses both files. Runs in a fresh temporary folder.
+// RenameFile() across file systems (EXDEV) never loses both files, and reports a full target file system as ENOSPC
+// (injected write function). Runs in a fresh temporary folder.
 #include "file_copy.h"
 
 #include <errno.h>
@@ -215,10 +216,125 @@ static void testSourceIsTmpRefused(void)
     EXPECT(!CopyFileReplaceWith(P("self.jpg.tmp"), P("self.jpg"), renameFat));
     EXPECT(readFile(P("self.jpg.tmp")) == "source");
     EXPECT(readFile(P("self.jpg")) == "target");
+    // Any case (FatFS names are case-insensitive): "SELF.JPG.TMP" is the temporary copy of "self.jpg" there
+    writeFile(P("case.jpg.tmp"), "source");
+    writeFile(P("case.jpg"), "target");
+    EXPECT(!CopyFileReplace(P("CASE.JPG.TMP"), P("case.jpg")));
+    EXPECT(!CopyFileReplace(P("case.jpg.TMP"), P("case.jpg")));
+    EXPECT(!CopyFileReplaceWith(P("case.JPG.tmp"), P("case.jpg"), renameFat));
+    EXPECT(readFile(P("case.jpg.tmp")) == "source");
+    EXPECT(readFile(P("case.jpg")) == "target");
     // RenameFile across file systems goes through the same check: both kept
     EXPECT(!RenameFileWith(P("self.jpg.tmp"), P("self.jpg"), renameXdev));
     EXPECT(readFile(P("self.jpg.tmp")) == "source");
     EXPECT(readFile(P("self.jpg")) == "target");
+}
+
+// Injected write function: like a full file system after `enospcAllowBytes` bytes (a short write, errno ENOSPC)
+static size_t enospcAllowBytes = 0;
+static size_t enospcWritten = 0;
+static size_t writeEnospc(const void *buf, size_t size, size_t count, FILE *f)
+{
+    const size_t want = size * count;
+    size_t room = (enospcWritten < enospcAllowBytes) ? (enospcAllowBytes - enospcWritten) : 0;
+    size_t n = (want < room) ? want : room;
+    if (n > 0)
+    {
+        n = fwrite(buf, 1, n, f);
+        enospcWritten += n;
+    }
+    if (n < want)
+    {
+        errno = ENOSPC;
+    }
+    return (size != 0) ? n / size : 0;
+}
+
+// Injected write function: fails without setting errno (reported as EIO)
+static size_t writeFailNoErrno(const void *, size_t, size_t, FILE *)
+{
+    errno = 0;
+    return 0;
+}
+
+static void testEnospc(void)
+{
+    // The settings partition has no room for "<out>.tmp": false with ENOSPC, the target kept, no .tmp left
+    std::string big(5000, 'n');
+    writeFile(P("nospace_src.jpg"), big);
+    writeFile(P("nospace.jpg"), "old image");
+    int error = 0;
+
+    // Full at once (the first chunk)
+    enospcAllowBytes = 0;
+    enospcWritten = 0;
+    file_copy_set_write_fn_for_test(writeEnospc);
+    EXPECT(!CopyFileReplace(P("nospace_src.jpg"), P("nospace.jpg"), &error));
+    EXPECT(error == ENOSPC);
+    EXPECT(readFile(P("nospace.jpg")) == "old image");
+    EXPECT(!exists(P("nospace.jpg.tmp")));
+
+    // Full in the middle of the copy (after two chunks), FatFS-like rename too
+    enospcAllowBytes = 2048;
+    enospcWritten = 0;
+    error = 0;
+    EXPECT(!CopyFileReplaceWith(P("nospace_src.jpg"), P("nospace.jpg"), renameFat, &error));
+    EXPECT(error == ENOSPC);
+    EXPECT(readFile(P("nospace.jpg")) == "old image");
+    EXPECT(!exists(P("nospace.jpg.tmp")));
+
+    // A new target: nothing left behind
+    enospcAllowBytes = 1000;
+    enospcWritten = 0;
+    error = 0;
+    EXPECT(!CopyFileReplace(P("nospace_src.jpg"), P("nospace_new.jpg"), &error));
+    EXPECT(error == ENOSPC);
+    EXPECT(!exists(P("nospace_new.jpg")));
+    EXPECT(!exists(P("nospace_new.jpg.tmp")));
+
+    // A write that fails without errno: an error, but not ENOSPC (500, not 507)
+    file_copy_set_write_fn_for_test(writeFailNoErrno);
+    error = 0;
+    EXPECT(!CopyFileReplace(P("nospace_src.jpg"), P("nospace.jpg"), &error));
+    EXPECT(error == EIO);
+    EXPECT(readFile(P("nospace.jpg")) == "old image");
+    EXPECT(!exists(P("nospace.jpg.tmp")));
+
+    // Plain CopyFile with a full target removes its partial copy too
+    file_copy_set_write_fn_for_test(writeEnospc);
+    enospcAllowBytes = 1024;
+    enospcWritten = 0;
+    EXPECT(!CopyFile(P("nospace_src.jpg"), P("nospace_plain.jpg")));
+    EXPECT(!exists(P("nospace_plain.jpg")));
+
+    // Room enough (the limit above the file size): works, error 0
+    enospcAllowBytes = 100000;
+    enospcWritten = 0;
+    error = 123;
+    EXPECT(CopyFileReplace(P("nospace_src.jpg"), P("nospace.jpg"), &error));
+    EXPECT(error == 0);
+    EXPECT(readFile(P("nospace.jpg")) == big);
+    file_copy_set_write_fn_for_test(NULL); // fwrite again
+
+    // Other failures are not ENOSPC: missing source (ENOENT), refused wlan.ini / source == .tmp (EPERM)
+    error = 0;
+    EXPECT(!CopyFileReplace(P("nospace_missing.jpg"), P("nospace.jpg"), &error));
+    EXPECT(error == ENOENT);
+    writeFile(P("wlan_src.ini"), "x");
+    error = 0;
+    EXPECT(!CopyFileReplace(P("wlan_src.ini"), P("wlan.ini"), &error));
+    EXPECT(error == EPERM);
+    writeFile(P("nospace.jpg.tmp"), "source");
+    error = 0;
+    EXPECT(!CopyFileReplace(P("nospace.jpg.tmp"), P("nospace.jpg"), &error));
+    EXPECT(error == EPERM);
+    EXPECT(readFile(P("nospace.jpg.tmp")) == "source");
+    unlink(P("nospace.jpg.tmp").c_str());
+    // The rename fails (not EEXIST): its errno, target kept
+    error = 0;
+    EXPECT(!CopyFileReplaceWith(P("nospace_src.jpg"), P("nospace.jpg"), renameXdev, &error));
+    EXPECT(error == EXDEV);
+    EXPECT(readFile(P("nospace.jpg")) == big);
 }
 
 static void testFatFallback(void)
@@ -340,6 +456,7 @@ int main(void)
     testWlanRefused();
     testDirectoryTargetRefused();
     testSourceIsTmpRefused();
+    testEnospc();
     testFatFallback();
     testRenameFile();
     testLeftoverSweep();

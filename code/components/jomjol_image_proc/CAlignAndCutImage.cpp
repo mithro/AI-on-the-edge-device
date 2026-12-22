@@ -95,10 +95,17 @@ bool CAlignAndCutImage::Align(RefInfo *_temp1, RefInfo *_temp2)
 
 
 
-void CAlignAndCutImage::CutAndSave(std::string _template1, int x1, int y1, int dx, int dy)
+bool CAlignAndCutImage::CutAndSave(std::string _template1, int x1, int y1, int dx, int dy)
 {
 
     int x2, y2;
+
+    // No image, or a corner outside it (a negative or too large x1 / y1 would read outside the image)
+    if ((rgb_image == NULL) || (x1 < 0) || (y1 < 0) || (x1 >= width) || (y1 >= height) || (dx <= 0) || (dy <= 0))
+    {
+        ESP_LOGE(TAG, "CutAndSave %s: no image or area outside it", _template1.c_str());
+        return false;
+    }
 
     x2 = x1 + dx;
     y2 = y1 + dy;
@@ -107,9 +114,19 @@ void CAlignAndCutImage::CutAndSave(std::string _template1, int x1, int y1, int d
 
     dx = x2 - x1;
     dy = y2 - y1;
+    if ((dx <= 0) || (dy <= 0))
+    {
+        ESP_LOGE(TAG, "CutAndSave %s: empty area", _template1.c_str());
+        return false;
+    }
 
     int memsize = dx * dy * channels;
     uint8_t* odata = (unsigned char*) malloc_psram_heap(std::string(TAG) + "->odata", memsize, MALLOC_CAP_SPIRAM);
+    if (odata == NULL)
+    {
+        ESP_LOGE(TAG, "CutAndSave %s: out of memory", _template1.c_str());
+        return false;
+    }
 
     stbi_uc* p_target;
     stbi_uc* p_source;
@@ -126,15 +143,16 @@ void CAlignAndCutImage::CutAndSave(std::string _template1, int x1, int y1, int d
         }
 
 #ifdef STBI_ONLY_JPEG
-    stbi_write_jpg(_template1.c_str(), dx, dy, channels, odata, 100);
+    const bool ok = ImageWriteFileChecked(_template1, true, dx, dy, channels, odata, 100);
 #else
-    stbi_write_bmp(_template1.c_str(), dx, dy, channels, odata);
+    const bool ok = ImageWriteFileChecked(_template1, false, dx, dy, channels, odata, 0);
 #endif
     
 
     RGBImageRelease();
 
     stbi_image_free(odata);
+    return ok;
 }
 
 void CAlignAndCutImage::CutAndSave(int x1, int y1, int dx, int dy, CImageBasis *_target)

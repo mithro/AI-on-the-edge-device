@@ -251,7 +251,7 @@
                         // that may not match the images. Earlier copies may have worked, so the images on the device
                         // may be a mix of old and new ones until saved again
                         document.getElementById("overlay").style.display = "none";
-                        firework.launch('Saving the alignment marker images failed, config.ini not saved. The marker images on the device may be partly updated: please save again before rebooting.', 'danger', 30000);
+                        firework.launch('Saving the alignment marker images failed' + FileCopyFailReason() + ', config.ini not saved. The marker images on the device may be partly updated: please save again before rebooting.', 'danger', 30000);
                         return;
                     }
 

@@ -7,11 +7,13 @@
 #include "esp_attr.h"
 #include <esp_timer.h>
 
+#include <errno.h>
 #include <iomanip>
 #include <sstream>
 
 #include "../../include/defines.h"
 #include "Helper.h"
+#include "file_copy.h" // CopyFileReplace() with the failure reason (ENOSPC)
 #include "statusled.h"
 
 #include "esp_camera.h"
@@ -118,18 +120,19 @@ static esp_err_t send_editflow_bad_request(httpd_req_t *req, const std::string &
 }
 
 // A refused /editflow copy / cutref request. Anyone on the network can repeat such a request, so the log file on the
-// card (wear) gets one WARN per minute at most, without the paths the request named (they go to the console at DEBUG
-// level only); the refusals in between are counted in the next WARN.
+// card (wear) gets one WARN per minute at most per kind (each caller keeps its own last_warn_us / suppressed), without
+// the paths the request named: those go to the serial console only (ESP_LOGI, never the card log); the refusals in
+// between are counted in the next WARN.
 static void log_editflow_refusal(int64_t &last_warn_us, int &suppressed, const char *what, const std::string &detail)
 {
-    ESP_LOGD(TAG, "%s: %s", what, detail.c_str());
+    ESP_LOGI(TAG, "%s: %s", what, detail.c_str()); // console only
     const int64_t now_us = esp_timer_get_time();
     if (last_warn_us != 0 && (now_us - last_warn_us) < 60LL * 1000 * 1000)
     {
         suppressed++;
         return;
     }
-    std::string msg = std::string(what) + " (details at DEBUG level on the console only";
+    std::string msg = std::string(what) + " (details on the serial console only";
     if (suppressed > 0)
     {
         msg += "; " + std::to_string(suppressed) + " more since the last such message";
@@ -1182,16 +1185,29 @@ esp_err_t handler_editflow(httpd_req_t *req)
         }
 
         // Replaces an existing out (the web pages copy over the reference images and config.ini in the settings
-        // partition without deleting them first); a failed copy keeps it (CopyFileReplace) and answers 500
+        // partition without deleting them first); a failed copy keeps it (CopyFileReplace) and answers 500, or 507 if
+        // the copy did not fit in the settings partition (it needs room for out and out.tmp until the rename)
         std::string zw;
+        int copy_error = 0;
         httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-        if (CopyFileReplace(in, out))
+        if (CopyFileReplace(in, out, &copy_error))
         {
             zw = "Copy Done";
+        }
+        else if (copy_error == ENOSPC && out.rfind(STORAGE_SETTINGS_MOUNT "/", 0) == 0)
+        {
+            zw = "Copy failed: not enough space in the settings partition";
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, zw + " (" + out + "), the previous file is kept");
+            httpd_resp_set_status(req, "507 Insufficient Storage");
+            httpd_resp_set_type(req, "text/plain");
         }
         else
         {
             zw = "Copy failed: " + in + " -> " + out;
+            if (copy_error == ENOSPC)
+            {
+                zw += ": not enough space on the card";
+            }
             httpd_resp_set_status(req, "500 Internal Server Error");
             httpd_resp_set_type(req, "text/plain");
         }
@@ -1281,28 +1297,8 @@ esp_err_t handler_editflow(httpd_req_t *req)
         }
         out = editflow_sdcard_path(outchar, true); // makes /img/tmp if out is in it
 
-        if ((flowctrl.SetupModeActive || flowctrl.isFlowIdle()) && psram_init_shared_memory_for_take_image_step())
-        {
-            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Taking image for Alignment Mark Update...");
-
-            CAlignAndCutImage *caic = new CAlignAndCutImage("cutref", in);
-            caic->CutAndSave(out2, x, y, dx, dy);
-            delete caic;
-
-            CImageBasis *cim = new CImageBasis("cutref", out2);
-
-            if (enhance)
-            {
-                cim->Contrast(90);
-            }
-
-            cim->SaveToFile(out);
-            delete cim;
-
-            psram_deinit_shared_memory_for_take_image_step();
-            zw = "CutImage Done";
-        }
-        else
+        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+        if (!(flowctrl.SetupModeActive || flowctrl.isFlowIdle()))
         {
             static int64_t last_warn_us = 0;
             static int suppressed = 0;
@@ -1310,9 +1306,66 @@ esp_err_t handler_editflow(httpd_req_t *req)
                                  "Cutting the alignment marks not possible while the device is busy with a round",
                                  "current state: '" + flowctrl.getActStatus() + "'");
             zw = "Device Busy";
+            httpd_resp_send(req, zw.c_str(), zw.length());
+            return ESP_OK; // answered: not on to the busy check below (a second response)
+        }
+        if (!psram_init_shared_memory_for_take_image_step())
+        {
+            // Idle, but the shared PSRAM for the image work cannot be had: not "busy", the device is short of memory
+            zw = "Out of memory";
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cutting the alignment marks: out of memory (shared PSRAM)");
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            httpd_resp_set_type(req, "text/plain");
+            httpd_resp_send(req, zw.c_str(), zw.length());
+            return ESP_OK;
         }
 
-        httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Taking image for Alignment Mark Update...");
+
+        // Cut the marker out of in into out2 (its "_org.jpg"), then load that, optionally enhance it and save it as
+        // out. Every step checked: a failure answers 500 (the page treats any text but "CutImage Done" as failure)
+        bool ok;
+        {
+            CAlignAndCutImage caic("cutref", in);
+            ok = caic.CutAndSave(out2, x, y, dx, dy);
+        }
+        if (!ok)
+        {
+            zw = "CutImage failed: cannot cut the marker out of " + in;
+        }
+        else
+        {
+            CImageBasis cim("cutref", out2);
+            if (!cim.ImageOkay())
+            {
+                ok = false;
+                zw = "CutImage failed: cannot load " + out2;
+            }
+            else
+            {
+                if (enhance)
+                {
+                    cim.Contrast(90);
+                }
+                ok = cim.SaveToFile(out);
+                if (!ok)
+                {
+                    zw = "CutImage failed: cannot write " + out;
+                }
+            }
+        }
+        psram_deinit_shared_memory_for_take_image_step();
+
+        if (ok)
+        {
+            zw = "CutImage Done";
+        }
+        else
+        {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, zw);
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            httpd_resp_set_type(req, "text/plain");
+        }
         httpd_resp_send(req, zw.c_str(), zw.length());
         return ESP_OK; // answered: not on to the busy check below (a second response)
     }

@@ -69,8 +69,28 @@ static const char *const OTA_HTML_READONLY_MSG =
     "update them on a PC with tools/sdcard. Firmware-only updates (.bin) still work.";
 
 // A model upload must leave at least this much free in the settings partition (LittleFS needs
-// free blocks for its own metadata, and config.ini / reference images live there too).
+// free blocks for its own metadata, and config.ini / the marker images live there too), plus the size of the current
+// reference image (ota_model_reserve_bytes).
 static const size_t OTA_MODEL_MIN_FREE_BYTES = 32 * 1024;
+
+// The reference image in the settings partition. Saving a new one (edit_reference.html, /editflow?task=copy:
+// CopyFileReplace) needs room for reference.jpg and reference.jpg.tmp at the same time until the rename.
+static const char *const OTA_REFERENCE_IMAGE = STORAGE_SETTINGS_MOUNT "/reference.jpg";
+
+// Free space a model install must leave in the settings partition: OTA_MODEL_MIN_FREE_BYTES plus the size of the
+// current reference image, so that the reference image can still be replaced afterwards (its temporary copy needs
+// about as much room as the image itself). The current size rather than a fixed allowance: it follows the camera
+// resolution / quality the image was taken with (a new image is about as large), so a small image does not block a
+// model that fits, and a large one is not under-reserved. No reference image yet: only OTA_MODEL_MIN_FREE_BYTES.
+static uint64_t ota_model_reserve_bytes(void)
+{
+    struct stat st;
+    uint64_t reserve = OTA_MODEL_MIN_FREE_BYTES;
+    if (stat(OTA_REFERENCE_IMAGE, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+        reserve += (uint64_t)st.st_size;
+    }
+    return reserve;
+}
 
 esp_err_t handler_reboot(httpd_req_t *req);
 static bool ota_update_task(std::string fn);
@@ -824,13 +844,15 @@ static const char *ota_install_model_files(const std::string &staged, std::strin
         return "500 Internal Server Error";
     }
     const uint64_t free_bytes = total - used;
-    if ((uint64_t)st.st_size + OTA_MODEL_MIN_FREE_BYTES > free_bytes) {
+    const uint64_t reserve = ota_model_reserve_bytes();
+    if ((uint64_t)st.st_size + reserve > free_bytes) {
         DeleteFile(staged);
         msg = "Neural Network File not installed: " + std::to_string((long)st.st_size) +
-              " bytes would leave less than " + std::to_string(OTA_MODEL_MIN_FREE_BYTES / 1024) +
+              " bytes would leave less than " + std::to_string((unsigned long)((reserve + 1023) / 1024)) +
               " KiB free in the settings partition (" + std::to_string((unsigned long)(free_bytes / 1024)) +
-              " KiB free). Delete an unused model from " STORAGE_SETTINGS_MOUNT " first, or put the model on "
-              "the card's read-only partition (" STORAGE_MODELS_DIR ") with tools/sdcard.";
+              " KiB free; " + std::to_string(OTA_MODEL_MIN_FREE_BYTES / 1024) +
+              " KiB plus room to replace the reference image). Delete an unused model from " STORAGE_SETTINGS_MOUNT
+              " first, or put the model on the card's read-only partition (" STORAGE_MODELS_DIR ") with tools/sdcard.";
         return "507 Insufficient Storage";
     }
 

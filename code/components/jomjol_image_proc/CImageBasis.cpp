@@ -10,6 +10,8 @@
 #include "esp_system.h"
 
 #include <cstring>
+#include <stdio.h>
+#include <unistd.h>
 
 #include <math.h>
 #include <algorithm>
@@ -754,24 +756,75 @@ CImageBasis::~CImageBasis()
 }
 
 
-void CImageBasis::SaveToFile(std::string _imageout)
+// stbi_write_*_to_func target: the file, and whether every write went through
+struct ImageCheckedWrite {
+    FILE *f;
+    bool ok;
+};
+
+static void image_checked_write(void *context, void *data, int size)
+{
+    ImageCheckedWrite *w = (ImageCheckedWrite *)context;
+    if (w->ok && size > 0 && fwrite(data, 1, (size_t)size, w->f) != (size_t)size) {
+        w->ok = false;
+    }
+}
+
+bool ImageWriteFileChecked(const std::string &path, bool jpg, int w, int h, int comp, const void *data, int quality)
+{
+    if (data == NULL || w <= 0 || h <= 0 || comp <= 0) {
+        return false;
+    }
+    FILE *f = fopen(path.c_str(), "wb");
+    if (f == NULL) {
+        ESP_LOGE(TAG, "Cannot create %s", path.c_str());
+        return false;
+    }
+    ImageCheckedWrite ctx = {f, true};
+    int r;
+    if (jpg) {
+        r = stbi_write_jpg_to_func(image_checked_write, &ctx, w, h, comp, data, quality);
+    }
+    else {
+        r = stbi_write_bmp_to_func(image_checked_write, &ctx, w, h, comp, data);
+    }
+    if (fclose(f) != 0) {
+        ctx.ok = false;
+    }
+    if (r == 0 || !ctx.ok) {
+        ESP_LOGE(TAG, "Writing %s failed (card or partition full?)", path.c_str());
+        unlink(path.c_str());
+        return false;
+    }
+    return true;
+}
+
+
+bool CImageBasis::SaveToFile(std::string _imageout)
 {
     string typ = getFileType(_imageout);
+    bool ok = false;
+
+    if (rgb_image == NULL) {
+        ESP_LOGE(TAG, "SaveToFile %s: no image", _imageout.c_str());
+        return false;
+    }
 
     RGBImageLock();
 
     if ((typ == "jpg") || (typ == "JPG"))       // CAUTION PROBLEMATIC IN ESP32
     {
-        stbi_write_jpg(_imageout.c_str(), width, height, channels, rgb_image, 0);
+        ok = ImageWriteFileChecked(_imageout, true, width, height, channels, rgb_image, 0);
     }
  
 #ifndef STBI_ONLY_JPEG
     if ((typ == "bmp") || (typ == "BMP"))
     {
-        stbi_write_bmp(_imageout.c_str(), width, height, channels, rgb_image);
+        ok = ImageWriteFileChecked(_imageout, false, width, height, channels, rgb_image, 0);
     }
 #endif
     RGBImageRelease();
+    return ok;
 }
 
 
