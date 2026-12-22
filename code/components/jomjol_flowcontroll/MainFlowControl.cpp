@@ -19,6 +19,7 @@
 #include "ClassControllCamera.h"
 
 #include "ClassFlowControll.h"
+#include "flow_card_gate.h"
 
 #include "ClassLogFile.h"
 #include "server_GPIO.h"
@@ -498,10 +499,20 @@ esp_err_t handler_get_heap(httpd_req_t *req)
     return ESP_OK;
 }
 
-// 503 reply for API endpoints that need the SD card (flow, config.ini)
-static esp_err_t send_sdcard_missing(httpd_req_t *req, const char *endpoint)
+// Card state for the endpoints that start, initialise or need the flow (boot flags, see flow_card_gate.h): with
+// either card flag app_main does not start the flow task, so these endpoints must not start or initialise it either.
+static FlowCardState flow_card_state_now(void)
 {
-    std::string msg = std::string("SD card missing: REST API ") + endpoint + " not available";
+    return flowCardState(isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING),
+                         isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_CHECK_BAD));
+}
+
+// 503 reply for API endpoints that need a usable SD card (flow), sent while flow_card_state_now() != FLOW_CARD_USABLE:
+// "SD card missing: ..." or "SD card failed the card check: ...". Sets Access-Control-Allow-Origin itself, so call it
+// before the handler sets that header (a second copy of it breaks CORS).
+static esp_err_t send_sdcard_unusable(httpd_req_t *req, const std::string &endpoint)
+{
+    std::string msg = flowCardUnusableMessage(flow_card_state_now(), endpoint);
     httpd_resp_set_status(req, "503 Service Unavailable");
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -516,8 +527,10 @@ esp_err_t handler_init(httpd_req_t *req)
     ESP_LOGD(TAG, "handler_doinit uri: %s", req->uri);
 #endif
 
-    if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING)) { // No card: the flow (scheduled capture + AI reading) does not run without one
-        return send_sdcard_missing(req, "/doinit");
+    // No card, or a card that failed the card check: the flow (scheduled capture + AI reading) does not run, and
+    // InitFlow() must not set it up either (it would also start the flow's MQTT service)
+    if (flow_card_state_now() != FLOW_CARD_USABLE) {
+        return send_sdcard_unusable(req, "/doinit");
     }
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -585,6 +598,10 @@ esp_err_t handler_flow_start(httpd_req_t *req)
 #endif
 
     ESP_LOGD(TAG, "handler_flow_start uri: %s", req->uri);
+
+    if (flow_card_state_now() != FLOW_CARD_USABLE) { // No flow task without a usable card: 503 with the reason
+        return send_sdcard_unusable(req, "/flow_start");
+    }
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 
@@ -658,9 +675,9 @@ esp_err_t handler_json(httpd_req_t *req)
             httpd_resp_send(req, NULL, 0);
         }
     }
-    else if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING))
+    else if (flow_card_state_now() != FLOW_CARD_USABLE) // No flow without a usable card: say why, not "not (yet)"
     {
-        return send_sdcard_missing(req, "/json");
+        return send_sdcard_unusable(req, "/json");
     }
     else
     {
@@ -972,9 +989,9 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
         /* Respond with an empty chunk to signal HTTP response completion */
         httpd_resp_sendstr_chunk(req, NULL);
     }
-    else if (isSetSystemStatusFlag(SYSTEM_STATUS_SDCARD_MISSING))
+    else if (flow_card_state_now() != FLOW_CARD_USABLE) // No flow without a usable card: say why, not "not (yet)"
     {
-        return send_sdcard_missing(req, "/value");
+        return send_sdcard_unusable(req, "/value");
     }
     else
     {
@@ -1010,6 +1027,13 @@ esp_err_t handler_editflow(httpd_req_t *req)
 #endif
             _task = std::string(_valuechar);
         }
+    }
+
+    // Flow steps (test_take, test_align) and card file copies (copy, cutref) need a usable card; the list tasks
+    // answer without one (empty lists), cam_settings only changes the camera settings in RAM
+    if (flowCardNeededForEditflowTask(_task) && (flow_card_state_now() != FLOW_CARD_USABLE))
+    {
+        return send_sdcard_unusable(req, "/editflow?task=" + _task);
     }
 
     if (_task.compare("namenumbers") == 0)
@@ -1781,6 +1805,10 @@ esp_err_t handler_prevalue(httpd_req_t *req)
     char _query[100];
     char _numbersname[50] = "default";
     char _value[20] = "";
+
+    if (flow_card_state_now() != FLOW_CARD_USABLE) { // The flow (post-processing) is never set up without a usable card
+        return send_sdcard_unusable(req, "/setPreValue");
+    }
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 

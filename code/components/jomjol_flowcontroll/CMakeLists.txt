@@ -1,7 +1,10 @@
 FILE(GLOB_RECURSE app_sources ${CMAKE_CURRENT_SOURCE_DIR}/*.*)
+# Host tests (test/host) are built by test/host/build.sh, never into the firmware
+FILE(GLOB_RECURSE test_sources ${CMAKE_CURRENT_SOURCE_DIR}/test/*.*)
+if(test_sources)
+    list(REMOVE_ITEM app_sources ${test_sources})
+endif()
 
 idf_component_register(SRCS ${app_sources}
                     INCLUDE_DIRS "."
                     REQUIRES esp_timer esp_wifi jomjol_tfliteclass jomjol_helper jomjol_controlcamera jomjol_mqtt jomjol_influxdb jomjol_webhook jomjol_fileserver_ota jomjol_image_proc jomjol_wlan openmetrics jomjol_storage nvs_flash jomjol_syslog)
-
-

@@ -1021,7 +1021,7 @@ esp_err_t ClassFlowControll::GetJPGStream(std::string _fn, httpd_req_t *req)
 
 string ClassFlowControll::getNumbersName()
 {
-    return flowpostprocessing ? flowpostprocessing->getNumbersName() : ""; // NULL until the flow is initialised (never without SD card)
+    return flowpostprocessing ? flowpostprocessing->getNumbersName() : ""; // NULL until the flow is initialised (never without a usable SD card)
 }
 
 string ClassFlowControll::getJSON()

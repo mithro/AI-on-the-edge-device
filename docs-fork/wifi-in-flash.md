@@ -605,10 +605,20 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   capture (like /capture), but only when no flow task is starting up (doInit,
   delayed start after a crash), which may use the camera: then it answers 503
   "Flow initialising"; /metrics sends the device metrics (no sequence metrics).
-  Without card /json, /value and /doinit reply 503 "SD card missing"; /ota with a
+  Without a usable card (SDCARD_MISSING or SDCARD_CHECK_BAD: the flow task is not
+  started) the endpoints that start, initialise or need the flow reply 503 and never
+  call InitFlow(): /doinit, /json, /value, /flow_start, /setPreValue(.html) and
+  /editflow?task=test_take|test_align|copy|cutref (flow steps, card file copies).
+  The text is "SD card missing: REST API <endpoint> not available" without a card
+  and "SD card failed the card check: REST API <endpoint> not available" with a
+  card that failed it (jomjol_flowcontroll/flow_card_gate.cpp, host tests in
+  jomjol_flowcontroll/test/host). Before, a card that failed the check let /doinit
+  run InitFlow() (and start the flow's MQTT service) and /json, /value answered
+  403 "Flow not (yet) started". /ota with a
   .zip/.bin replies 503 pointing to /ota_direct (also with a card that failed the
   R/W check); /editflow?task=data|tflite reply
-  with an empty list, ?task=namenumbers with an empty string. The error page
+  with an empty list, ?task=namenumbers with an empty string, ?task=cam_settings
+  only changes the camera settings in RAM. The error page
   served for "/" without a usable card (missing, or failed the R/W check) only
   offers Reboot and mentions /ota_direct.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
