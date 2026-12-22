@@ -259,7 +259,9 @@ respected) before the bytes are used:
   released too, then the copy is sent over HTTP, so the camera is off during the network transfer
   (at 20 MHz with the camera awake for the send the bench got truncated pictures, above).
   CaptureToHTTP() owns the flash LED: /capture_with_flashlight passes its `delay` (default 2500 ms;
-  `delay=0` becomes 1 ms, i.e. flash on with no wait of its own) and CaptureToHTTP() switches the
+  `delay=0` becomes 1 ms, i.e. flash on with no wait of its own; at most 10000 ms, a larger value
+  is capped to 10000 ms with a warning in the log, because the wait runs with the camera lock held
+  and a flow round, a stream or a settings change waits for it) and CaptureToHTTP() switches the
   flash on under the camera lock after the wake, waits the delay before the grab (it counts towards
   the settle wait) and switches it off right after the grab, before anything is sent, also when the
   grab fails. Before, the handler switched the flash on before taking the camera lock (before the
@@ -270,6 +272,13 @@ respected) before the bytes are used:
   never ran with the camera awake; what did run with it awake was the JPEG decode and the traffic
   of other tasks meanwhile (web server, the MQTT client's own task: e.g. the broker's PUBACK for the
   "Take Image" status published just before the capture). The flash LED goes off with the camera.
+  A flow capture without a picture (any result but ESP_OK: a first failed wake, camera switched off
+  via diag or not initialised, camera lock busy, no raw image buffer, or a decoded picture whose
+  size differs from the raw image's, e.g. after the camera resolution was changed without a reboot:
+  the raw image is allocated at start, so the new size needs a reboot) skips the rest of the round
+  and does not count as a round with an image for the wake reboot guard. Size and buffer problems
+  are logged once until they clear (the flow's "rest of this round skipped" line still comes every
+  round); no partial or mixed picture is copied.
 - No PSRAM for the copy (one warning with the free memory): the old way, the bytes are sent or
   decoded from the frame buffer with the camera awake and the lock held.
 - CaptureToFile() (/save) writes the frame buffer to the card with the camera awake (no network).

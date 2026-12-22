@@ -26,13 +26,43 @@ static const char *TAG = "TAKEIMAGE";
 
 void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
 {
-    // in case the image is flipped, it must be reset here //
-    rawImage->width = CCstatus.ImageWidth;
-    rawImage->height = CCstatus.ImageHeight;
+    if (rawImage == NULL)
+    {
+        captureSkipped = true;
+        return;
+    }
+
+    // In case the image was flipped (ClassFlowAlignment swaps width and height), it is reset here to the size its
+    // buffer was allocated with (ReadParameter()). Not to CCstatus: the camera's resolution may have changed since
+    // (without a reboot) and a larger size would overflow the buffer. A new size is not reallocated here either: the
+    // alignment's tmpImage (shared PSRAM region) and the other images are sized at start. The capture then gets a
+    // picture of another size and gives no picture (round skipped) until the next reboot.
+    if ((CCstatus.ImageWidth != rawImageWidth) || (CCstatus.ImageHeight != rawImageHeight))
+    {
+        if (!rawSizeChangeLogged)
+        {
+            rawSizeChangeLogged = true;
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Camera picture size " + std::to_string(CCstatus.ImageWidth) + "x" +
+                                                       std::to_string(CCstatus.ImageHeight) +
+                                                       " differs from the raw image allocated at start (" +
+                                                       std::to_string(rawImageWidth) + "x" +
+                                                       std::to_string(rawImageHeight) +
+                                                       "): the new size takes effect after a reboot (logged once)");
+        }
+    }
+    else
+    {
+        rawSizeChangeLogged = false;
+    }
+    rawImage->width = rawImageWidth;
+    rawImage->height = rawImageHeight;
 
     ESP_LOGD(TAG, "flash_duration: %d", flash_duration);
 
-    captureSkipped = (Camera.CaptureToBasisImage(rawImage, flash_duration) == ESP_ERR_NOT_FINISHED);
+    // Anything but ESP_OK: no picture in rawImage (wake failed once, camera off or busy, a picture of another size,
+    // no buffer, ...): the rest of the round is skipped (ClassFlowControll::doFlow(), CaptureSkipped())
+    const esp_err_t result = Camera.CaptureToBasisImage(rawImage, flash_duration);
+    captureSkipped = (result != ESP_OK);
 
     time(&TimeImageTaken);
     localtime(&TimeImageTaken);
@@ -551,6 +581,9 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
 
     rawImage = new CImageBasis("rawImage");
     rawImage->CreateEmptyImage(CCstatus.ImageWidth, CCstatus.ImageHeight, 3);
+    rawImageWidth = CCstatus.ImageWidth; // the size the buffer holds (takePictureWithFlash())
+    rawImageHeight = CCstatus.ImageHeight;
+    rawSizeChangeLogged = false;
 
     return true;
 }
@@ -625,20 +658,6 @@ esp_err_t ClassFlowTakeImage::SendRawJPG(httpd_req_t *req)
     localtime(&TimeImageTaken);
 
     return Camera.CaptureToHTTP(req, flash_duration);
-}
-
-ImageData *ClassFlowTakeImage::SendRawImage(void)
-{
-    CImageBasis *zw = new CImageBasis("SendRawImage", rawImage);
-    ImageData *id;
-    int flash_duration = (int)(CCstatus.WaitBeforePicture * 1000);
-    Camera.CaptureToBasisImage(zw, flash_duration);
-    time(&TimeImageTaken);
-    localtime(&TimeImageTaken);
-
-    id = zw->writeToMemoryAsJPG();
-    delete zw;
-    return id;
 }
 
 time_t ClassFlowTakeImage::getTimeImageTaken(void)

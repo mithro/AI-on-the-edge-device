@@ -462,8 +462,9 @@ bool ClassFlowControll::doFlow(string time)
             LogFile.WriteHeapInfo("ClassFlowControll::doFlow");
         #endif
 
-        // Camera wake failed (first time in a row): no image, so the rest of the round is skipped (nothing is read
-        // or published from an empty image); the next round tries again, a second failure reboots
+        // No camera image (CaptureToBasisImage() not ESP_OK: e.g. the camera wake failed for the first time in a row,
+        // the camera is off or busy, a picture of another size): the rest of the round is skipped (nothing is read
+        // or published from an empty image); the next round tries again (a second wake failure in a row reboots)
         if ((FlowControll[i] == flowtakeimage) && flowtakeimage->CaptureSkipped()) {
             LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No camera image: rest of this round skipped");
             result = false;

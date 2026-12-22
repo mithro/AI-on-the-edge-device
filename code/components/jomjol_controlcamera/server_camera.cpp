@@ -23,6 +23,10 @@
 
 static const char *TAG = "server_cam";
 
+// /capture_with_flashlight: longest flash wait before the grab (query `delay`, ms). CaptureToHTTP() waits it with the
+// camera lock held, so a larger value would hold up the flow round and every other camera user for that long.
+#define CAPTURE_FLASH_DELAY_MAX_MS 10000
+
 void PowerResetCamera()
 {
 #if CAM_PIN_PWDN == GPIO_NUM_NC // Use reset only if pin is available
@@ -160,6 +164,15 @@ esp_err_t handler_capture_with_light(httpd_req_t *req)
                 if (delay < 0)
                 {
                     delay = 0;
+                }
+                // The flash wait runs with the camera lock held (CaptureToHTTP()): every other camera user (flow
+                // round, stream, settings) waits for it, so it is capped (a longer query value gives the cap)
+                if (delay > CAPTURE_FLASH_DELAY_MAX_MS)
+                {
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "handler_capture_with_light: delay " +
+                                                               std::to_string(delay) + " ms capped to " +
+                                                               std::to_string(CAPTURE_FLASH_DELAY_MAX_MS) + " ms");
+                    delay = CAPTURE_FLASH_DELAY_MAX_MS;
                 }
             }
         }

@@ -1889,11 +1889,49 @@ static esp_err_t flowWakeFailedLocked(CameraLockGuard &lock, const char *what)
     return ESP_FAIL;
 }
 
+// true if _Image is an RGB image whose buffer holds its width x height x 3 bytes (its allocation, getMemsize()); else
+// one error line (until a target fits again) and false. Flow task only.
+static bool captureTargetFits(CImageBasis *_Image, const char *who)
+{
+    static std::atomic<bool> targetLogged{false};
+    const int w = _Image->width;
+    const int h = _Image->height;
+    const int64_t need = (int64_t)w * (int64_t)h * 3;
+    const int have = _Image->getMemsize();
+    if ((_Image->rgb_image != NULL) && (_Image->channels == 3) && (w > 0) && (h > 0) && (need <= (int64_t)have))
+    {
+        targetLogged.store(false);
+        return true;
+    }
+    if (!targetLogged.exchange(true))
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(who) + ": raw image " + std::to_string(w) + "x" +
+                                                    std::to_string(h) + "x" + std::to_string(_Image->channels) +
+                                                    (_Image->rgb_image ? "" : " without a buffer") + " does not fit "
+                                                    "its " + std::to_string(have) +
+                                                    " byte buffer (RGB needed): no picture (logged once until it "
+                                                    "fits again)");
+    }
+    return false;
+}
+
 esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 {
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("CaptureToBasisImage - Start");
 #endif
+
+    // Any return other than ESP_OK means no picture in _Image: the flow skips the rest of the round
+    // (ClassFlowTakeImage::CaptureSkipped()) and the round does not count as one with an image (FlowRoundDone()).
+    // flowCaptureOk is only used by the flow task (here and FlowRoundDone()), so it is cleared before the lock
+    flowCaptureOk = false;
+
+    // The target must have an RGB buffer that holds its own width x height (EmptyImage() and the copy below write
+    // that much): no buffer or a size the buffer was not allocated for, no picture
+    if ((_Image == NULL) || !captureTargetFits(_Image, "CaptureToBasisImage"))
+    {
+        return ESP_FAIL;
+    }
 
     _Image->EmptyImage(); // Delete previous stored raw image -> black image
 
@@ -1904,7 +1942,6 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
         lockTimeout("CaptureToBasisImage");
         return ESP_FAIL;
     }
-    flowCaptureOk = false;
     if (cameraOff("CaptureToBasisImage")) // switched off on purpose: no frame, no reboot
     {
         return ESP_FAIL;
@@ -2011,6 +2048,7 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
                 }
             }
             delete _zwImage;
+            flowCaptureOk = false; // no picture
             lock.unlock(); // task_reboot deletes this (flow) task: it must not own the camera lock then
             doReboot();
             return ESP_FAIL;
@@ -2019,6 +2057,7 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     else
     {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: Can't allocate _zwImage");
+        flowCaptureOk = false; // no picture (returned below, after the frame buffer)
     }
 
     if (pic)
@@ -2055,43 +2094,44 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 
     if (_zwImage == NULL)
     {
-        return ESP_OK;
+        return ESP_FAIL; // no picture (flowCaptureOk cleared above)
     }
 
     stbi_uc *p_target;
     stbi_uc *p_source;
-    const int channels = 3; // LoadFromMemory() decodes to RGB (STBI_rgb); _Image is RGB
-    // Copy only what both images hold (each with its own row length): the decoded picture, the target image and the
-    // size the camera was set to can differ (resolution changed in between, a JPEG of another size): no overflow
-    const int width = std::min(camWidth, std::min(_zwImage->width, _Image->width));
-    const int height = std::min(camHeight, std::min(_zwImage->height, _Image->height));
-    static bool sizeMismatchLogged = false; // one warning until the sizes match again
-    if ((_zwImage->width != camWidth) || (_zwImage->height != camHeight) || (_Image->width != camWidth) ||
-        (_Image->height != camHeight))
+    const int channels = 3; // LoadFromMemory() decodes to RGB (STBI_rgb); _Image is RGB (captureTargetFits())
+    if (_zwImage->rgb_image == NULL)
     {
-        if (!sizeMismatchLogged)
-        {
-            sizeMismatchLogged = true;
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CaptureToBasisImage: picture sizes differ (camera " +
-                                                       std::to_string(camWidth) + "x" + std::to_string(camHeight) +
-                                                       ", decoded " + std::to_string(_zwImage->width) + "x" +
-                                                       std::to_string(_zwImage->height) + ", target " +
-                                                       std::to_string(_Image->width) + "x" +
-                                                       std::to_string(_Image->height) + "): only " +
-                                                       std::to_string((width > 0) ? width : 0) + "x" +
-                                                       std::to_string((height > 0) ? height : 0) + " copied");
-        }
-    }
-    else
-    {
-        sizeMismatchLogged = false;
-    }
-    if ((_Image->rgb_image == NULL) || (_zwImage->rgb_image == NULL) || (_Image->channels != channels))
-    {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: no RGB image buffer to copy the picture into");
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: no decoded picture to copy");
         delete _zwImage;
+        flowCaptureOk = false; // no picture
         return ESP_FAIL;
     }
+    // The decoded picture must have the target's size: a picture of another size (the camera's resolution changed
+    // since the target was allocated, without a reboot) is not copied, so no mixed or cut picture is read;
+    // the round is skipped. One warning until a picture of the right size comes again.
+    static std::atomic<bool> sizeMismatchLogged{false};
+    if ((_zwImage->width != _Image->width) || (_zwImage->height != _Image->height))
+    {
+        if (!sizeMismatchLogged.exchange(true))
+        {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CaptureToBasisImage: picture size " +
+                                                       std::to_string(_zwImage->width) + "x" +
+                                                       std::to_string(_zwImage->height) + " (camera set to " +
+                                                       std::to_string(camWidth) + "x" + std::to_string(camHeight) +
+                                                       ") differs from the raw image's " +
+                                                       std::to_string(_Image->width) + "x" +
+                                                       std::to_string(_Image->height) +
+                                                       ": no picture, rounds skipped (logged once until the sizes "
+                                                       "match again; the raw image is allocated at start: reboot)");
+        }
+        delete _zwImage;
+        flowCaptureOk = false; // no picture
+        return ESP_FAIL;
+    }
+    sizeMismatchLogged.store(false);
+    const int width = _Image->width;
+    const int height = _Image->height;
 
 #ifdef DEBUG_DETAIL_ON
     std::string _zw = "Targetimage: " + std::to_string((int)_Image->rgb_image) + " Size: " + std::to_string(_Image->width) + ", " + std::to_string(_Image->height);
@@ -2103,8 +2143,8 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     {
         for (int y = 0; y < height; ++y)
         {
-            p_target = _Image->rgb_image + (channels * (y * _Image->width + x));
-            p_source = _zwImage->rgb_image + (channels * (y * _zwImage->width + x));
+            p_target = _Image->rgb_image + (channels * (y * width + x));
+            p_source = _zwImage->rgb_image + (channels * (y * width + x));
 
             for (int c = 0; c < channels; c++)
             {
