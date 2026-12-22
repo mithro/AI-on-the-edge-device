@@ -590,6 +590,10 @@ extern "C" void app_main(void)
                         sensor_t * s = esp_camera_sensor_get();
                         sprintf(caminfo, "PID: 0x%02x, VER: 0x%02x, MIDL: 0x%02x, MIDH: 0x%02x", s->id.PID, s->id.VER, s->id.MIDH, s->id.MIDL);
                         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Camera info: " + std::string(caminfo));
+
+                        // Idle power-down until the first capture (or until config.ini is read): the running
+                        // camera disturbs WiFi (docs-fork/wifi-in-flash.md "Camera idle power-down")
+                        Camera.IdlePowerDown();
                     }
                 }
             }

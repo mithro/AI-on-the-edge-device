@@ -2,6 +2,7 @@
 #include <string>
 #include <vector>
 #include <regex>
+#include <cstdlib>
 
 #include "ClassFlowTakeImage.h"
 #include "Helper.h"
@@ -71,6 +72,10 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
         // Paragraph does not fit TakeImage
         return false;
     }
+
+    // Defaults when the line is missing (also on a config reload that removed it)
+    bool cameraPowerDownIdle = true;
+    int camXclkMHz = CAMERA_XCLK_MHZ_DEFAULT;
 
     while (this->getNextLine(pfile, &aktparamgraph) && !this->isNewParagraph(aktparamgraph))
     {
@@ -495,6 +500,26 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
             }
         }
 
+        else if ((toUpper(splitted[0]) == "CAMERAPOWERDOWNIDLE") && (splitted.size() > 1))
+        {
+            cameraPowerDownIdle = alphanumericToBoolean(splitted[1]);
+        }
+
+        else if ((toUpper(splitted[0]) == "CAMXCLKFREQ") && (splitted.size() > 1))
+        {
+            char *end = NULL;
+            const long mhz = strtol(splitted[1].c_str(), &end, 10);
+            if ((end != splitted[1].c_str()) && (*end == '\0') && ((mhz == 8) || (mhz == 10) || (mhz == 16) || (mhz == 20)))
+            {
+                camXclkMHz = (int)mhz;
+            }
+            else
+            {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CamXclkFreq = " + splitted[1] + " not supported (8, 10, 16 or 20 MHz), using " +
+                                                           std::to_string(CAMERA_XCLK_MHZ_DEFAULT));
+            }
+        }
+
         else if ((toUpper(splitted[0]) == "DEMO") && (splitted.size() > 1))
         {
             CCstatus.DemoMode = alphanumericToBoolean(splitted[1]);
@@ -505,8 +530,14 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
         }
     }
 
+    Camera.SetIdlePowerDownConfig(cameraPowerDownIdle);
+    Camera.SetXclkMHz(camXclkMHz, false); // a running camera at another clock is re-initialised now
+
     Camera.setSensorDatenFromCCstatus(); // CCstatus >>> Kamera
     Camera.SetQualityZoomSize(CCstatus.ImageQuality, CCstatus.ImageFrameSize, CCstatus.ImageZoomEnabled, CCstatus.ImageZoomOffsetX, CCstatus.ImageZoomOffsetY, CCstatus.ImageZoomSize, CCstatus.ImageVflip);
+
+    // Idle power-down (CameraPowerDownIdle) until the first capture: setSensorDatenFromCCstatus() woke the camera
+    Camera.IdlePowerDown();
 
     rawImage = new CImageBasis("rawImage");
     rawImage->CreateEmptyImage(CCstatus.ImageWidth, CCstatus.ImageHeight, 3);

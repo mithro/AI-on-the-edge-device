@@ -132,6 +132,8 @@ function ParseConfig() {
     ParamAddValue(param, catname, "CamZoomOffsetY");
     ParamAddValue(param, catname, "CamZoomSize");
     ParamAddValue(param, catname, "LEDIntensity");
+    ParamAddValue(param, catname, "CamXclkFreq");          // fork: camera clock in MHz (8, 10, 16, 20)
+    ParamAddValue(param, catname, "CameraPowerDownIdle");  // fork: camera powered down between captures (WiFi)
     ParamAddValue(param, catname, "Demo");
 
     var catname = "Alignment";
@@ -381,6 +383,16 @@ function ParseConfig() {
         param["System"]["AllowedHosts"]["found"] = true;
         param["System"]["AllowedHosts"]["enabled"] = false;
         param["System"]["AllowedHosts"]["value1"] = "";
+    }
+
+    // fork: camera clock and idle power-down, firmware defaults if missing (old config.ini)
+    var takeImageDefaults = {"CamXclkFreq": "20", "CameraPowerDownIdle": "true"};
+    for (var takeImageName in takeImageDefaults) {
+        if (param["TakeImage"][takeImageName]["found"] == false) {
+            param["TakeImage"][takeImageName]["found"] = true;
+            param["TakeImage"][takeImageName]["enabled"] = true; // same as the firmware default
+            param["TakeImage"][takeImageName]["value1"] = takeImageDefaults[takeImageName];
+        }
     }
 
     // Downward compatibility: Create RSSIThreshold if not available

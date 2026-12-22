@@ -393,7 +393,7 @@ esp_err_t setCFstatusToCam(void)
     {
         return ESP_FAIL;
     }
-    sensor_t *s = esp_camera_sensor_get();
+    sensor_t *s = Camera.SensorAwake("setCFstatusToCam"); // wakes a camera powered down between captures
 
     if (s != NULL)
     {

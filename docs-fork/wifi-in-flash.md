@@ -116,14 +116,32 @@ context switch, see code/sdkconfig.defaults) has two more endpoints, code/main/s
   shares SD D1: not in the 1-line mode this build uses), mDNS, SNTP, heap, uptime. Parameters
   switch parts off until reboot (camera=init undoes camera=deinit); guarded as /api/v1/wifi?ps=
   (basic auth, else basic_auth_host_ok()); all values are checked before anything changes (400);
-  they run in the order camera, sd, led, mdns, sntp, and `actions` gives each result and error code:
+  they run in the order camera, xclk_mhz, camera_idle, wake_settle_ms, burst, sd, led, mdns, sntp,
+  and `actions` gives each result and error code. The `camera` object also shows the XCLK setting
+  (`xclk_mhz`, from config.ini `xclk_mhz_config`, diag `xclk_mhz_override`, `xclk_mhz_running`: 0
+  while stopped), the PWDN level and `idle_power_down` (setting in force, config / override, driver
+  up, asleep, running streams, settle time, wakes / wake failures / power-downs since boot, last and
+  longest wake in ms); `heap_dma_largest` is the largest free DMA-capable block (a wake needs 32 KB):
   - `camera=deinit`: waits for a running capture (camera lock, up to 20 s; else ESP_ERR_TIMEOUT and
     nothing changed), then esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel) and the
     XCLK LEDC timer paused. Until `camera=init`, every capture (flow round, /capture, /stream, ...)
     fails with one log line and no reboot; the flow rounds go on with an empty image.
     `camera=init`: under the camera lock, PowerResetCamera() + InitCam() as at boot, then one frame
-    grab. Every esp_camera_fb_get() / fb_return() pair, sensor access and init / deinit holds the
-    camera lock, so neither can free the driver under the flow task.
+    grab; the configured sensor settings are applied again. Every esp_camera_fb_get() / fb_return()
+    pair, sensor access and init / deinit holds the camera lock, so neither can free the driver under
+    the flow task.
+  - `xclk_mhz=8|10|16|20`: camera clock until reboot (wins over config.ini CamXclkFreq). A running
+    camera is re-initialised at once (`"applied":"now"`), a powered-down one uses it at its next wake
+    (`"next_wake"`).
+  - `camera_idle=on|off`: idle power-down until reboot (wins over config.ini CameraPowerDownIdle).
+    `on` powers the camera down now (unless a stream runs); `off` wakes it now and it stays running,
+    as in stock v16.1.0, for A/B tests.
+  - `wake_settle_ms=auto|0..10000`: wait from a wake to the first frame, until reboot (auto: 1000 ms
+    at 20 MHz, scaled by 20 / XCLK MHz).
+  - `burst=1..30`: N frames back to back under the camera lock (wakes the camera first, no settle
+    wait, no flash LED, powered down afterwards if the idle power-down is on): `wake_ms`,
+    `total_ms` and per frame the esp_camera_fb_get() time and JPEG size; for pinging during
+    captures. The first frame can be one queued before (about 0 ms). Stops at a missing frame (4 s).
   - `sd=unmount`: under the card lock (waits up to 30 s for a card access): the card is marked
     failed (partitions read as unmounted, FatFS calls fail with STA_NOINIT, raw I/O refused; no
     flush, no card writes), SDMMC host deinit (card and module clock stopped), the slot's pins reset
@@ -135,6 +153,41 @@ context switch, see code/sdkconfig.defaults) has two more endpoints, code/main/s
     Camera.LightOnOff() does nothing (the flow and /lighton cannot turn it on), until reboot.
   - `mdns=off`: mdns_free(); `sntp=off`: esp_netif_sntp_deinit().
   - httpd cannot be switched off (it serves the request).
+
+## Camera idle power-down
+Bench result (22 Dec 2026, ESP32-CAM AI-Thinker, OV2640, AP on channel 6): with the camera
+initialised and idle (XCLK 20 MHz on GPIO0, one frame buffer, nothing reading frames) WiFi lost
+25-75 % of pings (RTT 1.3-1.6 s); after `camera=deinit` 0-1 %. CPU load and the SD card made no
+difference. Stock v16.1.0 initialises the camera once at boot and leaves it running the same way.
+
+So between captures the camera is powered down (config.ini [TakeImage] `CameraPowerDownIdle`,
+default true): esp_camera_deinit() (I2S DMA, frame buffers, SCCB driver freed, XCLK LEDC channel
+stopped with GPIO0 driven low), XCLK LEDC timer paused, PWDN (GPIO32) high. Every capture (flow
+round, /capture, /img_tmp/raw.jpg, /save, reference image pages, burst) and every sensor setting
+wakes it under the camera lock: PWDN low, esp_camera_init() (the boot path: XCLK, SCCB probe with
+a PWDN pulse, sensor reset and register table, frame buffer), then the CCstatus settings again
+(setSensorDatenFromCCstatus() and SetQualityZoomSize(): frame size, quality, brightness / contrast /
+saturation, sharpness, special effect, AEC / AGC / AWB and their values, mirror / flip, zoom
+window). Estimated wake time about 0.5 s (100 ms + init with about 200 SCCB writes + 100 ms +
+settings with 100 ms delay); measured values are in /api/v1/diag (`last_wake_ms`). The frame is
+taken only `settle_ms` after the wake (1000 ms at 20 MHz, scaled by 20 / XCLK MHz), so exposure, gain
+and white balance have settled; the flash LED wait (WaitBeforeTakingPicture, at least 1 s in the
+flow) counts towards it, so flow rounds pay only the wake. The stale frame from the start is
+dropped as before (fb_get / fb_return / fb_get). /stream keeps the camera awake until it ends.
+The flow task powers it down after the capture, after config.ini is read and after the boot check.
+
+A failed wake is tried once more after a PWDN reset (100 ms high); if that fails too, the flow
+capture reboots (as stock does for a camera that gives no frame) and HTTP captures answer 500; the
+next capture tries again. The log line gives the largest free DMA block: a wake allocates about
+32 KB of internal DMA memory (8 x 4 KB JPEG DMA buffer) and 61 KB in PSRAM each time.
+
+Camera clock: config.ini [TakeImage] `CamXclkFreq` (8, 10, 16, 20 MHz, default 20 as stock).
+Some harmonic of each of these clocks falls inside every 2.4 GHz channel, so the clock alone is no
+cure; it is there for A/B tests and for modules with image artefacts at 20 MHz.
+
+Note: PowerResetCamera() (server_camera.cpp, also stock) does nothing: `#if CAM_PIN_PWDN ==
+GPIO_NUM_NC` compares enum constants in the preprocessor, where both read as 0, so it always takes
+the "no power down pin" branch. esp_camera_init() pulses PWDN itself.
 
 ## Removing the password from the card
 After the import, the card copy and any leftover wlan.ini.tmp / wlan.ini.bak on the card are

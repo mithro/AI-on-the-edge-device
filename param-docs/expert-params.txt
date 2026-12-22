@@ -24,6 +24,8 @@ CamZoom
 CamZoomSize
 CamZoomOffsetX
 CamZoomOffsetY
+CamXclkFreq
+CameraPowerDownIdle
 demo
 SearchFieldX
 SearchFieldY

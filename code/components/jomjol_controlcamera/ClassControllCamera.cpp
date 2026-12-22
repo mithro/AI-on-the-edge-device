@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include "driver/gpio.h"
 #include "esp_timer.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 
 #include "Helper.h"
@@ -25,6 +26,7 @@
 #include <sys/param.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <atomic>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -75,7 +77,7 @@ int xclk = 20; // Orginal value
 int xclk = XCLK_FREQ_MHZ;
 #endif
 
-static bool xclkTimerPaused = false;   // DeinitCam() paused the XCLK LEDC timer
+static bool xclkTimerPaused = false;   // DeinitCam() or the idle power-down paused the XCLK LEDC timer
 
 // Camera lock (see CCamera::Lock()); created in the constructor of the global Camera, before any task uses it
 static StaticSemaphore_t camLockBuffer;
@@ -84,6 +86,25 @@ static SemaphoreHandle_t camLock = NULL;
 static volatile bool camDeinitOnPurpose = false;
 // /api/v1/diag?led=off: LightOnOff() does nothing until reboot
 static volatile bool flashLightDiagOff = false;
+
+// Idle power-down and camera clock (see camera_idle_status_t in ClassControllCamera.h). Written with camLock held;
+// GetIdleStatus() reads them without the lock (bench only).
+static int xclkMhzSetting = xclk;                 // XCLK in force: camera_config.xclk_freq_hz at the next init
+static int xclkMhzConfig = xclk;                  // config.ini CamXclkFreq
+static int xclkMhzOverride = -1;                  // /api/v1/diag?xclk_mhz=, -1 none
+static volatile bool camDriverUp = false;          // esp_camera_init() succeeded, no esp_camera_deinit() since
+static volatile bool idleAsleep = false;           // powered down by the idle power-down (CameraInitSuccessful stays)
+static volatile bool idleConfigured = true;        // config.ini [TakeImage] CameraPowerDownIdle
+static volatile int idleOverride = -1;             // /api/v1/diag?camera_idle=: -1 none, 0 off, 1 on
+static std::atomic<int> streamCount{0};            // running /stream requests: no power-down meanwhile
+static bool sensorSettingsKnown = false;           // CCstatus holds the full sensor settings (set by config.ini)
+static int64_t wakeDoneUs = 0;                     // esp_timer at the end of the last (re)init; 0: settled
+static volatile int settleOverrideMs = -1;         // /api/v1/diag?wake_settle_ms=, -1 automatic
+static volatile uint32_t wakeCount = 0;
+static volatile uint32_t wakeFailCount = 0;
+static volatile uint32_t sleepCount = 0;
+static volatile int lastWakeMs = 0;
+static volatile int maxWakeMs = 0;
 
 // With the camera lock held: true (and one log line) if the camera is switched off on purpose (DeinitCam()) or not
 // initialised, so the caller must not touch the driver. Never reboots: a deliberately stopped camera is no fault.
@@ -155,14 +176,234 @@ CCamera::CCamera(void)
     ledc_init();
 }
 
+static int64_t msSince(int64_t startUs)
+{
+    return (esp_timer_get_time() - startUs) / 1000;
+}
+
+// The idle power-down setting in force (diag override, else config.ini)
+static bool idleActive(void)
+{
+    const int ov = idleOverride;
+    return (ov >= 0) ? (ov == 1) : idleConfigured;
+}
+
+// With the camera lock held: (re)starts the driver (esp_camera_init(), the boot path) at the XCLK setting.
+// ESP_OK: driver running with a known sensor. ESP_ERR_NOT_SUPPORTED: driver running, unknown sensor module.
+// Other errors: esp_camera_init() failed, driver not running.
+static esp_err_t driverInitLocked(void)
+{
+    const TickType_t cam_xDelay = 100 / portTICK_PERIOD_MS;
+
+    if (camDriverUp)
+    {
+        // De-init the running driver (a stopped one: esp_camera_deinit() does nothing)
+        camDriverUp = false;
+        esp_camera_deinit();
+        vTaskDelay(cam_xDelay);
+    }
+    else
+    {
+        esp_camera_deinit(); // nothing left from a failed init (no-op if nothing is allocated)
+    }
+
+    // DeinitCam() or the idle power-down paused the XCLK timer: ledc_timer_config() in esp_camera_init() does not
+    // resume it
+    if (xclkTimerPaused)
+    {
+        ledc_timer_resume(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
+        xclkTimerPaused = false;
+    }
+
+    camera_config.xclk_freq_hz = xclkMhzSetting * 1000000;
+
+    // initialize the camera (also pulses PWDN high-low before the SCCB probe)
+    esp_err_t err = esp_camera_init(&camera_config);
+    vTaskDelay(cam_xDelay);
+
+    if (err != ESP_OK)
+    {
+        return err;
+    }
+
+    camDriverUp = true;
+
+    // Get a reference to the sensor
+    sensor_t *s = esp_camera_sensor_get();
+
+    if (s == NULL)
+    {
+        return ESP_FAIL;
+    }
+
+    CCstatus.CamSensor_id = s->id.PID;
+
+    // Dump camera module, warn for unsupported modules.
+    switch (CCstatus.CamSensor_id)
+    {
+    case OV2640_PID:
+        ESP_LOGI(TAG, "OV2640 camera module detected");
+        return ESP_OK;
+    case OV3660_PID:
+        ESP_LOGI(TAG, "OV3660 camera module detected");
+        return ESP_OK;
+    case OV5640_PID:
+        ESP_LOGI(TAG, "OV5640 camera module detected");
+        return ESP_OK;
+    default:
+        ESP_LOGE(TAG, "Camera module is unknown and not properly supported!");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+}
+
+// With the camera lock held: the sensor settings in CCstatus to the (just initialised) sensor
+static void applySettingsLocked(void)
+{
+    Camera.setSensorDatenFromCCstatus(); // CCstatus >>> Kamera
+    Camera.SetQualityZoomSize(CCstatus.ImageQuality, CCstatus.ImageFrameSize, CCstatus.ImageZoomEnabled,
+                              CCstatus.ImageZoomOffsetX, CCstatus.ImageZoomOffsetY, CCstatus.ImageZoomSize,
+                              CCstatus.ImageVflip);
+}
+
+// With the camera lock held: idle power-down if it is on, no stream runs and the camera is not switched off via
+// /api/v1/diag. esp_camera_deinit() frees I2S DMA, frame buffers and SCCB and stops the XCLK LEDC channel (GPIO0
+// driven low); the XCLK LEDC timer is paused; PWDN high puts the sensor in hardware power-down (no PCLK / data).
+static void sleepLocked(void)
+{
+    if (!camDriverUp || !idleActive() || (streamCount.load() > 0) || camDeinitOnPurpose ||
+        !CCstatus.CameraInitSuccessful)
+    {
+        return;
+    }
+    esp_camera_deinit();
+    camDriverUp = false;
+    xclkTimerPaused = (ledc_timer_pause(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer) == ESP_OK);
+    if (camera_config.pin_pwdn >= 0)
+    {
+        gpio_set_level((gpio_num_t)camera_config.pin_pwdn, 1); // output since the SCCB probe (esp_camera_init())
+    }
+    idleAsleep = true;
+    wakeDoneUs = 0;
+    sleepCount = sleepCount + 1;
+    ESP_LOGD(TAG, "Camera powered down (idle)");
+}
+
+// PWDN high 100 ms, low, 100 ms: hardware power-down reset of the sensor before a second wake attempt
+static void pwdnPulse(void)
+{
+    if (camera_config.pin_pwdn < 0)
+    {
+        return;
+    }
+    gpio_config_t conf = {};
+    conf.pin_bit_mask = 1ULL << camera_config.pin_pwdn;
+    conf.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&conf);
+    gpio_set_level((gpio_num_t)camera_config.pin_pwdn, 1);
+    vTaskDelay(pdMS_TO_TICKS(100));
+    gpio_set_level((gpio_num_t)camera_config.pin_pwdn, 0);
+    vTaskDelay(pdMS_TO_TICKS(100));
+}
+
+// With the camera lock held: wakes a camera powered down by the idle power-down: esp_camera_init() at the XCLK
+// setting (a second try after a PWDN reset), then the sensor settings in CCstatus again. true: driver running.
+// false: not initialised / switched off via /api/v1/diag (no attempt), or both tries failed (driver stopped again,
+// the next capture tries again).
+static bool wakeLocked(const char *who)
+{
+    if (camDriverUp)
+    {
+        return true;
+    }
+    if (camDeinitOnPurpose || !CCstatus.CameraInitSuccessful)
+    {
+        return false;
+    }
+
+    const int64_t t0 = esp_timer_get_time();
+    if (camera_config.pin_pwdn >= 0)
+    {
+        gpio_set_level((gpio_num_t)camera_config.pin_pwdn, 0); // sensor power-up while the driver starts
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    esp_err_t err = driverInitLocked();
+    if (err != ESP_OK)
+    {
+        char buf[48];
+        snprintf(buf, sizeof(buf), "0x%x", (unsigned)err);
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": camera wake failed (" + buf +
+                                                   "), largest free DMA block " +
+                                                   std::to_string(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)) +
+                                                   " bytes; power down reset and retry");
+        pwdnPulse();
+        err = driverInitLocked();
+    }
+    if (err != ESP_OK)
+    {
+        if (camDriverUp) // unknown sensor module: stop the driver again
+        {
+            esp_camera_deinit();
+            camDriverUp = false;
+        }
+        wakeFailCount = wakeFailCount + 1;
+        char buf[48];
+        snprintf(buf, sizeof(buf), "0x%x", (unsigned)err);
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(who) + ": camera wake failed again (" + buf +
+                                                    "), largest free DMA block " +
+                                                    std::to_string(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)) +
+                                                    " bytes, no capture");
+        return false;
+    }
+
+    idleAsleep = false;
+    if (sensorSettingsKnown)
+    {
+        applySettingsLocked();
+    }
+    const int ms = (int)msSince(t0);
+    lastWakeMs = ms;
+    if (ms > maxWakeMs)
+    {
+        maxWakeMs = ms;
+    }
+    wakeCount = wakeCount + 1;
+    wakeDoneUs = esp_timer_get_time();
+    ESP_LOGD(TAG, "Camera woken in %d ms", ms);
+    return true;
+}
+
+// Wait from the end of a wake (or re-init) to the first frame: auto exposure, gain and white balance settle
+static int settleMs(void)
+{
+    const int ov = settleOverrideMs;
+    if (ov >= 0)
+    {
+        return ov;
+    }
+    const int mhz = (camera_config.xclk_freq_hz >= 1000000) ? (camera_config.xclk_freq_hz / 1000000) : xclkMhzSetting;
+    return CAMERA_WAKE_SETTLE_MS * CAMERA_XCLK_MHZ_DEFAULT / ((mhz > 0) ? mhz : CAMERA_XCLK_MHZ_DEFAULT);
+}
+
+// With the camera lock held, before the frame grab: waits until the settle time after the last wake has passed
+// (the flash LED delay counts towards it)
+static void waitSettledLocked(void)
+{
+    if (wakeDoneUs == 0)
+    {
+        return;
+    }
+    const int64_t elapsed = msSince(wakeDoneUs);
+    const int settle = settleMs();
+    if (elapsed < settle)
+    {
+        vTaskDelay(pdMS_TO_TICKS(settle - elapsed));
+    }
+    wakeDoneUs = 0;
+}
+
 esp_err_t CCamera::InitCam(void)
 {
     ESP_LOGD(TAG, "Init Camera");
-
-    TickType_t cam_xDelay = 100 / portTICK_PERIOD_MS;
-
-    CCstatus.ImageQuality = camera_config.jpeg_quality;
-    CCstatus.ImageFrameSize = camera_config.frame_size;
 
     CameraLockGuard lock; // no capture or sensor access while the driver is replaced
     if (!lock.locked())
@@ -171,24 +412,31 @@ esp_err_t CCamera::InitCam(void)
         return ESP_ERR_TIMEOUT;
     }
 
+    if (!sensorSettingsKnown)
+    {
+        // Before config.ini is read (boot): CCstatus starts from the driver defaults. Later (/api/v1/diag?camera=init)
+        // CCstatus keeps the configured settings and they are applied again below.
+        CCstatus.ImageQuality = camera_config.jpeg_quality;
+        CCstatus.ImageFrameSize = camera_config.frame_size;
+    }
+
     // A re-init (camera running before, or stopped via /api/v1/diag): a failure below is logged as such
     const bool wasRunning = CCstatus.CameraInitSuccessful || camDeinitOnPurpose;
 
-    // De-init in case it was already initialized
-    CCstatus.CameraInitSuccessful = false; // until esp_camera_init() below succeeds (no capture on a stopped driver)
-    esp_camera_deinit();
-    vTaskDelay(cam_xDelay);
-    // DeinitCam() paused the XCLK timer: ledc_timer_config() in esp_camera_init() does not resume it
-    if (xclkTimerPaused)
+    CCstatus.CameraInitSuccessful = false; // until the init below succeeds (no capture on a stopped driver)
+    idleAsleep = false;
+
+    esp_err_t err = driverInitLocked();
+
+    if (err == ESP_ERR_NOT_SUPPORTED)
     {
-        ledc_timer_resume(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
-        xclkTimerPaused = false;
+        if (wasRunning)
+        {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Camera re-init found an unknown camera module: captures are "
+                                                    "skipped (no reboot) until a reboot or a successful camera init");
+        }
+        return ESP_FAIL;
     }
-
-    // initialize the camera
-    esp_err_t err = esp_camera_init(&camera_config);
-    vTaskDelay(cam_xDelay);
-
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "Camera Init Failed");
@@ -202,45 +450,13 @@ esp_err_t CCamera::InitCam(void)
 
     CCstatus.CameraInitSuccessful = true;
     camDeinitOnPurpose = false;
-
-    // Get a reference to the sensor
-    sensor_t *s = esp_camera_sensor_get();
-
-    if (s != NULL)
+    if (sensorSettingsKnown)
     {
-        CCstatus.CamSensor_id = s->id.PID;
+        applySettingsLocked();
+    }
+    wakeDoneUs = esp_timer_get_time();
 
-        // Dump camera module, warn for unsupported modules.
-        switch (CCstatus.CamSensor_id)
-        {
-        case OV2640_PID:
-            ESP_LOGI(TAG, "OV2640 camera module detected");
-            break;
-        case OV3660_PID:
-            ESP_LOGI(TAG, "OV3660 camera module detected");
-            break;
-        case OV5640_PID:
-            ESP_LOGI(TAG, "OV5640 camera module detected");
-            break;
-        default:
-            ESP_LOGE(TAG, "Camera module is unknown and not properly supported!");
-            CCstatus.CameraInitSuccessful = false;
-            if (wasRunning)
-            {
-                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Camera re-init found an unknown camera module: captures are "
-                                                        "skipped (no reboot) until a reboot or a successful camera init");
-            }
-        }
-    }
-
-    if (CCstatus.CameraInitSuccessful)
-    {
-        return ESP_OK;
-    }
-    else
-    {
-        return ESP_FAIL;
-    }
+    return ESP_OK;
 }
 
 esp_err_t CCamera::DeinitCam(esp_err_t *timer_pause_err)
@@ -257,7 +473,11 @@ esp_err_t CCamera::DeinitCam(esp_err_t *timer_pause_err)
     }
     camDeinitOnPurpose = true;               // captures now return ESP_FAIL without a reboot
     CCstatus.CameraInitSuccessful = false;   // camera handlers and the flow check this before using the camera
-    esp_err_t err = esp_camera_deinit();     // also ledc_stop() on the XCLK channel (camera_disable_out_clock)
+    // also ledc_stop() on the XCLK channel (camera_disable_out_clock); already done if powered down (idle)
+    esp_err_t err = camDriverUp ? esp_camera_deinit() : ESP_OK;
+    camDriverUp = false;
+    idleAsleep = false;
+    wakeDoneUs = 0;
     esp_err_t perr = ledc_timer_pause(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
     xclkTimerPaused = (perr == ESP_OK);
     if (timer_pause_err)
@@ -266,6 +486,189 @@ esp_err_t CCamera::DeinitCam(esp_err_t *timer_pause_err)
     }
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Camera deinitialised (XCLK stopped) via /api/v1/diag");
     return err;
+}
+
+void CCamera::SetIdlePowerDownConfig(bool on)
+{
+    idleConfigured = on;
+}
+
+esp_err_t CCamera::SetIdlePowerDownOverride(int mode)
+{
+    CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("SetIdlePowerDownOverride");
+        return ESP_ERR_TIMEOUT;
+    }
+    idleOverride = (mode < 0) ? -1 : ((mode > 0) ? 1 : 0);
+    if (idleActive())
+    {
+        sleepLocked(); // now, unless a stream runs or the camera is off / not initialised
+        return ESP_OK;
+    }
+    if (camDriverUp || camDeinitOnPurpose || !CCstatus.CameraInitSuccessful)
+    {
+        return ESP_OK;
+    }
+    return wakeLocked("camera_idle=off") ? ESP_OK : ESP_FAIL; // the camera runs from now on (as stock)
+}
+
+void CCamera::IdlePowerDown(void)
+{
+    CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("IdlePowerDown");
+        return;
+    }
+    sleepLocked();
+}
+
+esp_err_t CCamera::SetXclkMHz(int mhz, bool diagOverride, bool *appliedNow)
+{
+    if (appliedNow)
+    {
+        *appliedNow = false;
+    }
+    if ((mhz != 8) && (mhz != 10) && (mhz != 16) && (mhz != 20))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("SetXclkMHz");
+        return ESP_ERR_TIMEOUT;
+    }
+    if (diagOverride)
+    {
+        xclkMhzOverride = mhz;
+    }
+    else
+    {
+        xclkMhzConfig = mhz;
+    }
+    xclkMhzSetting = (xclkMhzOverride > 0) ? xclkMhzOverride : xclkMhzConfig;
+    mhz = xclkMhzSetting;
+    if (!camDriverUp || (camera_config.xclk_freq_hz == mhz * 1000000) || !CCstatus.CameraInitSuccessful)
+    {
+        return ESP_OK; // used at the next init / wake
+    }
+
+    // Running at another clock: re-init now
+    esp_err_t err = driverInitLocked();
+    if (err != ESP_OK)
+    {
+        if (camDriverUp)
+        {
+            esp_camera_deinit();
+            camDriverUp = false;
+        }
+        idleAsleep = true; // the next capture tries a wake (with the PWDN reset retry)
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Camera re-init at " + std::to_string(mhz) +
+                                                    " MHz XCLK failed; the next capture tries again");
+        return (err == ESP_ERR_NOT_SUPPORTED) ? ESP_FAIL : err;
+    }
+    if (sensorSettingsKnown)
+    {
+        applySettingsLocked();
+    }
+    wakeDoneUs = esp_timer_get_time();
+    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Camera re-initialised at " + std::to_string(mhz) + " MHz XCLK");
+    if (appliedNow)
+    {
+        *appliedNow = true;
+    }
+    return ESP_OK;
+}
+
+void CCamera::SetWakeSettleOverride(int ms)
+{
+    settleOverrideMs = (ms < 0) ? -1 : ((ms > 10000) ? 10000 : ms);
+}
+
+void CCamera::GetIdleStatus(camera_idle_status_t *st)
+{
+    st->idleConfigured = idleConfigured;
+    st->idleOverride = idleOverride;
+    st->idleActive = idleActive();
+    st->driverUp = camDriverUp;
+    st->asleep = idleAsleep;
+    st->streams = streamCount.load();
+    st->xclkMhz = xclkMhzSetting;
+    st->xclkMhzConfig = xclkMhzConfig;
+    st->xclkMhzOverride = xclkMhzOverride;
+    st->xclkMhzRunning = camDriverUp ? (camera_config.xclk_freq_hz / 1000000) : 0;
+    st->settleMs = settleMs();
+    st->settleOverrideMs = settleOverrideMs;
+    st->wakes = wakeCount;
+    st->wakeFailures = wakeFailCount;
+    st->sleeps = sleepCount;
+    st->lastWakeMs = lastWakeMs;
+    st->maxWakeMs = maxWakeMs;
+}
+
+sensor_t *CCamera::SensorAwake(const char *who)
+{
+    if (!camDriverUp && idleAsleep && !wakeLocked(who))
+    {
+        return NULL;
+    }
+    return esp_camera_sensor_get();
+}
+
+esp_err_t CCamera::DiagBurst(int n, camera_burst_frame_t *frames, int *wake_ms, int *total_ms)
+{
+    *wake_ms = 0;
+    *total_ms = 0;
+    if ((n < 1) || (n > CAMERA_BURST_MAX))
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < n; i++)
+    {
+        frames[i].ms = 0;
+        frames[i].bytes = 0;
+    }
+    CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("DiagBurst");
+        return ESP_ERR_TIMEOUT;
+    }
+    if (cameraOff("DiagBurst"))
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    const bool wasUp = camDriverUp;
+    const int64_t t0 = esp_timer_get_time();
+    if (!wakeLocked("DiagBurst"))
+    {
+        return ESP_FAIL;
+    }
+    if (!wasUp)
+    {
+        *wake_ms = (int)msSince(t0);
+    }
+    esp_err_t res = ESP_OK;
+    const int64_t tb = esp_timer_get_time();
+    for (int i = 0; i < n; i++)
+    {
+        const int64_t tf = esp_timer_get_time();
+        camera_fb_t *fb = esp_camera_fb_get();
+        frames[i].ms = (uint32_t)msSince(tf);
+        if (!fb)
+        {
+            res = ESP_FAIL; // 4 s timeout: stop (the flow task may wait for the lock)
+            break;
+        }
+        frames[i].bytes = fb->len;
+        esp_camera_fb_return(fb);
+    }
+    *total_ms = (int)msSince(tb);
+    sleepLocked();
+    return res;
 }
 
 const camera_config_t *CCamera::GetCameraConfig(void)
@@ -297,7 +700,7 @@ bool CCamera::testCamera(void)
         lockTimeout("testCamera");
         return false;
     }
-    if (cameraOff("testCamera"))
+    if (cameraOff("testCamera") || !wakeLocked("testCamera"))
     {
         return false;
     }
@@ -368,10 +771,11 @@ esp_err_t CCamera::setSensorDatenFromCCstatus(void)
         lockTimeout("setSensorDatenFromCCstatus");
         return ESP_FAIL;
     }
-    sensor_t *s = esp_camera_sensor_get();
+    sensor_t *s = SensorAwake("setSensorDatenFromCCstatus");
 
     if (s != NULL)
     {
+        sensorSettingsKnown = true; // CCstatus is complete: a wake applies it again
         s->set_framesize(s, CCstatus.ImageFrameSize);
 		
         // s->set_contrast(s, CCstatus.ImageContrast);     // -2 to 2
@@ -430,7 +834,11 @@ esp_err_t CCamera::getSensorDatenToCCstatus(void)
         lockTimeout("getSensorDatenToCCstatus");
         return ESP_FAIL;
     }
-    sensor_t *s = esp_camera_sensor_get();
+    if (idleAsleep && sensorSettingsKnown)
+    {
+        return ESP_OK; // powered down (idle): CCstatus is what a wake applies, no wake needed to read it
+    }
+    sensor_t *s = SensorAwake("getSensorDatenToCCstatus");
 
     if (s != NULL)
     {
@@ -511,7 +919,7 @@ void CCamera::SetCamSharpness(bool autoSharpnessEnabled, int sharpnessLevel)
         lockTimeout("SetCamSharpness");
         return;
     }
-    sensor_t *s = esp_camera_sensor_get();
+    sensor_t *s = SensorAwake("SetCamSharpness");
 
     if (s != NULL)
     {
@@ -643,7 +1051,7 @@ void CCamera::SetZoomSize(bool zoomEnabled, int zoomOffsetX, int zoomOffsetY, in
         lockTimeout("SetZoomSize");
         return;
     }
-    sensor_t *s = esp_camera_sensor_get();
+    sensor_t *s = SensorAwake("SetZoomSize");
 
     if (s != NULL)
     {
@@ -718,7 +1126,7 @@ void CCamera::SetQualityZoomSize(int qual, framesize_t resol, bool zoomEnabled, 
         lockTimeout("SetQualityZoomSize");
         return;
     }
-    sensor_t *s = esp_camera_sensor_get();
+    sensor_t *s = SensorAwake("SetQualityZoomSize");
 
     // OV2640 has no lower limit on jpeg quality
     if (CCstatus.CamSensor_id == OV5640_PID)
@@ -800,6 +1208,14 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     {
         return ESP_FAIL;
     }
+    if (!wakeLocked("CaptureToBasisImage")) // powered down (idle) and both init tries failed: as a dead camera
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "is not working anymore (CaptureToBasisImage, camera wake failed) - "
+                                                "most probably caused by a hardware problem. System will reboot.");
+        lock.unlock(); // task_reboot deletes this (flow) task: it must not own the camera lock then
+        doReboot();
+        return ESP_FAIL;
+    }
 
     LEDOnOff(true); // Status-LED on
 
@@ -813,6 +1229,8 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("CaptureToBasisImage - After LightOn");
 #endif
+
+    waitSettledLocked(); // after a wake: exposure / gain / white balance settle first
 
     camera_fb_t *fb = esp_camera_fb_get();
     esp_camera_fb_return(fb);
@@ -875,6 +1293,8 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
         LightOnOff(false); // Flash-LED off
     }
 
+    sleepLocked(); // idle power-down until the next capture
+
     //    TickType_t xDelay = 1000 / portTICK_PERIOD_MS;
     //    vTaskDelay( xDelay );  // wait for power to recover
 
@@ -932,7 +1352,7 @@ esp_err_t CCamera::CaptureToFile(std::string nm, int delay)
         lockTimeout("CaptureToFile");
         return ESP_FAIL;
     }
-    if (cameraOff("CaptureToFile"))
+    if (cameraOff("CaptureToFile") || !wakeLocked("CaptureToFile"))
     {
         return ESP_FAIL;
     }
@@ -946,6 +1366,8 @@ esp_err_t CCamera::CaptureToFile(std::string nm, int delay)
         vTaskDelay(xDelay);
     }
 
+    waitSettledLocked(); // after a wake: exposure / gain / white balance settle first
+
     camera_fb_t *fb = esp_camera_fb_get();
     esp_camera_fb_return(fb);
     fb = esp_camera_fb_get();
@@ -957,6 +1379,7 @@ esp_err_t CCamera::CaptureToFile(std::string nm, int delay)
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToFile: Capture Failed. "
                                                 "Check camera module and/or proper electrical connection");
         // doReboot();
+        sleepLocked(); // idle power-down: the next capture starts the driver again
 
         return ESP_FAIL;
     }
@@ -1033,6 +1456,8 @@ esp_err_t CCamera::CaptureToFile(std::string nm, int delay)
         LightOnOff(false); // Flash-LED off
     }
 
+    sleepLocked(); // idle power-down until the next capture
+
     return ESP_OK;
 }
 
@@ -1054,6 +1479,11 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "camera not initialised");
         return ESP_FAIL;
     }
+    if (!wakeLocked("CaptureToHTTP"))
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "camera wake failed");
+        return ESP_FAIL;
+    }
 
     LEDOnOff(true); // Status-LED on
 
@@ -1063,6 +1493,8 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
         const TickType_t xDelay = delay / portTICK_PERIOD_MS;
         vTaskDelay(xDelay);
     }
+
+    waitSettledLocked(); // after a wake: exposure / gain / white balance settle first
 
     camera_fb_t *fb = esp_camera_fb_get();
     esp_camera_fb_return(fb);
@@ -1076,6 +1508,7 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
                                                 "Check camera module and/or proper electrical connection");
         httpd_resp_send_500(req);
         //        doReboot();
+        sleepLocked(); // idle power-down: the next capture starts the driver again
 
         return ESP_FAIL;
     }
@@ -1126,6 +1559,8 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
         LightOnOff(false); // Flash-LED off
     }
 
+    sleepLocked(); // idle power-down until the next capture
+
     return res;
 }
 
@@ -1146,6 +1581,9 @@ esp_err_t CCamera::CaptureToStream(httpd_req_t *req, bool FlashlightOn)
     }
 
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Live stream started");
+
+    // Keeps the camera awake (no idle power-down) until the stream ends; woken below for the first frame
+    streamCount++;
 
     if (FlashlightOn)
     {
@@ -1169,7 +1607,7 @@ esp_err_t CCamera::CaptureToStream(httpd_req_t *req, bool FlashlightOn)
             res = ESP_FAIL;
             break;
         }
-        if (cameraOff("CaptureToStream"))
+        if (cameraOff("CaptureToStream") || !wakeLocked("CaptureToStream"))
         {
             res = ESP_FAIL;
             break;
@@ -1229,6 +1667,9 @@ esp_err_t CCamera::CaptureToStream(httpd_req_t *req, bool FlashlightOn)
 
     LEDOnOff(false);   // Status-LED off
     LightOnOff(false); // Flash-LED off
+
+    streamCount--;
+    IdlePowerDown(); // unless another stream still runs
 
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Live stream stopped");
 

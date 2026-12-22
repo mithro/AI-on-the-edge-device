@@ -304,21 +304,36 @@ static esp_err_t tasks_api_handler(httpd_req_t *req)
 
 
 /* ------------------------------------------------------------------------------------------------------------------
- * GET /api/v1/diag[?camera=deinit|init&sd=unmount&led=off&mdns=off&sntp=off]
+ * GET /api/v1/diag[?camera=deinit|init&xclk_mhz=8|10|16|20&camera_idle=on|off&wake_settle_ms=auto|N&burst=N
+ *                  &sd=unmount&led=off&mdns=off&sntp=off]
  *
  * Without parameters: reads only. The state of the parts that could disturb WiFi: camera (XCLK frequency, LEDC
  * timer / channel, initialised), SDMMC host (frequency, bus width, flags, pull-ups), flash LED (LEDC on FLASH_GPIO),
  * mDNS, SNTP, httpd.
  * Each parameter changes state until reboot (camera=init undoes camera=deinit) and is guarded like /api/v1/wifi?ps=
  * and /reboot: basic auth if set, else the Host header must name this device (basic_auth_host_ok()). Several may be
- * given; they run in the order camera, sd, led, mdns, sntp, and "actions" says what each did and its error codes.
+ * given; they run in the order camera, xclk_mhz, camera_idle, wake_settle_ms, burst, sd, led, mdns, sntp, and
+ * "actions" says what each did and its error codes.
  * Unknown values: 400, nothing changed. The web server itself cannot be switched off (it serves this request).
  *   camera=deinit  waits for a running capture (camera lock, up to 20 s, else ESP_ERR_TIMEOUT and nothing changed),
  *                  then esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel stopped) + XCLK LEDC timer
  *                  paused. Until camera=init: every capture (flow round, /capture, /stream, ...) returns an error
  *                  with one log line and no reboot; the flow rounds go on with an empty image
- *   camera=init    under the camera lock: PowerResetCamera() + Camera.InitCam() (the boot path, XCLK timer resumed)
- *                  + one frame grab
+ *   camera=init    under the camera lock: PowerResetCamera() + Camera.InitCam() (the boot path, XCLK timer resumed,
+ *                  the configured sensor settings applied again) + one frame grab; the camera then runs until
+ *                  the next capture powers it down (idle power-down on)
+ *   xclk_mhz=N     camera clock 8, 10, 16 or 20 MHz until reboot (wins over config.ini CamXclkFreq): a running
+ *                  camera is re-initialised now at N MHz ("applied":"now"), a powered-down one uses it at the
+ *                  next wake ("next_wake")
+ *   camera_idle=   on: idle power-down (driver deinit, XCLK stopped, PWDN high between captures) until reboot,
+ *                  the camera is powered down now unless a stream runs; off: the camera is woken now and stays
+ *                  running (as stock v16.1.0) until reboot. Wins over config.ini CameraPowerDownIdle
+ *   wake_settle_ms= wait from a wake to the first frame of a capture: 0..10000 ms, or auto (CAMERA_WAKE_SETTLE_MS
+ *                  1000 ms scaled by 20 / XCLK MHz), until reboot
+ *   burst=N        N (1..30) frames back to back under the camera lock (wakes the camera first, no settle wait,
+ *                  flash LED not switched on, powered down after if idle power-down is on): wake_ms, total_ms and
+ *                  per frame the esp_camera_fb_get() time and JPEG size (the first frame may be one queued
+ *                  before: about 0 ms). Stops at the first frame that does not come (4 s)
  *   sd=unmount     card marked failed (every partition reads as unmounted, FatFS calls fail: STA_NOINIT; no
  *                  flush, no card writes; volumes and VFS paths stay registered so no task uses freed memory),
  *                  then SDMMC host deinit (card + module clock stopped) and the slot pins reset to GPIO inputs:
@@ -368,6 +383,56 @@ static void diag_camera(std::string &out, bool init)
     out += "{\"param\":\"camera\",\"value\":\"init\",";
     append_err(out, "init_result", err);
     appendf(out, ",\"frame_grab_ok\":%s}", fb_ok ? "true" : "false");
+}
+
+static bool parse_int(const char *val, long lo, long hi, long *out)
+{
+    char *end = nullptr;
+    long v = strtol(val, &end, 10);
+    if (end == val || *end != '\0' || v < lo || v > hi) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static void diag_xclk(std::string &out, int mhz)
+{
+    bool now = false;
+    esp_err_t err = Camera.SetXclkMHz(mhz, true, &now);
+    LogFile.WriteToFile(err == ESP_OK ? ESP_LOG_INFO : ESP_LOG_ERROR, TAG,
+                        "Camera XCLK " + std::to_string(mhz) + " MHz via /api/v1/diag" +
+                            (err == ESP_OK ? (now ? ", camera re-initialised" : ", used at the next wake") : ", failed"));
+    appendf(out, "{\"param\":\"xclk_mhz\",\"value\":%d,", mhz);
+    append_err(out, "result", err);
+    appendf(out, ",\"applied\":\"%s\"}", now ? "now" : "next_wake");
+}
+
+static void diag_camera_idle(std::string &out, bool on)
+{
+    esp_err_t err = Camera.SetIdlePowerDownOverride(on ? 1 : 0);
+    LogFile.WriteToFile(err == ESP_OK ? ESP_LOG_INFO : ESP_LOG_ERROR, TAG,
+                        std::string("Camera idle power-down ") + (on ? "on" : "off") + " via /api/v1/diag" +
+                            (err == ESP_OK ? "" : " (camera wake failed)"));
+    appendf(out, "{\"param\":\"camera_idle\",\"value\":\"%s\",", on ? "on" : "off");
+    append_err(out, "result", err);
+    out += "}";
+}
+
+static void diag_burst(std::string &out, int n)
+{
+    camera_burst_frame_t frames[CAMERA_BURST_MAX];
+    int wake_ms = 0;
+    int total_ms = 0;
+    esp_err_t err = Camera.DiagBurst(n, frames, &wake_ms, &total_ms);
+    appendf(out, "{\"param\":\"burst\",\"value\":%d,", n);
+    append_err(out, "result", err);
+    appendf(out, ",\"wake_ms\":%d,\"total_ms\":%d,\"frames\":[", wake_ms, total_ms);
+    for (int i = 0; i < n; i++) {
+        appendf(out, "%s{\"ms\":%lu,\"bytes\":%lu}", i ? "," : "", (unsigned long)frames[i].ms,
+                (unsigned long)frames[i].bytes);
+    }
+    out += "]}";
 }
 
 static void diag_sd_unmount(std::string &out)
@@ -439,9 +504,22 @@ static void diag_status(std::string &out)
             (int)cfg->ledc_timer, (int)cfg->ledc_channel,
             (long)(int32_t)ledc_get_duty(LEDC_LOW_SPEED_MODE, cfg->ledc_channel));
     appendf(out, "\"fb_count\":%u,\"fb_in_psram\":%s,\"grab_mode\":%d,\"pixel_format\":%d,\"frame_size\":%d,"
-            "\"jpeg_quality\":%d,\"pwdn_gpio\":%d},",
+            "\"jpeg_quality\":%d,\"pwdn_gpio\":%d,\"pwdn_level\":%d,",
             (unsigned)cfg->fb_count, cfg->fb_location == CAMERA_FB_IN_PSRAM ? "true" : "false", (int)cfg->grab_mode,
-            (int)cfg->pixel_format, (int)cfg->frame_size, cfg->jpeg_quality, (int)cfg->pin_pwdn);
+            (int)cfg->pixel_format, (int)cfg->frame_size, cfg->jpeg_quality, (int)cfg->pin_pwdn,
+            cfg->pin_pwdn >= 0 ? gpio_get_level((gpio_num_t)cfg->pin_pwdn) : -1);
+    camera_idle_status_t idle;
+    Camera.GetIdleStatus(&idle);
+    appendf(out, "\"xclk_mhz\":%d,\"xclk_mhz_config\":%d,\"xclk_mhz_override\":%d,\"xclk_mhz_running\":%d,",
+            idle.xclkMhz, idle.xclkMhzConfig, idle.xclkMhzOverride, idle.xclkMhzRunning);
+    appendf(out, "\"idle_power_down\":{\"active\":%s,\"configured\":%s,\"override\":\"%s\",\"driver_up\":%s,"
+            "\"asleep\":%s,\"streams\":%d,\"settle_ms\":%d,\"settle_override_ms\":%d,\"wakes\":%lu,"
+            "\"wake_failures\":%lu,\"sleeps\":%lu,\"last_wake_ms\":%d,\"max_wake_ms\":%d}},",
+            idle.idleActive ? "true" : "false", idle.idleConfigured ? "true" : "false",
+            idle.idleOverride < 0 ? "none" : (idle.idleOverride ? "on" : "off"), idle.driverUp ? "true" : "false",
+            idle.asleep ? "true" : "false", idle.streams, idle.settleMs, idle.settleOverrideMs,
+            (unsigned long)idle.wakes, (unsigned long)idle.wakeFailures, (unsigned long)idle.sleeps,
+            idle.lastWakeMs, idle.maxWakeMs);
 
     // SDMMC host
     sd_partitions_host_diag_t sd;
@@ -479,9 +557,11 @@ static void diag_status(std::string &out)
     appendf(out, "\"mdns\":{\"running\":%s},\"sntp\":{\"enabled\":%s},"
             "\"httpd\":{\"running\":true,\"switchable\":false},",
             WlanMdnsRunning() ? "true" : "false", esp_sntp_enabled() ? "true" : "false");
-    appendf(out, "\"heap_internal_free\":%u,\"heap_internal_largest\":%u,\"psram_free\":%u,\"uptime_s\":%s",
+    appendf(out, "\"heap_internal_free\":%u,\"heap_internal_largest\":%u,\"heap_dma_largest\":%u,\"psram_free\":%u,"
+            "\"uptime_s\":%s",
             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),   // the camera wake needs 32 KB DMA
             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), fmt_i64(up, esp_timer_get_time() / 1000000));
 }
 
@@ -492,11 +572,15 @@ static esp_err_t diag_api_handler(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid query string");
     }
     DiagRequest camera = {"camera", {}, 0};
+    DiagRequest xclk = {"xclk_mhz", {}, 0};
+    DiagRequest idle = {"camera_idle", {}, 0};
+    DiagRequest settle = {"wake_settle_ms", {}, 0};
+    DiagRequest burst = {"burst", {}, 0};
     DiagRequest sd = {"sd", {}, 0};
     DiagRequest led = {"led", {}, 0};
     DiagRequest mdns = {"mdns", {}, 0};
     DiagRequest sntp = {"sntp", {}, 0};
-    DiagRequest *all[] = {&camera, &sd, &led, &mdns, &sntp};
+    DiagRequest *all[] = {&camera, &xclk, &idle, &settle, &burst, &sd, &led, &mdns, &sntp};
     bool any = false;
     for (DiagRequest *r : all) {
         r->present = query_value(query, r->key, r->value, sizeof(r->value));
@@ -506,7 +590,20 @@ static esp_err_t diag_api_handler(httpd_req_t *req)
         return basic_auth_send_host_rejected(req);
     }
     // Check every value before changing anything
-    const bool bad = (camera.present < 0) || (camera.present > 0 && strcmp(camera.value, "deinit") != 0 &&
+    long xclk_mhz = 0;
+    long settle_ms = -1;
+    long burst_n = 0;
+    const bool bad_cam = (xclk.present < 0) ||
+                         (xclk.present > 0 && !(parse_int(xclk.value, 8, 20, &xclk_mhz) &&
+                                                (xclk_mhz == 8 || xclk_mhz == 10 || xclk_mhz == 16 || xclk_mhz == 20))) ||
+                         (idle.present < 0) ||
+                         (idle.present > 0 && strcmp(idle.value, "on") != 0 && strcmp(idle.value, "off") != 0) ||
+                         (settle.present < 0) ||
+                         (settle.present > 0 && strcmp(settle.value, "auto") != 0 &&
+                          !parse_int(settle.value, 0, 10000, &settle_ms)) ||
+                         (burst.present < 0) ||
+                         (burst.present > 0 && !parse_int(burst.value, 1, CAMERA_BURST_MAX, &burst_n));
+    const bool bad = bad_cam || (camera.present < 0) || (camera.present > 0 && strcmp(camera.value, "deinit") != 0 &&
                                                 strcmp(camera.value, "init") != 0) ||
                      (sd.present < 0) || (sd.present > 0 && strcmp(sd.value, "unmount") != 0) ||
                      (led.present < 0) || (led.present > 0 && strcmp(led.value, "off") != 0) ||
@@ -514,7 +611,8 @@ static esp_err_t diag_api_handler(httpd_req_t *req)
                      (sntp.present < 0) || (sntp.present > 0 && strcmp(sntp.value, "off") != 0);
     if (bad) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                                   "values: camera=deinit|init, sd=unmount, led=off, mdns=off, sntp=off");
+                                   "values: camera=deinit|init, xclk_mhz=8|10|16|20, camera_idle=on|off, "
+                                   "wake_settle_ms=auto|0..10000, burst=1..30, sd=unmount, led=off, mdns=off, sntp=off");
     }
 
     std::string out = "{\"actions\":[";
@@ -528,6 +626,27 @@ static esp_err_t diag_api_handler(httpd_req_t *req)
     if (camera.present > 0) {
         sep();
         diag_camera(out, strcmp(camera.value, "init") == 0);
+    }
+    if (xclk.present > 0) {
+        sep();
+        diag_xclk(out, (int)xclk_mhz);
+    }
+    if (idle.present > 0) {
+        sep();
+        diag_camera_idle(out, strcmp(idle.value, "on") == 0);
+    }
+    if (settle.present > 0) {
+        sep();
+        Camera.SetWakeSettleOverride(strcmp(settle.value, "auto") == 0 ? -1 : (int)settle_ms);
+        if (strcmp(settle.value, "auto") == 0) {
+            out += "{\"param\":\"wake_settle_ms\",\"value\":\"auto\"}";
+        } else {
+            appendf(out, "{\"param\":\"wake_settle_ms\",\"value\":%d}", (int)settle_ms);
+        }
+    }
+    if (burst.present > 0) {
+        sep();
+        diag_burst(out, (int)burst_n);
     }
     if (sd.present > 0) {
         sep();

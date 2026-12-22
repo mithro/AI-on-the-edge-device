@@ -683,6 +683,34 @@
             </td>
             <td>$TOOLTIP_TakeImage_LEDIntensity</td>
         </tr>
+
+        <tr class="expert" unused_id="TakeImage_CamXclkFreq_ex3">
+            <td class="indent1">
+                <class id="TakeImage_CamXclkFreq_text" style="color:black;">Camera Clock</class>
+            </td>
+            <td>
+                <select id="TakeImage_CamXclkFreq_value1">
+                    <option value="20" selected>20 MHz (default)</option>
+                    <option value="16">16 MHz</option>
+                    <option value="10">10 MHz</option>
+                    <option value="8">8 MHz</option>
+                </select>
+            </td>
+            <td>$TOOLTIP_TakeImage_CamXclkFreq</td>
+        </tr>
+
+        <tr class="expert" unused_id="TakeImage_CameraPowerDownIdle_ex3">
+            <td class="indent1">
+                <class id="TakeImage_CameraPowerDownIdle_text" style="color:black;">Camera Power Down When Idle</class>
+            </td>
+            <td>
+                <select id="TakeImage_CameraPowerDownIdle_value1">
+                    <option value="true" selected>enabled (true)</option>
+                    <option value="false">disabled (false)</option>
+                </select>
+            </td>
+            <td>$TOOLTIP_TakeImage_CameraPowerDownIdle</td>
+        </tr>
 		
         <tr class="expert" unused_id="TakeImage_Demo_ex3">
             <td class="indent1">
@@ -2450,6 +2478,8 @@ function UpdateInput() {
     WriteParameter(param, category, "TakeImage", "CamZoomOffsetY", false);
     WriteParameter(param, category, "TakeImage", "CamZoomSize", false);	
     WriteParameter(param, category, "TakeImage", "LEDIntensity", false);
+    WriteParameter(param, category, "TakeImage", "CamXclkFreq", false);
+    WriteParameter(param, category, "TakeImage", "CameraPowerDownIdle", false);
     WriteParameter(param, category, "TakeImage", "Demo", false);
 	
     WriteParameter(param, category, "Alignment", "SearchFieldX", false);		
@@ -2626,6 +2656,8 @@ function ReadParameterAll() {
     ReadParameter(param, "TakeImage", "CamZoomOffsetY", false);	
     ReadParameter(param, "TakeImage", "CamZoomSize", false);	
     ReadParameter(param, "TakeImage", "LEDIntensity", false);	
+    ReadParameter(param, "TakeImage", "CamXclkFreq", false);
+    ReadParameter(param, "TakeImage", "CameraPowerDownIdle", false);
     ReadParameter(param, "TakeImage", "Demo", false);	
 
     ReadParameter(param, "Alignment", "SearchFieldX", false);	
