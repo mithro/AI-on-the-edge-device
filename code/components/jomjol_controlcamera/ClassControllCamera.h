@@ -263,7 +263,7 @@ public:
     int SetLEDIntensity(int _intrel);
     bool testCamera(void);
     bool getCameraInitSuccessful(void);
-    bool isDemoActive(void); // CCstatus.DemoMode && demoWanted; call with the camera lock held (else only a snapshot)
+    bool isDemoActive(void) const; // CCstatus.DemoMode && demoWanted; call with the camera lock held (else only a snapshot)
     void useDemoMode(bool enable); // the only writer of CCstatus.DemoMode (under the camera lock); false takes effect also on a lock timeout
 
     framesize_t TextToFramesize(const char *text);

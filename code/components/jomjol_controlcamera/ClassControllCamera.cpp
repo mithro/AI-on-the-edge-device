@@ -75,10 +75,11 @@ static std::atomic<bool> demoWanted{false};
 
 // Demo mode is active only when this is true. Call it with the camera lock held (CCstatus.DemoMode is written only
 // under it); without the lock the result is only a snapshot that may change at once.
-bool CCamera::isDemoActive(void)
+bool CCamera::isDemoActive(void) const
 {
     return CCstatus.DemoMode && demoWanted.load();
 }
+
 #define DEMO_IMAGE_SIZE 30000 // Max size of demo image in bytes
 
 // Camera module bus communications frequency (until config.ini CamXclkFreq is read).
@@ -2866,9 +2867,14 @@ void CCamera::useDemoMode(bool enable)
         {
             break;
         }
-        const long posAfter = (posBefore >= 0) ? ftell(fd) : -1;
         const char *const newline = (const char *)memchr(line, '\n', sizeof(line));
+        // Only needed for a last line without newline (see below)
+        const long posAfter = ((newline == NULL) && (posBefore >= 0)) ? ftell(fd) : -1;
         const bool complete = (newline != NULL) || feof(fd); // also a last line without newline
+        if (!complete && ferror(fd))
+        {
+            break; // a read error, not a long line: logged after the loop
+        }
         if (skipping)
         {
             skipping = !complete; // the end of the long line: read normally from the next one
@@ -2876,10 +2882,6 @@ void CCamera::useDemoMode(bool enable)
         }
         if (!complete)
         {
-            if (ferror(fd))
-            {
-                break; // a read error, not a long line: logged after the loop
-            }
             // No newline in a full buffer: the line is too long (not split into two names)
             logTooLong();
             skipping = true;
