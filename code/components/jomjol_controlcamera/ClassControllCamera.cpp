@@ -171,6 +171,9 @@ esp_err_t CCamera::InitCam(void)
         return ESP_ERR_TIMEOUT;
     }
 
+    // A re-init (camera running before, or stopped via /api/v1/diag): a failure below is logged as such
+    const bool wasRunning = CCstatus.CameraInitSuccessful || camDeinitOnPurpose;
+
     // De-init in case it was already initialized
     CCstatus.CameraInitSuccessful = false; // until esp_camera_init() below succeeds (no capture on a stopped driver)
     esp_camera_deinit();
@@ -189,6 +192,11 @@ esp_err_t CCamera::InitCam(void)
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "Camera Init Failed");
+        if (wasRunning)
+        {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Camera re-init failed (camera was running before): captures are "
+                                                    "skipped (no reboot) until a reboot or a successful camera init");
+        }
         return err;
     }
 
@@ -217,6 +225,11 @@ esp_err_t CCamera::InitCam(void)
         default:
             ESP_LOGE(TAG, "Camera module is unknown and not properly supported!");
             CCstatus.CameraInitSuccessful = false;
+            if (wasRunning)
+            {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Camera re-init found an unknown camera module: captures are "
+                                                        "skipped (no reboot) until a reboot or a successful camera init");
+            }
         }
     }
 
@@ -812,6 +825,7 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "is not working anymore (CaptureToBasisImage) - most probably caused "
                                                 "by a hardware problem (instablility, ...). System will reboot.");
+        lock.unlock(); // task_reboot deletes this (flow) task: it must not own the camera lock then
         doReboot();
 
         return ESP_FAIL;
@@ -828,7 +842,20 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 
     if (_zwImage)
     {
-        _zwImage->LoadFromMemory(fb->buf, fb->len);
+        // No reboot inside LoadFromMemory(): the camera lock is still held here (see below)
+        if (!_zwImage->LoadFromMemory(fb->buf, fb->len, false))
+        {
+            esp_camera_fb_return(fb);
+            LEDOnOff(false); // Status-LED off
+            if (delay > 0)
+            {
+                LightOnOff(false); // Flash-LED off
+            }
+            delete _zwImage;
+            lock.unlock(); // task_reboot deletes this (flow) task: it must not own the camera lock then
+            doReboot();
+            return ESP_FAIL;
+        }
     }
     else
     {
@@ -1177,6 +1204,9 @@ esp_err_t CCamera::CaptureToStream(httpd_req_t *req, bool FlashlightOn)
 
         esp_camera_fb_return(fb);
         lock.unlock(); // not held while waiting for the next frame
+        // Always yield before the lock is taken again (also when a frame took longer than the refresh rate), so a
+        // capture of the flow task waiting for the lock gets it between frames
+        vTaskDelay(pdMS_TO_TICKS(10));
 
         int64_t fr_end = esp_timer_get_time();
         ESP_LOGD(TAG, "JPG: %dKB %dms", (int)(fb_len / 1024), (int)((fr_end - fr_start) / 1000));

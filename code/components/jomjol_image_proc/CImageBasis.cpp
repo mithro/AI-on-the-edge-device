@@ -491,7 +491,7 @@ void CImageBasis::EmptyImage()
 }
 
 
-void CImageBasis::LoadFromMemory(stbi_uc *_buffer, int len)
+bool CImageBasis::LoadFromMemory(stbi_uc *_buffer, int len, bool rebootOnFailure)
 {
     RGBImageLock();
 
@@ -510,9 +510,14 @@ void CImageBasis::LoadFromMemory(stbi_uc *_buffer, int len)
                 "Check that your camera module is working and connected properly.");
         LogFile.WriteHeapInfo("LoadFromMemory");
 
+        if (!rebootOnFailure) {
+            RGBImageRelease();
+            return false; // the caller reboots (after giving back a lock it holds)
+        }
         doReboot();
     }
     RGBImageRelease();
+    return true;
 }
 
 
