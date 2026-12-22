@@ -44,7 +44,8 @@ protected:
     int sharedInUseRounds = 0;        // rounds in a row skipped because the region was in use (any holder)
     int64_t sharedInUseSinceUs = 0;   // the first of them (esp_timer)
     bool sharedInUseErrorLogged = false; // the ERROR after SHARED_IN_USE_ERROR_ROUNDS of them was logged
-    bool sharedInUseRebootDue = false;   // in use for SHARED_IN_USE_REBOOT_US: reboot after this round's status
+    bool sharedInUseRebootDue = false;   // in use for SHARED_IN_USE_REBOOT_US and more than SHARED_IN_USE_ERROR_ROUNDS
+                                         // rounds: reboot after this round's status
     std::string skippedStatus;        // the status of the last skipped round ("" = FLOW_STATUS_NO_CAMERA_IMAGE)
 
     void takePictureWithFlash(int flash_duration);

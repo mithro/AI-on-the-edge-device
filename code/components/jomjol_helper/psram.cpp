@@ -117,10 +117,16 @@ size_t psram_shared_region_size(void) {
 
 
 static const uint64_t PSRAM_TAKE_IMAGE_SLACK_BYTES = 256;
+static const int PSRAM_TAKE_IMAGE_MAX_SIDE = 65535; // a JPEG's largest width / height
 
 uint64_t psram_take_image_region_bytes(int width, int height) {
     if ((width <= 0) || (height <= 0)) {
         return 0;
+    }
+    // Absurd sizes (above a JPEG's largest, 65535): UINT64_MAX, which no region holds (and the sums below cannot
+    // overflow for sizes near INT_MAX)
+    if ((width > PSRAM_TAKE_IMAGE_MAX_SIDE) || (height > PSRAM_TAKE_IMAGE_MAX_SIDE)) {
+        return UINT64_MAX;
     }
     const uint64_t w = (uint64_t)width;
     const uint64_t h = (uint64_t)height;
@@ -345,7 +351,10 @@ bool psram_claim_shared_region_for_setup_alignment(std::string *in_use_for) {
     }
     {
         std::lock_guard<std::mutex> lock(shared_in_use_mutex);
-        sharedSetupHold = true; // made under the claim: no other task can release it in between (not its claim)
+        // Set just after the claim, not under the same lock: shared_release() does not check the owner task, so
+        // another task's "Aligning" release (the flow's tmpImage free) could give the claim back in between. Safe
+        // only because /editflow makes this claim while the flow is idle (no round, so no such release)
+        sharedSetupHold = true;
         sharedSetupTmpImageOut = false;
     }
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Shared memory in PSRAM held for a setup page's alignment test");

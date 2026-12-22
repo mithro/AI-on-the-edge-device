@@ -659,7 +659,9 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
     answers 400 instead of no answer. The busy answer is now "Device Busy" for
     every task (it was "DeviceIsBusy" for test_take / test_align / cam_settings;
     edit_reference.html's preview accepts both, shows that the device is busy
-    with a reading round while it retries, and shows an error answer, e.g. 500
+    (a reading round, startup, or another setup action) while it retries, for
+    up to 120 s, waiting for the reading round to finish, and shows an error
+    answer, e.g. 500
     "Camera busy ...", as a failure instead of loading it as the image).
   - Refused copy / cutref requests (and cutref, test_take or test_align while
     a round runs or while the shared PSRAM is in use) log one WARN per minute
@@ -718,8 +720,9 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
     WARN, as a cutref or setup test overlapping a round is normal; the others an
     ERROR) and when the reason changes (with the count of rounds skipped for the
     previous one), then at most one per hour while it lasts. After more than 3
-    rounds in a row with the region in use, one ERROR naming the holder; after
-    one hour of such rounds an ERROR and a reboot (doReboot(), a planned reboot:
+    rounds in a row with the region in use, one ERROR naming the holder; once
+    such a streak lasts both one hour and more than 3 rounds, an ERROR and a
+    reboot (doReboot(), a planned reboot:
     the camera wake reboot guard does not count it), the only way to get back a
     claim that is never given back. A skipped round blanks the raw image (the
     alignment's ImageBasis, /img_tmp/alg.jpg) as a round without a picture

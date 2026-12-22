@@ -4,6 +4,8 @@
 // tmpImage whose claim fails, a marker template loaded while it is held, a picture too large for the region), the
 // tensor arena / model claim, and images loaded from a file. The fake heap_caps_* count every allocation and free:
 // a free of a pointer the heap never gave out (e.g. one inside the region) or a leak fails the test.
+#include <climits>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -496,8 +498,15 @@ static void test_take_image_region_bytes(void)
     CHECK(psram_take_image_region_bytes(17, 1) >= 17 * 1 * 3);
     CHECK(psram_take_image_region_bytes(0, 480) == 0);
     CHECK(psram_take_image_region_bytes(640, -1) == 0);
-    // No overflow for the largest int sizes
+    // No overflow for the largest JPEG size, nor for absurd sizes up to INT_MAX (UINT64_MAX: fits no region)
     CHECK(psram_take_image_region_bytes(65535, 65535) > region);
+    CHECK(psram_take_image_region_bytes(65535, 65535) < UINT64_MAX);
+    CHECK(psram_take_image_region_bytes(65536, 1) == UINT64_MAX);
+    CHECK(psram_take_image_region_bytes(1, 65536) == UINT64_MAX);
+    CHECK(psram_take_image_region_bytes(INT_MAX, INT_MAX) == UINT64_MAX);
+    CHECK(psram_take_image_region_bytes(INT_MAX - 1, 480) == UINT64_MAX);
+    CHECK(psram_take_image_region_bytes(640, INT_MAX) == UINT64_MAX);
+    CHECK(psram_take_image_region_bytes(INT_MAX, INT_MAX) > region);
 
     // The real decode under a "TakeImage" claim uses no more of the region than the bound (4:4:4 and 4:2:0, sizes
     // that are not multiples of 8 or 16). What it used: the next large buffer's offset in the region

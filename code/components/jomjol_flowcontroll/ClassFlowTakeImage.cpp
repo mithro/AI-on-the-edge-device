@@ -100,7 +100,8 @@ void ClassFlowTakeImage::blankRawImage(void)
     // the last round's aligned (possibly flipped) image, so it is blanked at the size its buffer was allocated with
     // (stock blanked it before every capture). A round with a picture overwrites all of it (no blanking needed), so
     // during a capture /img_tmp/alg.jpg still shows the previous round's image; black only after a skipped one. Only
-    // a buffer that holds the size (no buffer: nothing to blank)
+    // a buffer that holds the size (no buffer: nothing to blank). An /img_tmp/alg.jpg served meanwhile may show it half
+    // blanked: the same race as the round's own decode into rawImage (left as it is)
     if (rawImage == NULL)
     {
         return;
@@ -647,7 +648,8 @@ static const int64_t SHARED_REGION_SKIP_LOG_INTERVAL_US = 60LL * 60 * 1000 * 100
 // The region in use for this many rounds in a row: one ERROR naming the holder (the first skip is a WARN: a /editflow
 // cutref or setup page test overlapping a round is normal; a claim that is never given back is not)
 static const int SHARED_IN_USE_ERROR_ROUNDS = 3;
-// ... and for this long (from the first of those rounds): ERROR and a reboot (doReboot(), after the round's status),
+// ... and for this long (from the first of those rounds), with more than SHARED_IN_USE_ERROR_ROUNDS rounds in a row
+// (both): ERROR and a reboot (doReboot(), after the round's status),
 // the only way to get a claim back that is never given back (e.g. a step that failed between its claim and its
 // release). A planned reboot (MarkPlannedReboot() in task_reboot): not a camera wake failure, so the camera's wake
 // reboot guard (count, fallback) does not count it (CheckWakeRebootGuard(): in fallback or probation it boots into
@@ -745,7 +747,8 @@ bool ClassFlowTakeImage::doFlow(string zwtime)
         skipRoundWithoutCapture(ESP_LOG_WARN, "the shared PSRAM region is in use for '" + sharedUser + "'",
                                 FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX "shared PSRAM in use for " + sharedUser + ")",
                                 sharedUser != PSRAM_SETUP_ALIGNMENT_HOLDER);
-        if ((now_us - sharedInUseSinceUs) >= SHARED_IN_USE_REBOOT_US)
+        if ((sharedInUseRounds > SHARED_IN_USE_ERROR_ROUNDS) &&
+            ((now_us - sharedInUseSinceUs) >= SHARED_IN_USE_REBOOT_US))
         {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "The shared PSRAM region has been in use for '" + sharedUser +
                                                         "' for one hour (" + std::to_string(sharedInUseRounds) +

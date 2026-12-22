@@ -565,7 +565,9 @@
             url = url + "&aec=" + _aec_temp + "&ael=" + _ael_temp + "&aec2=" + _aec2_temp;
             url = url + "&mirror=" + _mirror_temp + "&flip=" + _flip_temp;			
 
-            var durchlaufe = 0;
+            // Retried while the device is busy, for up to 120 s (a reading round can take a minute or more)
+            var busyBudgetMs = 120000;
+            var busySinceMs = Date.now();
 
             function sleep(ms) {
                 return new Promise(resolve => setTimeout(resolve, ms));
@@ -575,9 +577,9 @@
                 while (true) {
                     var xhttp = new XMLHttpRequest();
 					
-                    if (durchlaufe > 10) {
+                    if ((Date.now() - busySinceMs) > busyBudgetMs) {
 						document.getElementById("overlay").style.display = "none";
-                        firework.launch('Image capture aborted: the device stayed busy with a reading round, please try again!', 'danger', 10000);
+                        firework.launch('Image capture aborted: the device stayed busy (a reading round, startup, or another setup action) for 120 s, please try again!', 'danger', 10000);
                         return;
                     }					
 
@@ -586,7 +588,8 @@
                         xhttp.send();
                     } catch (error){}				
 
-                    // Busy (a reading round runs): "Device Busy" (older firmware: "DeviceIsBusy"), waited for below
+                    // Busy (a reading round, startup, or another setup action): "Device Busy" (older firmware:
+                    // "DeviceIsBusy"), waited for below
                     var busy = (xhttp.responseText == "Device Busy") || (xhttp.responseText == "DeviceIsBusy");
 
                     if (!busy && (xhttp.status != 200)) {
@@ -609,7 +612,6 @@
                     else {
                         // Get status
                         var _xhttp = new XMLHttpRequest();
-						durchlaufe = durchlaufe + 1;
 						
                         try {
                             _xhttp.open("GET", domainname + "/statusflow", false);
@@ -617,8 +619,9 @@
                         }
                         catch (error){}
 
-                        document.getElementById("overlaytext").innerHTML = "Device is busy with a reading round, please wait (the image is taken when it ends).<br><br>Current step: " + _xhttp.responseText;
-                        console.log("Device is busy, waiting 5s then checking again...");
+                        var waitedS = Math.round((Date.now() - busySinceMs) / 1000);
+                        document.getElementById("overlaytext").innerHTML = "The device is busy (a reading round, startup, or another setup action).<br>Waiting for the reading round to finish (" + waitedS + " of 120 s); the image is taken when it ends.<br><br>Current step: " + _xhttp.responseText;
+                        console.log("Device is busy, waiting 2s then checking again...");
                         await sleep(2000);
                     }
                 }

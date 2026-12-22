@@ -17,7 +17,8 @@ size_t psram_shared_region_size(void);
 /* Bytes of the shared region a round's picture of width x height needs: its JPEG decode by stb under the "TakeImage"
  * claim (worst case for sampling factors 1 and 2, e.g. 4:4:4: three coefficient planes and the RGB output, about
  * w * h * 6, plus 256 bytes of slack) and, after that, the alignment's tmpImage (w * h * 3). 640 x 480 (VGA): 1843502
- * bytes, within the region (2182348 bytes); 800 x 600 (SVGA, 2899502) and up: above it. 0 for a size <= 0. */
+ * bytes, within the region (2182348 bytes); 800 x 600 (SVGA, 2899502) and up: above it. 0 for a size <= 0;
+ * UINT64_MAX (fits no region) for a side above 65535 (a JPEG's largest; no overflow up to INT_MAX). */
 uint64_t psram_take_image_region_bytes(int width, int height);
 
 /* Memory used in Take Image Step.
