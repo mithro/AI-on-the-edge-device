@@ -68,6 +68,10 @@ static const char *_STREAM_BOUNDARY = "\r\n--" PART_BOUNDARY "\r\n";
 static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n";
 
 uint8_t *demoImage = NULL;    // Buffer holding the demo image in bytes
+// Demo mode wanted (set with CCstatus.DemoMode under the camera lock; cleared by useDemoMode(false) also when the lock
+// times out). Captures use a demo picture only when both are set, so turning demo mode off always takes effect at the
+// next capture, while demoFiles / demoImage stay as they are for one that is running.
+static std::atomic<bool> demoWanted{false};
 #define DEMO_IMAGE_SIZE 30000 // Max size of demo image in bytes
 
 // Camera module bus communications frequency (until config.ini CamXclkFreq is read).
@@ -2028,7 +2032,10 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     // and esp_camera_deinit(), i.e. every full power-down, frees the frame's buffer pointer)
     uint8_t *const camBuf = fb->buf;
     const size_t camLen = fb->len;
-    if (CCstatus.DemoMode)
+    // Read with the camera lock held (also used below once it is released); demoWanted: off at once on
+    // useDemoMode(false), even when that timed out on the lock
+    const bool demo = CCstatus.DemoMode && demoWanted.load();
+    if (demo)
     {
         // Use images stored on SD-Card instead of camera image
         /* Replace Framebuffer with image from SD-Card */
@@ -2151,7 +2158,6 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     static std::atomic<bool> demoSizeMismatchLogged{false};
     if ((_zwImage->width != _Image->width) || (_zwImage->height != _Image->height))
     {
-        const bool demo = CCstatus.DemoMode;
         if (!(demo ? demoSizeMismatchLogged : sizeMismatchLogged).exchange(true))
         {
             if (demo)
@@ -2395,7 +2401,7 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
     // and esp_camera_deinit(), i.e. every full power-down, frees the frame's buffer pointer)
     uint8_t *const camBuf = fb->buf;
     const size_t camLen = fb->len;
-    const bool demo = CCstatus.DemoMode;
+    const bool demo = CCstatus.DemoMode && demoWanted.load(); // demoWanted: see CaptureToBasisImage()
     if (demo)
     {
         // Use images stored on SD-Card instead of camera image
@@ -2774,7 +2780,9 @@ std::vector<std::string> demoFiles;
 
 // enable: Demo line in config.ini on. Every write of CCstatus.DemoMode happens here, under the camera lock: it is
 // cleared first and set only when the demo files were read (at least one listed) and the buffer is there.
-// enable = false only clears it (and the list). Runs again on a config reload: the list is read anew and the buffer
+// enable = false only clears it (and the list). On a camera lock timeout, enable = false still turns demo mode off
+// (demoWanted, checked by the captures with DemoMode; the list and buffer are left for a capture that is running),
+// while enable = true keeps the old state. Runs again on a config reload: the list is read anew and the buffer
 // kept. The list is cleared and refilled under the camera lock, so a capture (which reads it in loadNextDemoImage()
 // with the lock held) never sees it half built.
 #define DEMO_LIST_LINE_MAX 128 // longest name kept from files.txt is DEMO_LIST_LINE_MAX - 2 characters; longer lines are skipped
@@ -2784,12 +2792,24 @@ void CCamera::useDemoMode(bool enable)
     CameraLockGuard lock; // recursive: also fine where the caller already holds it
     if (!lock.locked())
     {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Can not ") + (enable ? "start" : "stop") +
-                                                    " Demo mode: camera busy (lock timeout)");
+        if (enable)
+        {
+            // Keeps the old state (on with the old list, or off)
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can not start Demo mode: camera busy (lock timeout)");
+            return;
+        }
+        // Off all the same: the captures check demoWanted. demoFiles / demoImage are not touched without the lock (a
+        // capture may be reading them). demoWanted is true only while demo mode is on (the list is filled and
+        // DemoMode set under the lock, in one go), so it also says whether the list was non-empty.
+        const bool wasOn = demoWanted.exchange(false);
+        LogFile.WriteToFile(wasOn ? ESP_LOG_ERROR : ESP_LOG_DEBUG, TAG,
+                            std::string("Can not stop Demo mode: camera busy (lock timeout); ") +
+                                (wasOn ? "no demo pictures are used from the next capture on" : "it was not on"));
         return;
     }
 
     CCstatus.DemoMode = false;
+    demoWanted.store(false);
     demoFiles.clear();
 
     if (!enable)
@@ -2822,8 +2842,11 @@ void CCamera::useDemoMode(bool enable)
         return;
     }
 
-    const std::string tooLong = "Demo mode: skipped a line in '" DEMO_DIR "/files.txt' longer than " +
-                                std::to_string(DEMO_LIST_LINE_MAX - 2) + " characters";
+    const auto logTooLong = []() // the message built only when needed
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Demo mode: skipped a line in '" DEMO_DIR "/files.txt' longer than " +
+                                                    std::to_string(DEMO_LIST_LINE_MAX - 2) + " characters");
+    };
     bool skipping = false; // inside a line that was too long: drop the rest of it
     for (;;)
     {
@@ -2834,7 +2857,8 @@ void CCamera::useDemoMode(bool enable)
         {
             break;
         }
-        const bool complete = (memchr(line, '\n', sizeof(line)) != NULL) || feof(fd); // also a last line without newline
+        const char *const newline = (const char *)memchr(line, '\n', sizeof(line));
+        const bool complete = (newline != NULL) || feof(fd); // also a last line without newline
         if (skipping)
         {
             skipping = !complete; // the end of the long line: read normally from the next one
@@ -2843,15 +2867,41 @@ void CCamera::useDemoMode(bool enable)
         if (!complete)
         {
             // No newline in a full buffer: the line is too long (not split into two names)
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, tooLong);
+            logTooLong();
             skipping = true;
             continue;
         }
-        line[strcspn(line, "\r\n")] = '\0'; // CR LF files too; the limit is on the name without them
-        const size_t len = strlen(line);
-        if (len > DEMO_LIST_LINE_MAX - 2)
+        // End of the name: the newline, or (last line without one) after the last byte read (the buffer was zeroed);
+        // a CR right before it is dropped (CR LF files; the limit is on the name without them)
+        size_t end;
+        if (newline != NULL)
         {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, tooLong);
+            end = (size_t)(newline - line);
+        }
+        else
+        {
+            end = sizeof(line);
+            while ((end > 0) && (line[end - 1] == '\0'))
+            {
+                end--;
+            }
+        }
+        if ((end > 0) && (line[end - 1] == '\r'))
+        {
+            end--;
+        }
+        if (end > DEMO_LIST_LINE_MAX - 2)
+        {
+            logTooLong();
+            continue;
+        }
+        line[strcspn(line, "\r\n")] = '\0';
+        const size_t len = strlen(line);
+        if (len != end)
+        {
+            // A NUL byte or a lone CR inside the name: skipped, not kept cut short
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Demo mode: skipped a line in '" DEMO_DIR "/files.txt' with a NUL "
+                                                    "byte or a CR inside the name");
             continue;
         }
         if (len == 0)
@@ -2859,6 +2909,11 @@ void CCamera::useDemoMode(bool enable)
             continue; // empty line
         }
         demoFiles.push_back(line);
+    }
+
+    if (ferror(fd))
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Demo mode: read error in '" DEMO_DIR "/files.txt', demo list may be incomplete");
     }
 
     fclose(fd);
@@ -2876,6 +2931,7 @@ void CCamera::useDemoMode(bool enable)
         LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, file);
     }
 
+    demoWanted.store(true);
     CCstatus.DemoMode = true;
 }
 
