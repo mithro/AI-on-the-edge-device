@@ -1,5 +1,5 @@
-9af8b41a16ed09cbe20c8ae4bd4b8a26dbbf3e5b826aef02f22e8abfe69d3b64  diag/AI-on-the-edge.bin
-4b980ccce09356d84f11ce07ebfeb97a4909880d63d77c610f3b81fb60b981d8  diag/AI-on-the-edge.elf
+a464ded854d3b9d28a668106aafc994ebac336abcee5002e0cd5fea48748aad5  diag/AI-on-the-edge.bin
+e91d0e9ce175150d5f0a8c7733c19c05f6b2ec0c196e147cbb4b790000c27af7  diag/AI-on-the-edge.elf
 0047e2c78a47c6cae840f52bff30cddf0dbd0c87b92a8bcbb774e00ba10e24c6  diag/bootloader.bin
 7d2c7ac4888bfd75cd5f56e8d61f69595121183afc81556c876732fd3782c62f  diag/ota_data_initial.bin
 aac103ddc8f604cee43b2e45a0024289c13d1e2d1ac734c14079751890a83e23  diag/partition-table.bin
