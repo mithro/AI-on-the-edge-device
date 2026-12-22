@@ -208,7 +208,8 @@ function FileCopyFailReason() {
 
 // Deletes _filename on the device. Returns true if it is gone: deleted (200) or not there in the first place (404
 // whose body says "File does not exist", e.g. no leftover config.ini.new or staging file to remove before a save).
-// Any other 404 (e.g. no /delete handler) is a failure, as are 400 "Is a directory" and 500 "Failed to delete file".
+// Any other 404 (e.g. no /delete handler) is a failure, as are 403 (protected path), 409 "Folder is not empty" and
+// 500 "Failed to delete file".
 function FileDeleteOnServer(_filename, _domainname = "") {
     var xhttp = new XMLHttpRequest();
     var okay = false;

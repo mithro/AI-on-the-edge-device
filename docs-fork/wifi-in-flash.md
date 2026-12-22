@@ -821,15 +821,38 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   elsewhere, e.g. no /delete handler, is a failure), so the deletes before and
   after a save (config.ini.new in SaveConfigTextToServer, the /img/tmp staging
   file in edit_reference.html SaveCanvasToImage) never break a save; no caller
-  uses its result anyway. The same handler answers 400 "Is a directory" for a
-  directory (folders are emptied with DELETE ALL! inside them; the list shows
-  no Delete button on folder rows any more; FatFs f_unlink used to remove an
-  empty folder this way), and checks unlink(): ENOENT answers 404 "File does
-  not exist", any other error 500 "Failed to delete file" with one ERROR log
-  line. Left as is on purpose: the file server list's Delete button is a plain
-  form post, so for a file that is already gone (another tab, a deleted file
-  still listed) the browser shows the plain 404 text page "File does not
-  exist"; Back and a reload show the current list.
+  uses its result anyway. The handler checks unlink(): ENOENT answers 404
+  "File does not exist", any other error 500 "Failed to delete file" with one
+  ERROR log line. Left as is on purpose: the file server list's Delete button
+  is a plain form post, so for a file that is already gone (another tab, a
+  deleted file still listed) the browser shows the plain 404 text page "File
+  does not exist"; Back and a reload show the current list (the same for the
+  folder answers below).
+- File server delete of a folder removes it if it is empty, as stock did
+  (stock went through FatFs f_unlink, which removes an empty folder; now
+  rmdir(), which also works on the settings LittleFS). The list shows a Delete
+  button on folder rows again; a folder with files is emptied first with
+  DELETE ALL! inside it. Answers: 303 back to the parent folder's list when
+  removed; 404 "File does not exist" if it is already gone; 409 "Folder is not
+  empty" for errno ENOTEMPTY (LittleFS: LFS_ERR_NOTEMPTY), EACCES (FatFs:
+  f_unlink answers FR_DENIED for a folder with entries, also for a read-only
+  or open folder) or EEXIST (the POSIX alternative), with one WARN log line;
+  any other errno 500 "Failed to delete folder" with one ERROR log line.
+  Never removed, 403 with one ERROR log line and no Delete button in the list
+  (server_path_rmdir_refused in server_path.cpp, host-tested): every
+  server_path_protected() path (the mount roots /sdcard, /sdcard/ro and
+  /sdcard/img, the slot folders /sdcard/log/** and /sdcard/img/** except
+  /sdcard/img/tmp, the read-only partition, ambiguous names), plus folders
+  the firmware needs that are otherwise writable: /sdcard/config (the
+  settings LittleFS mount root), /sdcard/img/tmp itself, /sdcard/firmware
+  (/ota staging) and /sdcard/config/certs (MQTT certificates); the last two
+  are created at boot only and are often empty (/sdcard/firmware almost
+  always), so stock let one click break /ota until the next boot, and
+  /sdcard/firmware and /sdcard/img/tmp are also checked at boot by
+  SDCardCheckFolderFilePresence. Matching is
+  case-insensitive with separators collapsed and trailing dots / spaces
+  ignored, like the other path rules. Other empty folders (e.g. one made by
+  a ZIP upload, /sdcard/config/<sub>, /sdcard/img/tmp/<sub>) can be removed.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also

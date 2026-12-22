@@ -10,6 +10,7 @@
 
 #include "wlan_secret_path.h"   // isWlanSecretFile(): the WiFi / HTTP passwords
 #include "storage_service.h"    // storage_path_protected(): the slot / read-only rules
+#include "storage_paths.h"      // the mount points
 
 
 // ---- Protected paths (see server_help.h) ----
@@ -54,6 +55,21 @@ static bool path_components(const char *vfs_path, std::vector<std::string> &out)
     }
 }
 
+// A path as path_components() resolves it, joined again ("/a/b"), or "" if ambiguous
+static std::string normalised_path(const char *vfs_path)
+{
+    std::vector<std::string> comps;
+    if (!path_components(vfs_path, comps)) {
+        return std::string();
+    }
+    std::string out;
+    for (const auto &c : comps) {
+        out += '/';
+        out += c;
+    }
+    return out.empty() ? std::string("/") : out;
+}
+
 // /sdcard/img/tmp/... (at least one name below tmp)
 static bool is_img_tmp_file(const std::vector<std::string> &comps)
 {
@@ -67,20 +83,12 @@ bool server_path_protected(const char *vfs_path)
     if (vfs_path == NULL || isWlanSecretFile(vfs_path)) {
         return true;
     }
-    std::vector<std::string> comps;
-    if (!path_components(vfs_path, comps)) {
+    const std::string normalised = normalised_path(vfs_path);
+    if (normalised.empty()) {
         return true;   // ambiguous: refuse
     }
     // The slot / read-only rules live in one place: storage_path_protected() (storage_service).
     // It is given the path as the file systems resolve it (normalised components).
-    std::string normalised;
-    for (const auto &c : comps) {
-        normalised += '/';
-        normalised += c;
-    }
-    if (normalised.empty()) {
-        normalised = "/";
-    }
     return storage_path_protected(normalised.c_str());
 }
 
@@ -88,6 +96,39 @@ bool server_path_in_img_tmp(const char *vfs_path)
 {
     std::vector<std::string> comps;
     return !server_path_protected(vfs_path) && path_components(vfs_path, comps) && is_img_tmp_file(comps);
+}
+
+bool server_path_rmdir_refused(const char *vfs_path)
+{
+    if (server_path_protected(vfs_path)) {
+        return true;   // also NULL and ambiguous paths
+    }
+    // Folders the firmware needs that server_path_protected() leaves writable (refused with 403
+    // even when empty: removing one breaks a feature until the next boot). The mount roots
+    // /sdcard, /sdcard/ro and /sdcard/img are protected already; they are listed again here so
+    // that this list stays complete if those rules ever change.
+    static const char *const kKeep[] = {
+        STORAGE_LOG_MOUNT,        // /sdcard          card partition 2 (root)
+        STORAGE_RO_MOUNT,         // /sdcard/ro       card partition 1
+        STORAGE_IMG_MOUNT,        // /sdcard/img      card partition 3
+        STORAGE_SETTINGS_MOUNT,   // /sdcard/config   settings LittleFS (flash)
+        STORAGE_IMG_TMP_DIR,      // /sdcard/img/tmp  setup work folder
+        STORAGE_LOG_MOUNT "/log", // /sdcard/log      text slots
+        // Created at boot only (main.cpp), often empty
+        STORAGE_LOG_MOUNT "/firmware",        // /sdcard/firmware      /ota upload staging (boot check
+                                              //                       SDCardCheckFolderFilePresence)
+        STORAGE_SETTINGS_MOUNT "/certs",      // /sdcard/config/certs  MQTT certificates
+    };
+    const std::string path = normalised_path(vfs_path);
+    if (path.empty()) {
+        return true;
+    }
+    for (const char *keep : kKeep) {
+        if (path == normalised_path(keep)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // /sdcard/<a>/<b>/... (comps already normalised: lower case)

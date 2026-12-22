@@ -30,6 +30,15 @@ bool server_path_protected(const char *vfs_path);
 // True if vfs_path names a file inside STORAGE_IMG_TMP_DIR (/sdcard/img/tmp/<name>, at any depth),
 // by the same matching rules, and is not protected (no wlan.ini, no ALIGNPAD.SYS).
 bool server_path_in_img_tmp(const char *vfs_path);
+// True if the folder vfs_path must not be removed (delete handler, rmdir() of an empty folder):
+// every server_path_protected() path, plus the folders the firmware needs that the rules above
+// leave writable: the settings partition's mount root /sdcard/config (LittleFS in flash; on the
+// card, if it is not mounted), the setup work folder /sdcard/img/tmp itself, and the folders
+// created only at boot: /sdcard/firmware (/ota staging) and /sdcard/config/certs. The other mount
+// roots (/sdcard, /sdcard/ro, /sdcard/img) and the preallocated slot folders (/sdcard/log/**,
+// /sdcard/img/** except tmp) are protected already. Same matching rules (case-insensitive,
+// separators collapsed, trailing dots / spaces ignored, ambiguous names refused).
+bool server_path_rmdir_refused(const char *vfs_path);
 
 // ---- Paths the web must not read or list (GET /fileserver/...) ----
 // True if vfs_path must never be served or listed:

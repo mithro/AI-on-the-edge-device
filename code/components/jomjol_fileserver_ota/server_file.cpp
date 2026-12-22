@@ -367,12 +367,13 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
         ESP_LOGD(TAG, "Found %s: %s (%s bytes)", entrytype, entry->d_name, entrysize);
 
-        // No delete button for protected entries (slot files, manifests, ALIGNPAD.SYS, ...): the
-        // delete handler refuses them anyway.
-        // No delete button for folders either: the delete handler answers 400 "Is a directory"
-        // (a folder is emptied with DELETE ALL! inside it).
-        send_dir_row(req, uripath, entry->d_name, entry->d_type == DT_DIR, entrytype, entrysize,
-                     !readonly && entry->d_type != DT_DIR && !server_path_protected(entrypath));
+        // No delete button for protected entries (slot files, manifests, ALIGNPAD.SYS, ...) or for
+        // folders the firmware needs (server_path_rmdir_refused): the delete handler refuses them anyway.
+        // A folder's button removes it only when it is empty (409 "Folder is not empty" otherwise;
+        // it is emptied with DELETE ALL! inside it).
+        const bool is_dir = (entry->d_type == DT_DIR);
+        send_dir_row(req, uripath, entry->d_name, is_dir, entrytype, entrysize,
+                     !readonly && (is_dir ? !server_path_rmdir_refused(entrypath) : !server_path_protected(entrypath)));
     }
 
     if (pdir) {
@@ -868,28 +869,54 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
             return ESP_OK;
         }
 
-        /* Not a folder: FatFs f_unlink would remove an empty one, LittleFS refuses (EISDIR).
-         * Folders are emptied with "DELETE ALL!" (task=deldircontent) inside them. */
         if (S_ISDIR(file_stat.st_mode)) {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Not deleting a directory: " + string(filename));
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Is a directory");
-            return ESP_FAIL;
-        }
-
-        /* Delete file */
-        if (unlink(filepath) != 0) {
-            int err = errno;
-            if (err == ENOENT) {  /* gone between stat() and unlink() */
-                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "File does not exist: " + string(filename));
-                httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "File does not exist");
-                return ESP_OK;
+            /* An empty folder is removed (as stock did through FatFs f_unlink); a folder with files is
+             * emptied first with "DELETE ALL!" (task=deldircontent) inside it. Mount roots and the
+             * folders the firmware needs (/sdcard/config, /sdcard/img/tmp, /sdcard/firmware, ...)
+             * are never removed (server_path_rmdir_refused; the slot folders are protected above). */
+            if (server_path_rmdir_refused(filepath)) {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Not allowed to delete folder: " + string(filename));
+                httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Protected folder: mount point or needed by the firmware");
+                return ESP_FAIL;
             }
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete file (errno " +
-                                std::to_string(err) + "): " + string(filename));
-            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete file");
-            return ESP_FAIL;
+            if (rmdir(filepath) != 0) {
+                int err = errno;
+                if (err == ENOENT) {  /* gone between stat() and rmdir() */
+                    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Folder does not exist: " + string(filename));
+                    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "File does not exist");
+                    return ESP_OK;
+                }
+                /* Not empty: FatFs answers FR_DENIED -> EACCES (also a read-only or open folder),
+                 * LittleFS LFS_ERR_NOTEMPTY -> ENOTEMPTY; EEXIST is the POSIX alternative */
+                if (err == ENOTEMPTY || err == EEXIST || err == EACCES) {
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Folder is not empty (errno " + std::to_string(err) +
+                                        "): " + string(filename));
+                    httpd_resp_send_custom_err(req, "409 Conflict", "Folder is not empty");
+                    return ESP_FAIL;
+                }
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete folder (errno " +
+                                    std::to_string(err) + "): " + string(filename));
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete folder");
+                return ESP_FAIL;
+            }
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Folder deleted: " + string(filename));
         }
-        LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "File deleted: " + string(filename));
+        else {
+            /* Delete file */
+            if (unlink(filepath) != 0) {
+                int err = errno;
+                if (err == ENOENT) {  /* gone between stat() and unlink() */
+                    LogFile.WriteToFile(ESP_LOG_INFO, TAG, "File does not exist: " + string(filename));
+                    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "File does not exist");
+                    return ESP_OK;
+                }
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete file (errno " +
+                                    std::to_string(err) + "): " + string(filename));
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete file");
+                return ESP_FAIL;
+            }
+            LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "File deleted: " + string(filename));
+        }
         ESP_LOGI(TAG, "File deletion completed");
 
         directory = std::string(filepath);

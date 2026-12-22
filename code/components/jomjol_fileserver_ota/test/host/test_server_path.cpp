@@ -300,6 +300,61 @@ static void test_editflow_rules(void)
     CHECK(!server_path_editflow_cutref(nullptr, "/sdcard/img/tmp/a.jpg", "/sdcard/img/tmp/a_org.jpg"));
 }
 
+// Folder removal (delete handler, rmdir of an empty folder): mount roots and needed folders refused
+static void test_rmdir_rules(void)
+{
+    // Mount roots
+    CHECK(server_path_rmdir_refused("/sdcard"));
+    CHECK(server_path_rmdir_refused("/sdcard/"));
+    CHECK(server_path_rmdir_refused("/sdcard/ro"));
+    CHECK(server_path_rmdir_refused("/sdcard/img"));
+    CHECK(server_path_rmdir_refused("/sdcard/config"));
+    CHECK(server_path_rmdir_refused("/sdcard/config/"));
+    CHECK(server_path_rmdir_refused("/SDCARD/Config"));
+    CHECK(server_path_rmdir_refused("/sdcard//config"));
+    CHECK(server_path_rmdir_refused("/sdcard/config."));
+    CHECK(server_path_rmdir_refused("/sdcard/config. ."));
+    CHECK(server_path_rmdir_refused(" /sdcard/ config"));
+    // The settings folder itself is writable (its files may be deleted), its mount root is not removable
+    CHECK(!server_path_protected("/sdcard/config"));
+    // Needed folders the protection rules leave writable
+    CHECK(!server_path_protected("/sdcard/img/tmp"));
+    CHECK(server_path_rmdir_refused("/sdcard/img/tmp"));
+    CHECK(server_path_rmdir_refused("/sdcard/IMG/TMP/"));
+    CHECK(server_path_rmdir_refused("/sdcard/img/tmp.."));
+    CHECK(!server_path_protected("/sdcard/firmware"));
+    CHECK(server_path_rmdir_refused("/sdcard/firmware"));
+    CHECK(server_path_rmdir_refused("/sdcard/FIRMWARE "));
+    CHECK(server_path_rmdir_refused("/sdcard/config/certs"));
+    CHECK(server_path_rmdir_refused("/sdcard/config/Certs/"));
+    // Slot folders and the read-only partition (server_path_protected)
+    CHECK(server_path_rmdir_refused("/sdcard/log"));
+    CHECK(server_path_rmdir_refused("/sdcard/log/message"));
+    CHECK(server_path_rmdir_refused("/sdcard/log/data/000"));
+    CHECK(server_path_rmdir_refused("/sdcard/img/raw"));
+    CHECK(server_path_rmdir_refused("/sdcard/img/raw/000"));
+    CHECK(server_path_rmdir_refused("/sdcard/ro/html"));
+    CHECK(server_path_rmdir_refused("/sdcard/ro/config_seed"));
+    // Ambiguous names and NULL
+    CHECK(server_path_rmdir_refused("/sdcard/CONFIG~1"));
+    CHECK(server_path_rmdir_refused("/sdcard/x/.."));
+    CHECK(server_path_rmdir_refused("/sdcard/img/tmp/../../config"));
+    CHECK(server_path_rmdir_refused("/sdcard\\config"));
+    CHECK(server_path_rmdir_refused("/sdcard/\x81"));
+    CHECK(server_path_rmdir_refused(nullptr));
+    // wlan.ini (a folder of that name too)
+    CHECK(server_path_rmdir_refused("/sdcard/wlan.ini"));
+    // Other folders may be removed (when empty)
+    CHECK(!server_path_rmdir_refused("/sdcard/backup"));
+    CHECK(!server_path_rmdir_refused("/sdcard/firmware/old"));
+    CHECK(!server_path_rmdir_refused("/sdcard/firmwareold"));
+    CHECK(!server_path_rmdir_refused("/sdcard/config/sub"));
+    CHECK(!server_path_rmdir_refused("/sdcard/config/certs/old"));
+    CHECK(!server_path_rmdir_refused("/sdcard/img/tmp/sub"));
+    CHECK(!server_path_rmdir_refused("/sdcard/html"));
+    CHECK(!server_path_rmdir_refused("/sdcard/configx"));
+}
+
 int main()
 {
     test_wlan_secret_names();
@@ -308,6 +363,7 @@ int main()
     test_ambiguous_and_storage();
     test_read_rules();
     test_editflow_rules();
+    test_rmdir_rules();
     printf("server path tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
