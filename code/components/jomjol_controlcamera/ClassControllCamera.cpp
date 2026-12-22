@@ -39,6 +39,7 @@
 #include "ov2640_sharpness.h"
 #include "ov2640_specialEffect.h"
 #include "ov2640_contrast_brightness.h"
+#include "camera_wake_check.h"
 
 #if (ESP_IDF_VERSION_MAJOR >= 5)
 #include "soc/periph_defs.h"
@@ -113,8 +114,12 @@ static volatile int maxWakeMs = 0;
 
 // Reboot-loop guard (CheckWakeRebootGuard()): flow captures whose wake failed reboot only on the second one in a row
 // (the first skips the round); after CAMERA_WAKE_GUARD_REBOOTS such reboots in a row the next boot runs the camera
-// always on at 20 MHz. The count survives esp_restart() (RTC_NOINIT); after a power-on it is random and the check
-// value does not match (count 0).
+// always on at 20 MHz (fallback). The count survives esp_restart() (RTC_NOINIT); a power-on clears it.
+// In fallback the count is kept. After CAMERA_WAKE_GUARD_RECOVER_ROUNDS flow rounds with an image or
+// CAMERA_WAKE_GUARD_RECOVER_US (camera_wake_check.h), whichever comes first, FlowRoundDone() turns the configured
+// idle mode and XCLK back on at runtime (probation). The count is still kept, so a wake failure that reboots again
+// (count + 1) brings the next boot straight back to fallback. After the same period in probation it is cleared.
+// Outside fallback and probation a flow round with an image clears it.
 #define CAMERA_WAKE_GUARD_MAGIC 0x43574B47u   // "CWKG"
 #define CAMERA_WAKE_GUARD_REBOOTS 2
 typedef struct
@@ -128,6 +133,9 @@ static bool wakeFallback = false;           // this boot: camera always on at 20
 static uint32_t guardRebootsAtBoot = 0;
 static int flowWakeFailsInRow = 0;          // flow captures in a row whose wake failed (this boot)
 static bool flowCaptureOk = false;          // the last flow capture got a frame
+static bool guardProbation = false;         // this boot: fallback ended at runtime, count kept until the period ends
+static int64_t guardPeriodStartUs = 0;      // esp_timer at the start of the fallback / probation period
+static uint32_t guardPeriodGoodRounds = 0;  // flow rounds with an image in that period
 
 static uint32_t wakeGuardCheckValue(uint32_t reboots)
 {
@@ -161,6 +169,10 @@ extern "C"
     void cam_start(void);
     esp_err_t camera_enable_out_clock(const camera_config_t *config);
     void camera_disable_out_clock(void);
+    // driver/private_include/sccb.h: raw SCCB register access (7-bit slave address). SCCB_Read() gives 0xFF or 0x00
+    // when the sensor does not answer (errors logged). SCCB_Write(): 0 or -1.
+    uint8_t SCCB_Read(uint8_t slv_addr, uint8_t reg);
+    int SCCB_Write(uint8_t slv_addr, uint8_t reg, uint8_t data);
 
     // Link-time wrappers (-Wl,--wrap in this component's CMakeLists.txt) around esp32-camera's
     // target/esp32/ll_cam.c, which is a git submodule here:
@@ -355,8 +367,9 @@ static esp_err_t driverInitLocked(void)
         esp_camera_deinit(); // nothing left from a failed init (no-op if nothing is allocated)
     }
 
-    // DeinitCam() or the idle power-down paused the XCLK timer: ledc_timer_config() in esp_camera_init() does not
-    // resume it
+    // DeinitCam() or the idle power-down paused the XCLK timer. ledc_timer_config() (esp_camera_init() ->
+    // camera_enable_out_clock()) resumes and resets the timer itself in IDF 5.3; resumed here as well so that
+    // xclkTimerPaused stays true to the timer state even if esp_camera_init() fails before it sets up the clock
     if (xclkTimerPaused)
     {
         ledc_timer_resume(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
@@ -466,8 +479,12 @@ static void sleepLocked(void)
     // Sensor first (no more PCLK / data), then the clock. PWDN is an output since the SCCB probe (esp_camera_init()).
     if (mode == CAMERA_IDLE_LIGHT)
     {
-        // Capture stopped. The driver's task may still handle a VSYNC event queued just before and start one more
-        // frame (I2S receive / DMA): stopped again after it had the time to run.
+        // Capture stopped: cam_stop() twice, 20 ms apart, on purpose. cam_stop() disables the VSYNC interrupt and stops
+        // I2S receive / DMA (ll_cam_stop()), but the driver's cam_task (pinned to the other core, high priority) may
+        // at that moment hold a VSYNC event queued just before: in CAM_STATE_IDLE it then calls cam_start_frame() ->
+        // ll_cam_start(), which starts I2S receive / DMA again after our first cam_stop(). The 20 ms let cam_task
+        // drain that event (a frame start or an EOF in progress); the second cam_stop() then stops what it started.
+        // No VSYNC interrupt can queue a new event after the first call, so two calls are enough.
         cam_stop();
         vTaskDelay(pdMS_TO_TICKS(20));
         cam_stop();
@@ -512,42 +529,80 @@ static void pwdnPulse(void)
 }
 
 // With the camera lock held, after a light wake: the sensor answers over SCCB with its ID and (OV2640) still has the
-// JPEG mode set by esp_camera_init() (DSP bank IMAGE_MODE 0xDA bit 0x10; 0 after a register reset): its registers
-// survived the power-down. The OV2640 datasheet says a hardware power-down keeps the registers; this checks it on
-// every wake (/api/v1/diag light_wake_regs_lost). ESP_OK or an error (then: full re-init).
+// JPEG mode set by esp_camera_init(): its registers survived the power-down. The OV2640 datasheet says a hardware
+// power-down keeps the registers; this checks it on every wake (/api/v1/diag light_wake_regs_lost). ESP_OK or an
+// error (then: full re-init). The decision is ov2640LightWakeVerdict() / ov16LightWakeVerdict() (camera_wake_check.h,
+// host tested; the register map is there).
+//
+// OV2640 reads, in this order (raw SCCB, see below):
+//   write 0xFF (BANK_SEL) = 0x01 (sensor bank); read 0x0A (PID, == id.PID 0x26) and 0x0B (VER, == id.VER), as
+//   ov2640_detect() does at init;
+//   write 0xFF = 0x00 (DSP bank); read 0xDA (IMAGE_MODE, bit 0x10 JPEG enable, JPEG mode only).
+// esp32-camera's ov2640.c get_reg() keeps the selected bank in a static variable (reg_bank) and writes 0xFF only
+// when the wanted bank differs from it. If the registers were lost, 0xFF no longer holds what that variable says, so
+// get_reg() could read the wrong bank: the check selects each bank itself with SCCB_Write(). It leaves the DSP bank
+// selected; ov2640ResyncBankCache() then brings the driver's variable to the DSP bank as well.
+static void ov2640ResyncBankCache(sensor_t *s)
+{
+    // get_reg() of a sensor bank register, then of a DSP bank register: whatever reg_bank held, the second call
+    // leaves it at the DSP bank with 0xFF written to match (each call writes 0xFF whenever reg_bank differs). Only
+    // reads, no register changes.
+    s->get_reg(s, 0x100 | OV2640_WAKE_REG_PID, 0xFF);
+    s->get_reg(s, OV2640_WAKE_REG_IMAGE_MODE, 0xFF);
+}
+
 static esp_err_t lightWakeCheckLocked(sensor_t *s)
 {
     if ((s == NULL) || (s->get_reg == NULL))
     {
         return ESP_FAIL;
     }
-    int idHigh;
+    camera_wake_check_t verdict;
     switch (s->id.PID)
     {
     case OV2640_PID:
-        idHigh = s->get_reg(s, 0x100 | 0x0A, 0xFF); // sensor bank, PIDH
+    {
+        const uint8_t addr = s->slv_addr;
+        int pid = -1;
+        int ver = -1;
+        int imageMode = -1;
+        if (SCCB_Write(addr, OV2640_WAKE_REG_BANK_SEL, OV2640_WAKE_BANK_SENSOR) == 0)
+        {
+            pid = SCCB_Read(addr, OV2640_WAKE_REG_PID);
+            ver = SCCB_Read(addr, OV2640_WAKE_REG_VER);
+        }
+        if (SCCB_Write(addr, OV2640_WAKE_REG_BANK_SEL, OV2640_WAKE_BANK_DSP) == 0)
+        {
+            imageMode = SCCB_Read(addr, OV2640_WAKE_REG_IMAGE_MODE);
+        }
+        ov2640ResyncBankCache(s);
+        verdict = ov2640LightWakeVerdict(pid, ver, imageMode, s->id.PID, s->id.VER,
+                                         camera_config.pixel_format == PIXFORMAT_JPEG);
+        if (verdict != CAMERA_WAKE_CHECK_OK)
+        {
+            ESP_LOGW(TAG, "Light wake check: PID 0x%02x VER 0x%02x IMAGE_MODE 0x%02x (expected PID 0x%02x VER 0x%02x)",
+                     pid & 0xFF, ver & 0xFF, imageMode & 0xFF, (unsigned)s->id.PID, (unsigned)s->id.VER);
+        }
         break;
+    }
     case OV3660_PID:
     case OV5640_PID:
-        idHigh = s->get_reg(s, 0x300A, 0xFF);
+        verdict = ov16LightWakeVerdict(s->get_reg(s, OV16_WAKE_REG_CHIP_ID_HIGH, 0xFF),
+                                       s->get_reg(s, OV16_WAKE_REG_CHIP_ID_LOW, 0xFF), s->id.PID);
         break;
     default:
         return ESP_OK; // no check known: the frame check after the wake still applies
     }
-    if (idHigh != ((s->id.PID >> 8) & 0xFF))
+    switch (verdict)
     {
+    case CAMERA_WAKE_CHECK_OK:
+        return ESP_OK;
+    case CAMERA_WAKE_CHECK_REGS_LOST:
+        lightWakeRegsLostCount = lightWakeRegsLostCount + 1;
+        return ESP_ERR_INVALID_STATE;
+    default:
         return ESP_ERR_INVALID_RESPONSE;
     }
-    if ((s->id.PID == OV2640_PID) && (camera_config.pixel_format == PIXFORMAT_JPEG))
-    {
-        const int imageMode = s->get_reg(s, 0x0DA, 0xFF); // DSP bank, IMAGE_MODE
-        if ((imageMode < 0) || !(imageMode & 0x10))
-        {
-            lightWakeRegsLostCount = lightWakeRegsLostCount + 1;
-            return ESP_ERR_INVALID_STATE;
-        }
-    }
-    return ESP_OK;
 }
 
 // With the camera lock held, asleep in light mode: XCLK on, PWDN low, sensor checked. Capture is started by the
@@ -859,24 +914,75 @@ void CCamera::IdlePowerDown(void)
 
 void CCamera::CheckWakeRebootGuard(void)
 {
+    if (esp_reset_reason() == ESP_RST_POWERON)
+    {
+        // RTC memory is not kept over a power-on (its content is random): start counting from 0
+        wakeGuardWrite(0);
+    }
     guardRebootsAtBoot = wakeGuardRead();
     if (guardRebootsAtBoot < CAMERA_WAKE_GUARD_REBOOTS)
     {
         return;
     }
     CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("CheckWakeRebootGuard"); // fallback set all the same (boot, nothing else uses the camera yet)
+    }
     wakeFallback = true;
+    guardPeriodStartUs = esp_timer_get_time();
+    guardPeriodGoodRounds = 0;
     updateXclkSetting();
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "The last " + std::to_string(guardRebootsAtBoot) +
-                                               " reboots were caused by failed camera wakes: for this boot the camera "
-                                               "stays on at " + std::to_string(CAMERA_XCLK_MHZ_DEFAULT) +
-                                               " MHz (idle power-down off; WiFi may lose packets). Back to the "
-                                               "configured setting after a successful flow round and a reboot");
+                                               " reboots were caused by failed camera wakes: the camera stays on at " +
+                                               std::to_string(CAMERA_XCLK_MHZ_DEFAULT) +
+                                               " MHz (idle power-down off; WiFi may lose packets) for " +
+                                               std::to_string(CAMERA_WAKE_GUARD_RECOVER_ROUNDS) +
+                                               " flow rounds with an image or 24 h, whichever comes first, then the "
+                                               "configured setting is tried again");
 }
 
 void CCamera::FlowRoundDone(void)
 {
-    if (flowCaptureOk && (wakeGuardRead() != 0))
+    if (!flowCaptureOk)
+    {
+        return;
+    }
+    CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("FlowRoundDone");
+        return;
+    }
+    if (wakeFallback || guardProbation)
+    {
+        guardPeriodGoodRounds++;
+        if (!cameraWakeGuardPeriodDone(guardPeriodGoodRounds, esp_timer_get_time() - guardPeriodStartUs))
+        {
+            return; // the wake-failure reboot count is kept for now
+        }
+        const std::string period = std::to_string(guardPeriodGoodRounds) + " flow rounds with an image in " +
+                                   std::to_string((esp_timer_get_time() - guardPeriodStartUs) / 60000000LL) + " min";
+        guardPeriodStartUs = esp_timer_get_time();
+        guardPeriodGoodRounds = 0;
+        if (wakeFallback)
+        {
+            wakeFallback = false;
+            guardProbation = true;
+            updateXclkSetting(); // a different XCLK: the next wake re-initialises the driver at it
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Camera wake fallback ended after " + period +
+                                                       ": idle power-down " + cameraIdleModeName(idleMode()) + " at " +
+                                                       std::to_string(xclkMhzSetting) +
+                                                       " MHz XCLK on again (wake-failure reboot count kept: a wake "
+                                                       "failure reboot brings the fallback back)");
+            sleepLocked(); // powered down now in the configured mode (unless off or a stream runs)
+            return;
+        }
+        guardProbation = false;
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Camera idle power-down ran without wake failures for " + period +
+                                                   " after the fallback");
+    }
+    if (wakeGuardRead() != 0)
     {
         wakeGuardWrite(0);
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Flow round with a camera image: camera wake reboot count reset");
@@ -886,6 +992,11 @@ void CCamera::FlowRoundDone(void)
 void CCamera::SetPreviewPending(bool pending)
 {
     CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("SetPreviewPending");
+        return;
+    }
     previewPending = pending;
 }
 

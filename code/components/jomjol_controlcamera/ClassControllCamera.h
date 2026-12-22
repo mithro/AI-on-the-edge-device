@@ -184,8 +184,11 @@ public:
     // Reboot-loop guard, called once at boot before the first InitCam(): if the last two reboots in a row were
     // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value), this boot runs
     // the camera always on at 20 MHz (idle power-down off, unless /api/v1/diag says otherwise) and logs one warning.
+    // A power-on reset clears the count.
     void CheckWakeRebootGuard(void);
-    // End of a flow round (task_autodoFlow): if the round's capture succeeded, the wake-failure reboot count is reset
+    // End of a flow round (task_autodoFlow), if the round's capture succeeded: in fallback, after 288 such rounds or
+    // 24 h the configured idle mode and XCLK come back at runtime (count kept, so a wake-failure reboot returns to
+    // fallback), after the same period again the count is reset; otherwise the count is reset at once.
     void FlowRoundDone(void);
     // Setup page preview (MainFlowControl test_take): true after the preview settings (CFstatus) were applied, so a
     // wake applies them again instead of the saved settings (CCstatus); cleared by setSensorDatenFromCCstatus().

@@ -1571,6 +1571,15 @@ esp_err_t handler_editflow(httpd_req_t *req)
                 // /stream (changedCameraSettings, as stock), which also ends the pending preview.
                 {
                     CameraLockGuard camLockGuard; // no flow capture between the settings and the power-down
+                    if (!camLockGuard.locked())
+                    {
+                        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "handler_editflow: camera lock not free after " +
+                                                                    std::to_string(CAMERA_LOCK_WAIT_MS) +
+                                                                    " ms, preview skipped");
+                        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                            "Camera busy (capture or stream running), try again");
+                        return ESP_FAIL;
+                    }
                     setCFstatusToCam();
 
                     Camera.SetQualityZoomSize(CFstatus.ImageQuality, CFstatus.ImageFrameSize, CFstatus.ImageZoomEnabled, CFstatus.ImageZoomOffsetX, CFstatus.ImageZoomOffsetY, CFstatus.ImageZoomSize, CFstatus.ImageVflip);
