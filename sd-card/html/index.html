@@ -37,7 +37,7 @@
 
         async function asyncPageLoad(page ) {
             console.log("  loading " + page + " ...");
-            document.cookie = "page="+page + "; path=/";
+            document.cookie = "page=" + encodeURIComponent(page) + "; path=/";
             document.getElementById('maincontent').src = page;
 
             [].forEach.call(document.querySelectorAll('.submenu'), function (el) {
@@ -205,7 +205,7 @@
     HA_send_discovery_visibility();
 
     if (getCookie("page") == "" || getCookie("page") == "reboot_page.html?v=$COMMIT_HASH") {
-		document.cookie = "page=overview.html?v=$COMMIT_HASH" + "; path=/";
+		document.cookie = "page=" + encodeURIComponent("overview.html?v=$COMMIT_HASH") + "; path=/";
     }
     console.log("Loading page: " + getCookie("page"));
     document.getElementById('maincontent').src = getCookie("page");

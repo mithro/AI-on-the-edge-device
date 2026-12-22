@@ -397,6 +397,7 @@ static void test_name_safe_for_form(void)
     // exhaustive: every one-byte name 1-255 is accepted exactly when the byte is
     // an ASCII letter or digit or one of . _ - + = , ; ( ) ! @ $ ~ :
     const std::string allowed = "._-+=,;()!@$~:";
+    int mismatches = 0;
     for (int b = 1; b <= 255; b++) {
         const bool expect = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
                             allowed.find((char)b) != std::string::npos;
@@ -404,9 +405,10 @@ static void test_name_safe_for_form(void)
         const bool got = server_path_name_safe_for_form(name);
         if (got != expect) {
             fprintf(stderr, "server_path_name_safe_for_form: byte 0x%02x gave %d, expected %d\n", b, got, expect);
+            mismatches++;
         }
-        CHECK(got == expect);
     }
+    CHECK(mismatches == 0);
 }
 
 // HTML escaping of listing names (server_path_html_escape)
