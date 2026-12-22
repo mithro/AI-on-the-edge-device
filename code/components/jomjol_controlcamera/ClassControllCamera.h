@@ -70,35 +70,63 @@ typedef struct
 
 extern camera_controll_config_temp_t CCstatus;
 
-// Idle power-down (config.ini [TakeImage] CameraPowerDownIdle, /api/v1/diag?camera_idle=on|off): between captures
-// the camera driver is deinitialised (I2S DMA, frame buffers, SCCB freed; XCLK LEDC channel stopped with GPIO0 held
-// low, XCLK LEDC timer paused) and the sensor is put in hardware power-down (PWDN high). The running camera (XCLK
-// and the sensor's PCLK / data bus) costs WiFi 25-75 % packet loss on the bench (docs-fork/wifi-in-flash.md). The next
-// capture wakes it: esp_camera_init() (the boot path) at the XCLK setting, then the sensor settings in CCstatus are
-// applied again and the first frame is taken only after CAMERA_WAKE_SETTLE_MS (auto exposure / gain / white balance).
+// Idle power-down (config.ini [TakeImage] CameraPowerDownIdle = off|light|full, /api/v1/diag?camera_idle=): the running
+// camera (XCLK and the sensor's PCLK / data bus) costs WiFi 25-75 % packet loss on the bench
+// (docs-fork/wifi-in-flash.md "Camera idle power-down"), so between captures:
+// - light (default): the driver, its DMA / frame buffers, task and SCCB stay allocated (no heap churn over years of
+//   captures). Capture stopped (I2S / DMA stopped, VSYNC interrupt off: cam_stop()), sensor in hardware power-down
+//   (PWDN high), XCLK LEDC channel stopped with GPIO0 held low and the XCLK LEDC timer paused. Wake: timer resumed,
+//   XCLK channel started again, PWDN low, the sensor checked over SCCB (ID; OV2640: JPEG mode register still set,
+//   i.e. the registers survived the power-down), the sensor settings applied again through the setters (cheap; also
+//   covers a sensor that lost them), capture started (cam_start()). A failed check falls back to a full re-init.
+// - full: the driver is deinitialised (I2S DMA, frame buffers, task, SCCB freed; XCLK stopped, timer paused, PWDN
+//   high); the wake is esp_camera_init() (the boot path). Kept for bench comparisons.
+// - off: the camera runs between captures (as stock v16.1.0).
+// After a wake the first frame is taken only after the settle time (auto exposure / gain / white balance).
 #define CAMERA_WAKE_SETTLE_MS 1000   // at 20 MHz XCLK; scaled by 20 / XCLK MHz (8 MHz: 2500 ms)
-#define CAMERA_XCLK_MHZ_DEFAULT 20   // config.ini [TakeImage] CamXclkFreq (8, 10, 16, 20)
+#define CAMERA_XCLK_MHZ_DEFAULT 20   // config.ini [TakeImage] CamXclkFreq (8, 10, 20)
+
+#define CAMERA_IDLE_OFF 0
+#define CAMERA_IDLE_LIGHT 1
+#define CAMERA_IDLE_FULL 2
+#define CAMERA_IDLE_DEFAULT CAMERA_IDLE_LIGHT
+
+// "off", "light", "full"
+const char *cameraIdleModeName(int mode);
+// config.ini / diag value to a mode (case-insensitive): off|light|full, and for older config.ini true (light) and
+// false (off). -1 if unknown.
+int cameraIdleModeParse(const std::string &value);
+// XCLK values the camera accepts (MHz): 8, 10, 20 (the 1-bit LEDC timer divides 80 MHz APB by 5, 4, 2). 16 MHz is
+// not offered: 80 / (2 x 16) = 2.5 needs a fractional LEDC divider (clock jitter).
+bool cameraXclkMhzValid(long mhz);
 
 // Bench state of the idle power-down and the camera clock (/api/v1/diag)
 typedef struct
 {
-    bool idleConfigured;   // config.ini CameraPowerDownIdle (default true)
-    int idleOverride;      // /api/v1/diag?camera_idle=: -1 none, 0 off, 1 on (until reboot)
-    bool idleActive;       // the setting in force
-    bool driverUp;         // esp_camera_init() done, XCLK running
-    bool asleep;           // powered down by the idle power-down (not by /api/v1/diag?camera=deinit)
+    int idleConfigured;    // config.ini CameraPowerDownIdle (CAMERA_IDLE_*, default CAMERA_IDLE_DEFAULT)
+    int idleOverride;      // /api/v1/diag?camera_idle=: -1 none, else CAMERA_IDLE_* (until reboot)
+    int idleMode;          // the mode in force (CAMERA_IDLE_*)
+    bool driverUp;         // esp_camera_init() done, no esp_camera_deinit() since (also while asleep in light mode)
+    int asleep;            // CAMERA_IDLE_OFF: awake; else the mode it was powered down in (not camera=deinit)
     int streams;           // /stream requests running (keep the camera awake)
-    int xclkMhz;           // XCLK in force, used at the next esp_camera_init()
+    int xclkMhz;           // XCLK in force, used at the next esp_camera_init() / wake
     int xclkMhzConfig;     // config.ini CamXclkFreq (default CAMERA_XCLK_MHZ_DEFAULT)
     int xclkMhzOverride;   // /api/v1/diag?xclk_mhz=, -1 none
-    int xclkMhzRunning;    // XCLK of the running driver, 0 if stopped
+    int xclkMhzRunning;    // XCLK of the running driver, 0 if stopped or asleep
     int settleMs;          // wait from the end of a wake to the first frame
     int settleOverrideMs;  // /api/v1/diag?wake_settle_ms=, -1: automatic
     uint32_t wakes;
+    uint32_t lightWakes;          // wakes done the light way (else esp_camera_init())
+    uint32_t lightWakeFallbacks;  // light wakes that fell back to esp_camera_init() (check failed)
+    uint32_t lightWakeRegsLost;   // of these: the sensor answered but had lost its registers (OV2640 JPEG mode)
     uint32_t wakeFailures; // wakes that failed (also after the retry with a power reset)
     uint32_t sleeps;
-    int lastWakeMs;        // esp_camera_init() + sensor settings
+    int lastWakeMs;        // wake incl. sensor settings
     int maxWakeMs;
+    bool previewPending;   // the setup page preview settings (CFstatus) are what a wake applies
+    bool fallback;         // reboot-loop guard: camera always on at 20 MHz for this boot
+    uint32_t guardRebootsAtBoot; // wake-failure reboots in a row counted at boot (RTC memory)
+    int flowWakeFailsInRow;      // flow captures in a row whose wake failed (this boot)
 } camera_idle_status_t;
 
 // One frame of /api/v1/diag?burst=N
@@ -145,17 +173,27 @@ public:
     // The esp_camera_init() settings this class uses (XCLK frequency, LEDC timer / channel, pins, frame buffers)
     const camera_config_t *GetCameraConfig(void);
 
-    // Idle power-down (see camera_idle_status_t). SetIdlePowerDownConfig(): config.ini value, takes effect at the
-    // next IdlePowerDown(). SetIdlePowerDownOverride(-1|0|1): /api/v1/diag; 0 wakes the camera now (stays awake),
-    // 1 powers it down now (unless a stream runs). IdlePowerDown(): powers the camera down if the idle power-down
-    // is on, no stream runs and it is not switched off via /api/v1/diag?camera=deinit (captures call it themselves).
-    void SetIdlePowerDownConfig(bool on);
+    // Idle power-down (see CAMERA_IDLE_*). SetIdlePowerDownConfig(): config.ini value, takes effect at the next
+    // IdlePowerDown(). SetIdlePowerDownOverride(-1 | CAMERA_IDLE_*): /api/v1/diag (until reboot); a sleeping camera is
+    // woken first, then powered down at once in the new mode (unless off or a stream runs). IdlePowerDown(): powers
+    // the camera down in the mode in force unless it is off, a stream runs or the camera is switched off via
+    // /api/v1/diag?camera=deinit (captures call it themselves).
+    void SetIdlePowerDownConfig(int mode);
     esp_err_t SetIdlePowerDownOverride(int mode);
     void IdlePowerDown(void);
-    // Camera clock in MHz (8, 10, 16 or 20; else ESP_ERR_INVALID_ARG): config.ini CamXclkFreq (diagOverride
-    // false) or /api/v1/diag?xclk_mhz= (true: wins over config.ini until reboot). If the clock in force changes and
-    // the camera runs, it is re-initialised now at that clock (settings applied again, *appliedNow true); powered
-    // down: used at the next wake.
+    // Reboot-loop guard, called once at boot before the first InitCam(): if the last two reboots in a row were
+    // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value), this boot runs
+    // the camera always on at 20 MHz (idle power-down off, unless /api/v1/diag says otherwise) and logs one warning.
+    void CheckWakeRebootGuard(void);
+    // End of a flow round (task_autodoFlow): if the round's capture succeeded, the wake-failure reboot count is reset
+    void FlowRoundDone(void);
+    // Setup page preview (MainFlowControl test_take): true after the preview settings (CFstatus) were applied, so a
+    // wake applies them again instead of the saved settings (CCstatus); cleared by setSensorDatenFromCCstatus().
+    void SetPreviewPending(bool pending);
+    // Camera clock in MHz (8, 10 or 20; else ESP_ERR_INVALID_ARG): config.ini CamXclkFreq (diagOverride false) or
+    // /api/v1/diag?xclk_mhz= (true: wins over config.ini and the reboot-loop guard until reboot). If the clock in
+    // force changes and the camera runs, it is re-initialised now at that clock (settings applied again,
+    // *appliedNow true); powered down (light or full): used at the next wake (a light sleep then wakes the full way).
     esp_err_t SetXclkMHz(int mhz, bool diagOverride, bool *appliedNow = NULL);
     // /api/v1/diag?wake_settle_ms=: -1 automatic (CAMERA_WAKE_SETTLE_MS scaled by XCLK), else 0..10000 ms
     void SetWakeSettleOverride(int ms);
@@ -164,7 +202,7 @@ public:
     // switched off via /api/v1/diag?camera=deinit, not initialised or the wake failed.
     sensor_t *SensorAwake(const char *who);
     // /api/v1/diag?burst=N: N (1..CAMERA_BURST_MAX) frames back to back under the camera lock, flash LED off, no
-    // settle wait; wakes the camera first (*wake_ms, 0 if it was awake) and powers it down after (idle setting).
+    // settle wait (a light wake may hand out one frame queued before the power-down first); wakes the camera first (*wake_ms, 0 if it was awake) and powers it down after (idle setting).
     esp_err_t DiagBurst(int n, camera_burst_frame_t *frames, int *wake_ms, int *total_ms);
 
     void LightOnOff(bool status);
@@ -201,9 +239,10 @@ public:
 
 extern CCamera Camera;
 
-// How long camera users wait for the camera lock (longest holder: a capture with an idle wake (about 0.5 s, twice
-// plus a PWDN reset if the first try fails), the flash wait / wake settle time, two 4 s esp_camera_fb_get()
-// timeouts and the HTTP send of the frame)
+// How long camera users wait for the camera lock (longest holder: a capture with an idle wake (light: about 0.2 s;
+// full: about 0.5 s, twice plus a PWDN reset if the first try fails), the flash wait / wake settle time, two 4 s
+// esp_camera_fb_get() timeouts and the HTTP send of the frame). A light wake whose frame does not come adds a full
+// re-init and two more timeouts: that rare failure path can outlast this wait, other users then skip with a log line)
 #define CAMERA_LOCK_WAIT_MS 20000
 
 // Takes Camera.Lock() for its scope; check locked()

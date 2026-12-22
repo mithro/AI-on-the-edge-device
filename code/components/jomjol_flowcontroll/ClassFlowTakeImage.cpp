@@ -32,7 +32,7 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
 
     ESP_LOGD(TAG, "flash_duration: %d", flash_duration);
 
-    Camera.CaptureToBasisImage(rawImage, flash_duration);
+    captureSkipped = (Camera.CaptureToBasisImage(rawImage, flash_duration) == ESP_ERR_NOT_FINISHED);
 
     time(&TimeImageTaken);
     localtime(&TimeImageTaken);
@@ -74,7 +74,7 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
     }
 
     // Defaults when the line is missing (also on a config reload that removed it)
-    bool cameraPowerDownIdle = true;
+    int cameraPowerDownIdle = CAMERA_IDLE_DEFAULT;
     int camXclkMHz = CAMERA_XCLK_MHZ_DEFAULT;
 
     while (this->getNextLine(pfile, &aktparamgraph) && !this->isNewParagraph(aktparamgraph))
@@ -502,20 +502,30 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
 
         else if ((toUpper(splitted[0]) == "CAMERAPOWERDOWNIDLE") && (splitted.size() > 1))
         {
-            cameraPowerDownIdle = alphanumericToBoolean(splitted[1]);
+            const int mode = cameraIdleModeParse(splitted[1]); // off|light|full; true = light, false = off (older files)
+            if (mode >= 0)
+            {
+                cameraPowerDownIdle = mode;
+            }
+            else
+            {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CameraPowerDownIdle = " + splitted[1] +
+                                                           " not supported (off, light or full), using " +
+                                                           cameraIdleModeName(CAMERA_IDLE_DEFAULT));
+            }
         }
 
         else if ((toUpper(splitted[0]) == "CAMXCLKFREQ") && (splitted.size() > 1))
         {
             char *end = NULL;
             const long mhz = strtol(splitted[1].c_str(), &end, 10);
-            if ((end != splitted[1].c_str()) && (*end == '\0') && ((mhz == 8) || (mhz == 10) || (mhz == 16) || (mhz == 20)))
+            if ((end != splitted[1].c_str()) && (*end == '\0') && cameraXclkMhzValid(mhz))
             {
                 camXclkMHz = (int)mhz;
             }
             else
             {
-                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CamXclkFreq = " + splitted[1] + " not supported (8, 10, 16 or 20 MHz), using " +
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CamXclkFreq = " + splitted[1] + " not supported (8, 10 or 20 MHz), using " +
                                                            std::to_string(CAMERA_XCLK_MHZ_DEFAULT));
             }
         }
@@ -594,7 +604,10 @@ bool ClassFlowTakeImage::doFlow(string zwtime)
     LogFile.WriteHeapInfo("ClassFlowTakeImage::doFlow - After takePictureWithFlash");
 #endif
 
-    LogImage("raw", NULL, NULL, zwtime, rawImage);   // "raw" image ring (no folders, no deletion)
+    if (!captureSkipped)
+    {
+        LogImage("raw", NULL, NULL, zwtime, rawImage);   // "raw" image ring (no folders, no deletion)
+    }
 
 #ifdef DEBUG_DETAIL_ON
     LogFile.WriteHeapInfo("ClassFlowTakeImage::doFlow - After LogImage");

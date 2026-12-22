@@ -1563,10 +1563,22 @@ esp_err_t handler_editflow(httpd_req_t *req)
             {
                 // wird aufgerufen, wenn ein neues Referenzbild erstellt oder aktualisiert wurde
                 // CFstatus >>> Kamera
-                setCFstatusToCam();
+                // Setup page preview: the preview settings (CFstatus) go to the sensor now; the browser then fetches
+                // the preview from /img_tmp/raw.jpg (CaptureToHTTP(), no settings applied there). With the idle
+                // power-down the camera is powered down again right here and woken by that capture: a wake applies
+                // the preview settings again while the preview is pending (Camera.SetPreviewPending()), so the
+                // preview shows them. The saved settings (CCstatus) come back at the next flow round, /capture or
+                // /stream (changedCameraSettings, as stock), which also ends the pending preview.
+                {
+                    CameraLockGuard camLockGuard; // no flow capture between the settings and the power-down
+                    setCFstatusToCam();
 
-                Camera.SetQualityZoomSize(CFstatus.ImageQuality, CFstatus.ImageFrameSize, CFstatus.ImageZoomEnabled, CFstatus.ImageZoomOffsetX, CFstatus.ImageZoomOffsetY, CFstatus.ImageZoomSize, CFstatus.ImageVflip);
-                // Camera.SetZoomSize(CFstatus.ImageZoomEnabled, CFstatus.ImageZoomOffsetX, CFstatus.ImageZoomOffsetY, CFstatus.ImageZoomSize, CFstatus.ImageVflip);
+                    Camera.SetQualityZoomSize(CFstatus.ImageQuality, CFstatus.ImageFrameSize, CFstatus.ImageZoomEnabled, CFstatus.ImageZoomOffsetX, CFstatus.ImageZoomOffsetY, CFstatus.ImageZoomSize, CFstatus.ImageVflip);
+                    // Camera.SetZoomSize(CFstatus.ImageZoomEnabled, CFstatus.ImageZoomOffsetX, CFstatus.ImageZoomOffsetY, CFstatus.ImageZoomSize, CFstatus.ImageVflip);
+
+                    Camera.SetPreviewPending(true);
+                    Camera.IdlePowerDown(); // until the preview capture (not left running: WiFi)
+                }
 
                 // Kameraeinstellungen wurden verädert
                 CFstatus.changedCameraSettings = true;
@@ -1888,6 +1900,7 @@ void task_autodoFlow(void *pvParameter)
 
         // Round finished -> Logfile
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Round #" + std::to_string(countRounds) + " completed (" + std::to_string(getUpTime() - roundStartTime) + " seconds)");
+        Camera.FlowRoundDone(); // a round with a camera image resets the camera wake reboot count
 
         // CPU Temp -> Logfile
         LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "CPU Temperature: " + std::to_string((int)temperatureRead()) + "°C");

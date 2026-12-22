@@ -538,6 +538,10 @@ extern "C" void app_main(void)
                 else { // PSRAM OK
                     // Init camera
                     // ********************************************
+                    // Camera wake reboot-loop guard (RTC memory): after repeated reboots caused by failed camera
+                    // wakes the camera stays on at 20 MHz for this boot (one warning)
+                    Camera.CheckWakeRebootGuard();
+
                     PowerResetCamera();
                     esp_err_t camStatus = Camera.InitCam();
                     Camera.LightOnOff(false);

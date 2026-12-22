@@ -461,6 +461,14 @@ bool ClassFlowControll::doFlow(string time)
         #ifdef DEBUG_DETAIL_ON  
             LogFile.WriteHeapInfo("ClassFlowControll::doFlow");
         #endif
+
+        // Camera wake failed (first time in a row): no image, so the rest of the round is skipped (nothing is read
+        // or published from an empty image); the next round tries again, a second failure reboots
+        if ((FlowControll[i] == flowtakeimage) && flowtakeimage->CaptureSkipped()) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No camera image: rest of this round skipped");
+            result = false;
+            break;
+        }
     }
 
     zw_time = getCurrentTimeString("%H:%M:%S");

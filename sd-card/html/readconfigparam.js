@@ -132,8 +132,8 @@ function ParseConfig() {
     ParamAddValue(param, catname, "CamZoomOffsetY");
     ParamAddValue(param, catname, "CamZoomSize");
     ParamAddValue(param, catname, "LEDIntensity");
-    ParamAddValue(param, catname, "CamXclkFreq");          // fork: camera clock in MHz (8, 10, 16, 20)
-    ParamAddValue(param, catname, "CameraPowerDownIdle");  // fork: camera powered down between captures (WiFi)
+    ParamAddValue(param, catname, "CamXclkFreq");          // fork: camera clock in MHz (8, 10, 20)
+    ParamAddValue(param, catname, "CameraPowerDownIdle");  // fork: camera power-down between captures (WiFi): off|light|full
     ParamAddValue(param, catname, "Demo");
 
     var catname = "Alignment";
@@ -386,13 +386,28 @@ function ParseConfig() {
     }
 
     // fork: camera clock and idle power-down, firmware defaults if missing (old config.ini)
-    var takeImageDefaults = {"CamXclkFreq": "20", "CameraPowerDownIdle": "true"};
+    var takeImageDefaults = {"CamXclkFreq": "20", "CameraPowerDownIdle": "light"};
     for (var takeImageName in takeImageDefaults) {
         if (param["TakeImage"][takeImageName]["found"] == false) {
             param["TakeImage"][takeImageName]["found"] = true;
             param["TakeImage"][takeImageName]["enabled"] = true; // same as the firmware default
             param["TakeImage"][takeImageName]["value1"] = takeImageDefaults[takeImageName];
         }
+    }
+    // Older values, read as the firmware reads them: CameraPowerDownIdle true = light, false = off, unknown = light;
+    // CamXclkFreq 16 (no longer offered: fractional clock divider) or unknown = the firmware default 20
+    var idleValue = String(param["TakeImage"]["CameraPowerDownIdle"]["value1"]).trim().toLowerCase();
+    if ((idleValue == "true") || (idleValue == "on")) {
+        idleValue = "light";
+    } else if (idleValue == "false") {
+        idleValue = "off";
+    } else if ((idleValue != "off") && (idleValue != "light") && (idleValue != "full")) {
+        idleValue = "light";
+    }
+    param["TakeImage"]["CameraPowerDownIdle"]["value1"] = idleValue;
+    var xclkValue = String(param["TakeImage"]["CamXclkFreq"]["value1"]).trim();
+    if ((xclkValue != "8") && (xclkValue != "10") && (xclkValue != "20")) {
+        param["TakeImage"]["CamXclkFreq"]["value1"] = "20";
     }
 
     // Downward compatibility: Create RSSIThreshold if not available

@@ -2,8 +2,9 @@
 
 **Camera clock (XCLK)**
 
-The clock the ESP32 gives the camera module (on the ESP32-CAM: GPIO0), in MHz: `8`, `10`, `16` or `20`.
-Other values are ignored (a warning is logged and `20` is used).
+The clock the ESP32 gives the camera module (on the ESP32-CAM: GPIO0), in MHz: `8`, `10` or `20`.
+Other values are ignored (a warning is logged and `20` is used). `16` is not offered: the ESP32
+can only make it with a fractional divider, i.e. a jittery clock.
 
 The camera's pixel clock and frame rate follow it: a lower clock gives fewer frames per second, so the
 wait before a picture after the camera is woken (see `CameraPowerDownIdle`) grows with it
@@ -14,7 +15,7 @@ The clock and its harmonics radiate: some harmonic of any of these clocks falls 
 WiFi channel, so changing the clock alone does not remove the WiFi disturbance of a running camera;
 `CameraPowerDownIdle` does (the clock only runs while a picture is taken).
 
-For bench tests the clock can be changed until reboot with `/api/v1/diag?xclk_mhz=8|10|16|20`.
+For bench tests the clock can be changed until reboot with `/api/v1/diag?xclk_mhz=8|10|20`.
 
 Default Value: `20`
 

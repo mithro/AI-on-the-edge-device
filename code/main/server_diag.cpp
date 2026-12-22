@@ -304,7 +304,7 @@ static esp_err_t tasks_api_handler(httpd_req_t *req)
 
 
 /* ------------------------------------------------------------------------------------------------------------------
- * GET /api/v1/diag[?camera=deinit|init&xclk_mhz=8|10|16|20&camera_idle=on|off&wake_settle_ms=auto|N&burst=N
+ * GET /api/v1/diag[?camera=deinit|init&xclk_mhz=8|10|20&camera_idle=off|light|full&wake_settle_ms=auto|N&burst=N
  *                  &sd=unmount&led=off&mdns=off&sntp=off]
  *
  * Without parameters: reads only. The state of the parts that could disturb WiFi: camera (XCLK frequency, LEDC
@@ -322,18 +322,22 @@ static esp_err_t tasks_api_handler(httpd_req_t *req)
  *   camera=init    under the camera lock: PowerResetCamera() + Camera.InitCam() (the boot path, XCLK timer resumed,
  *                  the configured sensor settings applied again) + one frame grab; the camera then runs until
  *                  the next capture powers it down (idle power-down on)
- *   xclk_mhz=N     camera clock 8, 10, 16 or 20 MHz until reboot (wins over config.ini CamXclkFreq): a running
- *                  camera is re-initialised now at N MHz ("applied":"now"), a powered-down one uses it at the
- *                  next wake ("next_wake")
- *   camera_idle=   on: idle power-down (driver deinit, XCLK stopped, PWDN high between captures) until reboot,
- *                  the camera is powered down now unless a stream runs; off: the camera is woken now and stays
- *                  running (as stock v16.1.0) until reboot. Wins over config.ini CameraPowerDownIdle
+ *   xclk_mhz=N     camera clock 8, 10 or 20 MHz until reboot (wins over config.ini CamXclkFreq and the camera
+ *                  wake reboot-loop guard): a running camera is re-initialised now at N MHz ("applied":"now"), a
+ *                  powered-down one uses it at the next wake ("next_wake")
+ *   camera_idle=   idle power-down mode between captures until reboot (wins over config.ini CameraPowerDownIdle and
+ *                  the reboot-loop guard); a sleeping camera is woken first, then:
+ *                  light: capture stopped, PWDN high, XCLK stopped (GPIO0 low, LEDC timer paused); driver, buffers,
+ *                  task and SCCB kept; powered down now unless a stream runs.
+ *                  full: as light, but the driver deinitialised (esp_camera_init() at each wake): bench comparison.
+ *                  off: the camera stays running (as stock v16.1.0). on: light (older bench scripts)
  *   wake_settle_ms= wait from a wake to the first frame of a capture: 0..10000 ms, or auto (CAMERA_WAKE_SETTLE_MS
  *                  1000 ms scaled by 20 / XCLK MHz), until reboot
  *   burst=N        N (1..30) frames back to back under the camera lock (wakes the camera first, no settle wait,
  *                  flash LED not switched on, powered down after if idle power-down is on): wake_ms, total_ms and
  *                  per frame the esp_camera_fb_get() time and JPEG size (the first frame may be one queued
- *                  before: about 0 ms). Stops at the first frame that does not come (4 s)
+ *                  before, also before a light power-down: about 0 ms). Stops at the first frame that does not
+ *                  come (4 s)
  *   sd=unmount     card marked failed (every partition reads as unmounted, FatFS calls fail: STA_NOINIT; no
  *                  flush, no card writes; volumes and VFS paths stay registered so no task uses freed memory),
  *                  then SDMMC host deinit (card + module clock stopped) and the slot pins reset to GPIO inputs:
@@ -408,13 +412,13 @@ static void diag_xclk(std::string &out, int mhz)
     appendf(out, ",\"applied\":\"%s\"}", now ? "now" : "next_wake");
 }
 
-static void diag_camera_idle(std::string &out, bool on)
+static void diag_camera_idle(std::string &out, int mode)
 {
-    esp_err_t err = Camera.SetIdlePowerDownOverride(on ? 1 : 0);
+    esp_err_t err = Camera.SetIdlePowerDownOverride(mode);
     LogFile.WriteToFile(err == ESP_OK ? ESP_LOG_INFO : ESP_LOG_ERROR, TAG,
-                        std::string("Camera idle power-down ") + (on ? "on" : "off") + " via /api/v1/diag" +
+                        std::string("Camera idle power-down ") + cameraIdleModeName(mode) + " via /api/v1/diag" +
                             (err == ESP_OK ? "" : " (camera wake failed)"));
-    appendf(out, "{\"param\":\"camera_idle\",\"value\":\"%s\",", on ? "on" : "off");
+    appendf(out, "{\"param\":\"camera_idle\",\"value\":\"%s\",", cameraIdleModeName(mode));
     append_err(out, "result", err);
     out += "}";
 }
@@ -512,14 +516,20 @@ static void diag_status(std::string &out)
     Camera.GetIdleStatus(&idle);
     appendf(out, "\"xclk_mhz\":%d,\"xclk_mhz_config\":%d,\"xclk_mhz_override\":%d,\"xclk_mhz_running\":%d,",
             idle.xclkMhz, idle.xclkMhzConfig, idle.xclkMhzOverride, idle.xclkMhzRunning);
-    appendf(out, "\"idle_power_down\":{\"active\":%s,\"configured\":%s,\"override\":\"%s\",\"driver_up\":%s,"
-            "\"asleep\":%s,\"streams\":%d,\"settle_ms\":%d,\"settle_override_ms\":%d,\"wakes\":%lu,"
-            "\"wake_failures\":%lu,\"sleeps\":%lu,\"last_wake_ms\":%d,\"max_wake_ms\":%d}},",
-            idle.idleActive ? "true" : "false", idle.idleConfigured ? "true" : "false",
-            idle.idleOverride < 0 ? "none" : (idle.idleOverride ? "on" : "off"), idle.driverUp ? "true" : "false",
-            idle.asleep ? "true" : "false", idle.streams, idle.settleMs, idle.settleOverrideMs,
-            (unsigned long)idle.wakes, (unsigned long)idle.wakeFailures, (unsigned long)idle.sleeps,
-            idle.lastWakeMs, idle.maxWakeMs);
+    appendf(out, "\"idle_power_down\":{\"mode\":\"%s\",\"configured\":\"%s\",\"override\":\"%s\",\"driver_up\":%s,"
+            "\"asleep\":\"%s\",\"streams\":%d,\"settle_ms\":%d,\"settle_override_ms\":%d,\"wakes\":%lu,"
+            "\"light_wakes\":%lu,\"light_wake_fallbacks\":%lu,\"light_wake_regs_lost\":%lu,"
+            "\"wake_failures\":%lu,\"sleeps\":%lu,\"last_wake_ms\":%d,\"max_wake_ms\":%d,",
+            cameraIdleModeName(idle.idleMode), cameraIdleModeName(idle.idleConfigured),
+            idle.idleOverride < 0 ? "none" : cameraIdleModeName(idle.idleOverride), idle.driverUp ? "true" : "false",
+            idle.asleep == CAMERA_IDLE_OFF ? "no" : cameraIdleModeName(idle.asleep), idle.streams, idle.settleMs,
+            idle.settleOverrideMs, (unsigned long)idle.wakes, (unsigned long)idle.lightWakes,
+            (unsigned long)idle.lightWakeFallbacks, (unsigned long)idle.lightWakeRegsLost,
+            (unsigned long)idle.wakeFailures, (unsigned long)idle.sleeps, idle.lastWakeMs, idle.maxWakeMs);
+    appendf(out, "\"preview_pending\":%s,\"reboot_guard\":{\"fallback_camera_on\":%s,\"wake_reboots_at_boot\":%lu,"
+            "\"flow_wake_fails_in_row\":%d}}},",
+            idle.previewPending ? "true" : "false", idle.fallback ? "true" : "false",
+            (unsigned long)idle.guardRebootsAtBoot, idle.flowWakeFailsInRow);
 
     // SDMMC host
     sd_partitions_host_diag_t sd;
@@ -593,11 +603,17 @@ static esp_err_t diag_api_handler(httpd_req_t *req)
     long xclk_mhz = 0;
     long settle_ms = -1;
     long burst_n = 0;
+    int idle_mode = -1;
+    if (idle.present > 0) {
+        // off|light|full; on = light (older bench scripts). Not true/false: those are only for config.ini
+        idle_mode = (strcmp(idle.value, "on") == 0) ? CAMERA_IDLE_LIGHT
+                    : (strcmp(idle.value, "off") == 0) ? CAMERA_IDLE_OFF
+                    : (strcmp(idle.value, "light") == 0) ? CAMERA_IDLE_LIGHT
+                    : (strcmp(idle.value, "full") == 0) ? CAMERA_IDLE_FULL : -1;
+    }
     const bool bad_cam = (xclk.present < 0) ||
-                         (xclk.present > 0 && !(parse_int(xclk.value, 8, 20, &xclk_mhz) &&
-                                                (xclk_mhz == 8 || xclk_mhz == 10 || xclk_mhz == 16 || xclk_mhz == 20))) ||
-                         (idle.present < 0) ||
-                         (idle.present > 0 && strcmp(idle.value, "on") != 0 && strcmp(idle.value, "off") != 0) ||
+                         (xclk.present > 0 && !(parse_int(xclk.value, 8, 20, &xclk_mhz) && cameraXclkMhzValid(xclk_mhz))) ||
+                         (idle.present < 0) || (idle.present > 0 && idle_mode < 0) ||
                          (settle.present < 0) ||
                          (settle.present > 0 && strcmp(settle.value, "auto") != 0 &&
                           !parse_int(settle.value, 0, 10000, &settle_ms)) ||
@@ -611,7 +627,7 @@ static esp_err_t diag_api_handler(httpd_req_t *req)
                      (sntp.present < 0) || (sntp.present > 0 && strcmp(sntp.value, "off") != 0);
     if (bad) {
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
-                                   "values: camera=deinit|init, xclk_mhz=8|10|16|20, camera_idle=on|off, "
+                                   "values: camera=deinit|init, xclk_mhz=8|10|20, camera_idle=off|light|full, "
                                    "wake_settle_ms=auto|0..10000, burst=1..30, sd=unmount, led=off, mdns=off, sntp=off");
     }
 
@@ -633,7 +649,7 @@ static esp_err_t diag_api_handler(httpd_req_t *req)
     }
     if (idle.present > 0) {
         sep();
-        diag_camera_idle(out, strcmp(idle.value, "on") == 0);
+        diag_camera_idle(out, idle_mode);
     }
     if (settle.present > 0) {
         sep();
