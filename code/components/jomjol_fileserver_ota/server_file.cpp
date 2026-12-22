@@ -15,6 +15,7 @@
 #include <sys/param.h>
 #include <sys/unistd.h>
 #include <sys/stat.h>
+#include <errno.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -368,8 +369,10 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
         // No delete button for protected entries (slot files, manifests, ALIGNPAD.SYS, ...): the
         // delete handler refuses them anyway.
+        // No delete button for folders either: the delete handler answers 400 "Is a directory"
+        // (a folder is emptied with DELETE ALL! inside it).
         send_dir_row(req, uripath, entry->d_name, entry->d_type == DT_DIR, entrytype, entrysize,
-                     !readonly && !server_path_protected(entrypath));
+                     !readonly && entry->d_type != DT_DIR && !server_path_protected(entrypath));
     }
 
     if (pdir) {
@@ -849,17 +852,43 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
             return ESP_FAIL;
         }
 
-        if (stat(filepath, &file_stat) == -1) { // File does not exist
+        if (stat(filepath, &file_stat) == -1) {
+            int err = errno;
+            if (err != ENOENT) {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete file (stat errno " +
+                                    std::to_string(err) + "): " + string(filename));
+                httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete file");
+                return ESP_FAIL;
+            }
             /* Nothing to delete: say so (404) instead of "File successfully deleted". The pages'
-             * FileDeleteOnServer() (readconfigcommon.js) treats 404 as fine, e.g. the delete of a
-             * leftover config.ini.new or /img/tmp staging file before a save. */
+             * FileDeleteOnServer() (readconfigcommon.js) treats this 404 as fine, e.g. the delete
+             * of a leftover config.ini.new or /img/tmp staging file before a save. */
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "File does not exist: " + string(filename));
             httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "File does not exist");
             return ESP_OK;
         }
 
+        /* Not a folder: FatFs f_unlink would remove an empty one, LittleFS refuses (EISDIR).
+         * Folders are emptied with "DELETE ALL!" (task=deldircontent) inside them. */
+        if (S_ISDIR(file_stat.st_mode)) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Not deleting a directory: " + string(filename));
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Is a directory");
+            return ESP_FAIL;
+        }
+
         /* Delete file */
-        unlink(filepath);
+        if (unlink(filepath) != 0) {
+            int err = errno;
+            if (err == ENOENT) {  /* gone between stat() and unlink() */
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, "File does not exist: " + string(filename));
+                httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "File does not exist");
+                return ESP_OK;
+            }
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete file (errno " +
+                                std::to_string(err) + "): " + string(filename));
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete file");
+            return ESP_FAIL;
+        }
         LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "File deleted: " + string(filename));
         ESP_LOGI(TAG, "File deletion completed");
 

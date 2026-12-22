@@ -129,15 +129,64 @@ public:
         return false;
     }
 
-    /* A packet went out: the network works, forget the stalls. */
-    void sent() { have_ = false; }
+    /* A packet went out: the network works, forget the stalls (and warn again on the next). */
+    void sent()
+    {
+        have_ = false;
+        warned_ = false;
+    }
+
+    /* The config changed (another host, port, ...): start counting afresh. */
+    void reset()
+    {
+        have_ = false;
+        warned_ = false;
+    }
+
+    /* True the first time it is asked after construction, reset() or sent(): the sender logs
+     * "Send stalled" once per run of stalls, not once a second while the network is down. */
+    bool take_warn()
+    {
+        if (warned_) {
+            return false;
+        }
+        warned_ = true;
+        return true;
+    }
 
 private:
     uint32_t max_;
     uint32_t seq_ = 0;
     uint32_t count_ = 0;
     bool have_ = false;
+    bool warned_ = false;
 };
+
+/* What the sender does with one line after send_with_retry(). */
+enum class LineAction {
+    kSent,    /* went out: count it, go on */
+    kStall,   /* keep this line (and the ones after it) unsent, go offline, replay later */
+    kGiveUp,  /* not sendable, or it stalled the sender max_stalls times in a row: count it as a
+                 send error, go on with the next line */
+};
+
+struct LineDecision {
+    LineAction action;
+    bool warn;  /* kStall only: log "Send stalled" (first stall of a run, see take_warn()) */
+};
+
+/* The sender's per-line decision (syslog.cpp sender_task and the host tests use this one). */
+inline LineDecision decide_line(SendOutcome out, uint32_t seq, StallGuard *guard)
+{
+    if (out == SendOutcome::kSent) {
+        guard->sent();
+        return {LineAction::kSent, false};
+    }
+    if (out == SendOutcome::kStalled && !guard->stalled(seq)) {
+        return {LineAction::kStall, guard->take_warn()};
+    }
+    return {LineAction::kGiveUp, false};
+}
 
 /* Paces a burst: after every `every` packets sent, the caller pauses briefly so the WiFi TX
  * buffers (16) and lwIP's queues drain. Independent of the rate limit (TokenBucket). */

@@ -830,6 +830,23 @@ static void test_stall_guard_and_pacer()
     CHECK(g.stalled(8));
     syslogfmt::StallGuard g1(0);  // treated as 1
     CHECK(g1.stalled(1));
+    // reset() (config changed) forgets the stalls too.
+    syslogfmt::StallGuard g3(3);
+    CHECK(!g3.stalled(9));
+    CHECK(!g3.stalled(9));
+    g3.reset();
+    CHECK(!g3.stalled(9));
+    CHECK(!g3.stalled(9));
+    CHECK(g3.stalled(9));
+    // take_warn(): once per run of stalls, again after sent() or reset().
+    syslogfmt::StallGuard w(3);
+    CHECK(w.take_warn());
+    CHECK(!w.take_warn());
+    w.sent();
+    CHECK(w.take_warn());
+    CHECK(!w.take_warn());
+    w.reset();
+    CHECK(w.take_warn());
 
     syslogfmt::Pacer pc(8);
     int pauses = 0;
@@ -845,6 +862,41 @@ static void test_stall_guard_and_pacer()
         CHECK(!pc.after_send());
     }
     CHECK(pc.after_send());
+}
+
+static void test_decide_line()
+{
+    using syslogfmt::LineAction;
+    using syslogfmt::SendOutcome;
+    syslogfmt::StallGuard g(3);
+    // Sent: counts, no warning.
+    syslogfmt::LineDecision d = syslogfmt::decide_line(SendOutcome::kSent, 1, &g);
+    CHECK(d.action == LineAction::kSent && !d.warn);
+    // Skipped (not sendable): given up at once, the stall count is not touched.
+    d = syslogfmt::decide_line(SendOutcome::kSkipped, 2, &g);
+    CHECK(d.action == LineAction::kGiveUp && !d.warn);
+    // Line 3 stalls: the first stall warns, the second (still nothing sent) does not, the third
+    // gives the line up.
+    d = syslogfmt::decide_line(SendOutcome::kStalled, 3, &g);
+    CHECK(d.action == LineAction::kStall && d.warn);
+    d = syslogfmt::decide_line(SendOutcome::kStalled, 3, &g);
+    CHECK(d.action == LineAction::kStall && !d.warn);
+    d = syslogfmt::decide_line(SendOutcome::kStalled, 3, &g);
+    CHECK(d.action == LineAction::kGiveUp && !d.warn);
+    // Line 4 stalls straight after: same run of stalls (nothing sent), no new warning.
+    d = syslogfmt::decide_line(SendOutcome::kStalled, 4, &g);
+    CHECK(d.action == LineAction::kStall && !d.warn);
+    // A packet goes out: the next stall warns again.
+    d = syslogfmt::decide_line(SendOutcome::kSent, 4, &g);
+    CHECK(d.action == LineAction::kSent);
+    d = syslogfmt::decide_line(SendOutcome::kStalled, 5, &g);
+    CHECK(d.action == LineAction::kStall && d.warn);
+    // Config change (reset): count and warning start afresh.
+    g.reset();
+    d = syslogfmt::decide_line(SendOutcome::kStalled, 5, &g);
+    CHECK(d.action == LineAction::kStall && d.warn);
+    d = syslogfmt::decide_line(SendOutcome::kStalled, 5, &g);
+    CHECK(d.action == LineAction::kStall && !d.warn);
 }
 
 // The sender's loop (syslog.cpp) over a real LogRing: a stall keeps the line and the ones after it
@@ -869,7 +921,7 @@ static void test_send_stall_replay()
     syslogfmt::StallGuard guard(3);
     std::vector<int> got;
     uint32_t unsent_from = 1;
-    int stalls = 0, errors = 0;
+    int stalls = 0, errors = 0, warnings = 0;
     for (int round = 0; round < 20 && got.size() < 20; round++) {
         uint32_t elig = 0, skipped = 0;
         LogRing::Cursor cur = ring.replay_start(unsent_from, 32, 3, &elig, &skipped);
@@ -878,14 +930,14 @@ static void test_send_stall_replay()
         bool stalled = false;
         while (ring.next(&cur, &rec, text, sizeof(text))) {
             uint32_t r = 0;
-            syslogfmt::SendOutcome o = fake_send(net, p, &r);
-            if (o == syslogfmt::SendOutcome::kSent) {
+            syslogfmt::LineDecision d = syslogfmt::decide_line(fake_send(net, p, &r), rec.seq, &guard);
+            if (d.action == syslogfmt::LineAction::kSent) {
                 got.push_back(atoi(std::string(rec.msg, rec.msg_len).c_str()));
-                guard.sent();
                 continue;
             }
-            if (o == syslogfmt::SendOutcome::kStalled && !guard.stalled(rec.seq)) {
+            if (d.action == syslogfmt::LineAction::kStall) {
                 stalls++;
+                warnings += d.warn ? 1 : 0;
                 unsent_from = rec.seq;
                 stalled = true;
                 break;
@@ -898,6 +950,7 @@ static void test_send_stall_replay()
         net.advance(1000000);  // the sender retries about a second later
     }
     CHECK(stalls >= 1 && errors == 0);
+    CHECK(warnings == 1);  // one "Send stalled" warning for the whole outage
     CHECK(got.size() == 20);
     for (size_t i = 0; i < got.size(); i++) {
         CHECK(got[i] == (int)i);
@@ -910,14 +963,14 @@ static void test_send_stall_replay()
     dead.forced_err = EHOSTUNREACH;
     dead.forced_until = INT64_MAX;
     syslogfmt::StallGuard g2(3);
-    int gave_up = 0;
+    int gave_up = 0, kept = 0;
     for (int round = 0; round < 3; round++) {
         uint32_t r = 0;
-        if (fake_send(dead, p, &r) == syslogfmt::SendOutcome::kStalled && g2.stalled(42)) {
-            gave_up++;
-        }
+        syslogfmt::LineDecision d = syslogfmt::decide_line(fake_send(dead, p, &r), 42, &g2);
+        gave_up += d.action == syslogfmt::LineAction::kGiveUp ? 1 : 0;
+        kept += d.action == syslogfmt::LineAction::kStall ? 1 : 0;
     }
-    CHECK(gave_up == 1);
+    CHECK(gave_up == 1 && kept == 2);
 }
 
 int main()
@@ -939,6 +992,7 @@ int main()
     test_send_with_retry();
     test_send_boot_replay();
     test_stall_guard_and_pacer();
+    test_decide_line();
     test_send_stall_replay();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;

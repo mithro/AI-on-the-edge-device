@@ -817,11 +817,19 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   of a file that does not exist answers 404 "File does not exist" (it used to
   answer 200 "File successfully deleted" while logging "File does not exist").
   The pages' FileDeleteOnServer() (readconfigcommon.js) counts 200 and 404 as
-  done, so the deletes before and after a save (config.ini.new in
-  SaveConfigTextToServer, the /img/tmp staging file in edit_reference.html
-  SaveCanvasToImage) never break a save; no caller uses its result anyway. The
-  file server list's Delete button shows the 404 text for a file that is
-  already gone.
+  done, but a 404 only when the body says "File does not exist" (a 404 from
+  elsewhere, e.g. no /delete handler, is a failure), so the deletes before and
+  after a save (config.ini.new in SaveConfigTextToServer, the /img/tmp staging
+  file in edit_reference.html SaveCanvasToImage) never break a save; no caller
+  uses its result anyway. The same handler answers 400 "Is a directory" for a
+  directory (folders are emptied with DELETE ALL! inside them; the list shows
+  no Delete button on folder rows any more; FatFs f_unlink used to remove an
+  empty folder this way), and checks unlink(): ENOENT answers 404 "File does
+  not exist", any other error 500 "Failed to delete file" with one ERROR log
+  line. Left as is on purpose: the file server list's Delete button is a plain
+  form post, so for a file that is already gone (another tab, a deleted file
+  still listed) the browser shows the plain 404 text page "File does not
+  exist"; Back and a reload show the current list.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also
@@ -857,15 +865,26 @@ Fix (jomjol_syslog/send_retry.h, used by sender_task in syslog.cpp):
   should a stack report a closed port, EMSGSIZE, EINVAL, EIO) skips that line only and the replay
   goes on.
 - If the retries run out, or there is no route, the sender stalls: it goes offline at that line
-  (kept in the RAM ring), closes the socket and about a second later replays from it (at most the
-  last 32 lines, as at boot). A line that stalls the sender 3 times in a row with nothing sent in
-  between is given up (send_errors), so one line cannot stop syslog for ever.
-- Bursts pause one tick (10 ms) after every 8 packets sent, so a replay or a busy moment does not
-  fill the 16 WiFi TX buffers.
-- The rate limit is unchanged: one token per line, taken once before the first try (retries take
-  none); 50 packets/s on average, bursts of 100, lines over it counted as rate_limited and dropped.
+  (kept in the RAM ring), closes the socket, drops the wake-ups that lines logged during the retries
+  left pending (offline, new lines do not wake it) and so waits about a second before it replays
+  from that line (at most the last 32 lines, as at boot). A line that stalls the sender 3 times in
+  a row with nothing sent in between is given up (send_errors), so one line cannot stop syslog for
+  ever. The count starts afresh when a packet goes out or the [Syslog] config changes.
+- "Send stalled (errno N), retrying from line S" is logged (ESP_LOGW) on the first stall of a run
+  only, and again after a packet went out (or the config changed): not once a second while the
+  network is down. send_stalls counts every stall.
+- The per-line decision (sent / stall / give up, and whether to warn) is one pure function,
+  decide_line() in send_retry.h, used by sender_task and by the host test of the stall replay.
+- Bursts pause 10 ms (pdMS_TO_TICKS(10), at least one tick; one tick at CONFIG_FREERTOS_HZ=100)
+  after every 8 packets sent, so a replay or a busy moment does not fill the 16 WiFi TX buffers.
+- The rate limit is unchanged: one token per line, taken before the first try (retries take none);
+  50 packets/s on average, bursts of 100, lines over it counted as rate_limited and dropped. A line
+  replayed after a stall takes a token again, so a long outage can spend its replay on the limit
+  (at most 32 lines; well under the burst of 100).
 - /api/v1/log/stats: send_errors now counts lines given up; new send_retries (attempts retried after
-  a transient error) and send_stalls (times the sender stopped and replays later).
+  a transient error), send_stalls (times the sender stopped and replays later) and socket_errors
+  (times socket() failed, e.g. no lwIP socket free: no line is lost, the sender tries again about a
+  second later; these used to be counted in send_errors).
 - Packets lwIP queues on a pending ARP entry count as sent; if the host never answers ARP they are
   lost without an error (lwIP gives none).
 - Host tests (test/host/run_tests.sh): a model of lwIP's 3-packet ARP queue and 16 TX buffers

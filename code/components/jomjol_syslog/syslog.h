@@ -75,6 +75,8 @@ typedef struct {
                                 the ARP lookup is pending or the WiFi TX buffers are full) */
     uint32_t send_stalls;    /* times the sender stopped because sends kept failing (retries used
                                 up, or no route); the unsent lines are replayed about 1 s later */
+    uint32_t socket_errors;  /* times socket() failed (no lwIP socket free); no line is lost, the
+                                sender tries again about 1 s later (not in send_errors) */
     uint32_t resolve_errors; /* host name lookups that failed */
     uint32_t ring_count;     /* lines in the ring now */
     uint32_t ring_used;      /* bytes of the ring in use */
