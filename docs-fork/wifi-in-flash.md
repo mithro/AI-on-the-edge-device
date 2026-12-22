@@ -657,18 +657,30 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   - Each task answers exactly once and returns (copy and cutref no longer fall
     through to the "DeviceIsBusy" answer of the flow steps); an unknown or
     missing task= answers 400 instead of no answer.
-  - Refused copy / cutref requests (and cutref while a round runs) log one WARN
-    per minute per kind at most (three kinds: refused copy, refused cutref,
-    cutref while busy) in the log file on the card, without the requested
-    paths (those go to the serial console only, ESP_LOGI, never the card log),
-    so repeated requests cannot wear the card; the refusals in between are
-    counted in the next WARN of that kind.
-  - cutref answers "Device Busy" (200) only while a round runs; if the shared
-    PSRAM for the image work cannot be had it answers 500 "Out of memory" (and
-    logs that). Every step is checked: cutting the marker out of in= (corner
-    inside the image), loading the "_org.jpg" and writing out= (every write and
-    the close; a partial file is removed); a failure answers 500 "CutImage
-    failed: ..." instead of "CutImage Done", which the page treats as failure.
+  - Refused copy / cutref requests (and cutref while a round runs or while
+    the shared PSRAM is in use) log one WARN per minute per kind at most (four
+    kinds: refused copy, refused cutref, cutref while busy, cutref while the
+    shared PSRAM is in use), and a copy that does not fit the settings
+    partition (507) and a failed cutref (500) one ERROR per minute per kind at
+    most, in the log file on the card, without the requested paths (those go
+    to the serial console only, ESP_LOGI, never the card log), so repeated
+    requests cannot wear the card; the lines in between are counted in the
+    next line of that kind.
+  - cutref answers "Device Busy" (200) while a round runs, and also when the
+    shared PSRAM region is in use by another step (e.g. a test_take or another
+    cutref still running; logged as "shared PSRAM in use for <step>"). The
+    region is reserved at boot, so this is never a lack of memory. Every step
+    is checked: cutting the marker out of in= (corner inside the image),
+    loading the "_org.jpg" and writing out= (every write and the close; a
+    partial file is removed); a failure answers 500 "CutImage failed: ..."
+    instead of "CutImage Done", which the page treats as failure.
+  - Who uses the shared PSRAM region (psram.cpp sharedMemoryInUseFor) is read
+    and claimed under a mutex: the flow task and the httpd handlers both claim
+    it, and a std::string must not be read while another task assigns it.
+  - An image loaded from a file or from memory (CImageBasis, stbi_load*) is
+    freed again (it leaked before: every cutref leaked the cut marker's PSRAM
+    buffer), with stbi_image_free(), which leaves a buffer inside the shared
+    PSRAM region alone (the whole region, also after the step gave it back).
   - Paths are checked as written: exact "/sdcard/img/tmp/" or "/sdcard/config/"
     prefix (after the page path is mapped below /sdcard), no "//", no "." /
     ".." / '~' / '\\' / control or non-ASCII names, never a protected path
@@ -686,7 +698,8 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   settings partition makes the copy fail, target kept). When the copy into the
   settings partition fails for want of room (ENOSPC, reported by
   CopyFileReplace(in, out, &error)) it answers 507 "Copy failed: not enough
-  space in the settings partition" (and logs that); the pages then say "not
+  space in the settings partition" (and logs that, one ERROR per minute at
+  most); the pages then say "not
   enough room in the settings partition" (FileCopyOnServer keeps the status,
   FileCopyFailReason() in readconfigcommon.js). A leftover
   "<name>.jpg.tmp" in /config/ (a reboot during a marker copy) is removed at
@@ -731,11 +744,13 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   file is on it), like taking the reference image itself.
   Room: until the rename the settings partition (448 KiB) holds reference.jpg
   and reference.jpg.tmp at the same time, so replacing it needs about one more
-  image size free. A model install therefore leaves at least 32 KiB plus the
-  size of the current /config/reference.jpg free (ota_model_reserve_bytes in
-  server_ota.cpp; the current size, not a fixed allowance, because the image
-  size follows the camera resolution / quality and a new image is about as
-  large), else 507. If the reference image does not fit anyway (e.g. a larger
+  image size free. A model install therefore leaves at least 32 KiB plus
+  max(5/4 of the size of the current /config/reference.jpg, 96 KiB) free
+  (ota_model_reserve_bytes in server_ota.cpp; the current size because the
+  image size follows the camera resolution / quality and a new image is about
+  as large, 5/4 as a margin for a somewhat larger new image of the same scene,
+  and 96 KiB, about a busy VGA JPEG at quality 12, as the floor for a missing
+  or small current image), else 507. If the reference image does not fit anyway (e.g. a larger
   image after a resolution change), the copy answers 507 as above, the
   previous reference.jpg and config.ini are kept and the page says that the
   settings partition has no room.

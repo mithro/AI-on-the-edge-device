@@ -178,12 +178,11 @@ function dataURLtoBlob(dataurl) {
 }	
  
 
-// Copies _source over _target on the device (/editflow?task=copy). The device replaces an existing _target only
-// once the copy is complete, and keeps it if the copy fails. Returns true if the device answered 200 (copied).
 // HTTP status of the last FileCopyOnServer() answer (0: none, e.g. no connection)
 var fileCopyLastStatus = 0;
 
-// Copies _source over _target on the device (/editflow?task=copy). Returns true if the device answered 200; the
+// Copies _source over _target on the device (/editflow?task=copy). The device replaces an existing _target only
+// once the copy is complete, and keeps it if the copy fails. Returns true if the device answered 200 (copied); the
 // status is kept in fileCopyLastStatus (507: the copy did not fit in the settings partition), see FileCopyFailReason().
 function FileCopyOnServer(_source, _target, _domainname = "") {
     var url = _domainname + "/editflow?task=copy&in=" + _source + "&out=" + _target;

@@ -27,10 +27,18 @@ typedef int (*file_rename_fn)(const char *from, const char *to);
 bool CopyFileReplaceWith(std::string input, std::string output, file_rename_fn rename_fn, int *error = NULL);
 bool RenameFileWith(std::string from, std::string to, file_rename_fn rename_fn);
 
-// fwrite() as CopyFile() / CopyFileReplace() use it. Host tests only: pass one that fails (e.g. a short write with
-// errno ENOSPC, like a full settings partition); NULL restores fwrite().
+// fwrite() / fclose() of the target as CopyFile() / CopyFileReplace() use them (the firmware: always fwrite /
+// fclose).
 typedef size_t (*file_write_fn)(const void *buf, size_t size, size_t count, FILE *f);
+typedef int (*file_close_fn)(FILE *f);
+
+#ifndef ESP_PLATFORM
+// Host tests only (not in the firmware): pass a write that fails (e.g. a short write with errno ENOSPC, like a full
+// settings partition), or a close that fails (it must still close f, e.g. fclose() and then EOF with errno ENOSPC:
+// the last buffered data is written at the close); NULL restores fwrite() / fclose().
 void file_copy_set_write_fn_for_test(file_write_fn fn);
+void file_copy_set_close_fn_for_test(file_close_fn fn);
+#endif
 
 // A leftover "<name>.jpg.tmp" of an interrupted CopyFileReplace() of a marker / reference image (e.g. a reboot
 // during /editflow?task=copy): ends in ".jpg.tmp" (any case) after a non-empty name. Never a wlan.ini variant

@@ -2,6 +2,8 @@
 #include "../../include/defines.h"
 #include "psram.h"
 
+#include <mutex>
+
 static const char* TAG = "PSRAM";
 
 using namespace std;
@@ -9,7 +11,40 @@ using namespace std;
 
 void *shared_region = NULL;
 uint32_t allocatedBytesForSTBI = 0;
-std::string sharedMemoryInUseFor = "";
+
+// Who uses the shared region now ("" = nobody). Read and written by the flow task and by httpd handlers
+// (/editflow?task=cutref), so every access goes through shared_in_use_mutex: a std::string is not safe to read while
+// another task assigns it. Never log while holding the mutex (the log may take its own locks).
+static std::string sharedMemoryInUseFor = "";
+static std::mutex shared_in_use_mutex;
+
+// Claims the shared region for new_user if it is free, or if its current user is one of also_allowed_from (may be
+// NULL / ""). Returns true if claimed; otherwise false and *in_use_for (if not NULL) gets the current user.
+static bool shared_claim(const char *new_user, const char *also_allowed_from, std::string *in_use_for)
+{
+    std::lock_guard<std::mutex> lock(shared_in_use_mutex);
+    if (sharedMemoryInUseFor.empty() ||
+        ((also_allowed_from != NULL) && (also_allowed_from[0] != '\0') && (sharedMemoryInUseFor == also_allowed_from))) {
+        sharedMemoryInUseFor = new_user;
+        return true;
+    }
+    if (in_use_for != NULL) {
+        *in_use_for = sharedMemoryInUseFor;
+    }
+    return false;
+}
+
+static void shared_release(void)
+{
+    std::lock_guard<std::mutex> lock(shared_in_use_mutex);
+    sharedMemoryInUseFor.clear();
+}
+
+std::string psram_shared_memory_in_use_for(void)
+{
+    std::lock_guard<std::mutex> lock(shared_in_use_mutex);
+    return sharedMemoryInUseFor; // a copy, taken under the mutex
+}
 
 
 /** Reserve a large block in the PSRAM which will be shared between the different steps.
@@ -34,15 +69,20 @@ bool reserve_psram_shared_region(void) {
 /*******************************************************************
  * Memory used in Take Image (STBI)
  *******************************************************************/
-bool psram_init_shared_memory_for_take_image_step(void) {
-    if (sharedMemoryInUseFor != "") {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + sharedMemoryInUseFor + "!");
+bool psram_init_shared_memory_for_take_image_step(std::string *in_use_for) {
+    std::string user;
+    if (!shared_claim("TakeImage", NULL, &user)) {
+        if (in_use_for != NULL) {
+            *in_use_for = user; // the caller reports it (e.g. rate-limited)
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + user + "!");
+        }
         return false;
     }
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Init shared memory for step 'Take Image' (STBI buffers)");
     allocatedBytesForSTBI = 0;
-    sharedMemoryInUseFor = "TakeImage";
 
     return true;
 }
@@ -51,7 +91,7 @@ bool psram_init_shared_memory_for_take_image_step(void) {
 void psram_deinit_shared_memory_for_take_image_step(void) {
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Deinit shared memory for step 'Take Image' (STBI buffers)");
     allocatedBytesForSTBI = 0;
-    sharedMemoryInUseFor = "";
+    shared_release();
 }
 
 
@@ -85,7 +125,14 @@ void *psram_reallocate_shared_stbi_memory(void *ptr, size_t newsize) {
 
 
 void psram_free_shared_stbi_memory(void *p) {
-    if ((p >= shared_region) && (p <= ((uint8_t *)shared_region + allocatedBytesForSTBI))) { // was allocated inside the shared memory
+    if (p == NULL) {
+        return;
+    }
+    // Anywhere inside the shared region is never given to the heap: the whole region, not only the part handed out
+    // since the last init (allocatedBytesForSTBI is 0 again after psram_deinit_shared_memory_for_take_image_step(),
+    // so an image freed after that, e.g. by CImageBasis' destructor, would otherwise be heap_caps_free()d)
+    if ((shared_region != NULL) && ((uint8_t *)p >= (uint8_t *)shared_region) &&
+        ((uint8_t *)p < ((uint8_t *)shared_region + TENSOR_ARENA_SIZE + MAX_MODEL_SIZE))) { // inside the shared memory
         LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Part of shared memory used for STBI (PSRAM, part of shared memory) is free again");
     }
     else { // Normal PSRAM
@@ -101,20 +148,24 @@ void psram_free_shared_stbi_memory(void *p) {
  * for the tmpImage. 
  *******************************************************************/
 void *psram_reserve_shared_tmp_image_memory(void) {
-    if (sharedMemoryInUseFor != "") {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + sharedMemoryInUseFor + "!");
+    if (shared_region == NULL) { // not reserved at boot: nothing to hand out (and no claim that is never given back)
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM was not reserved!");
+        return NULL;
+    }
+    std::string user;
+    if (!shared_claim("Aligning", NULL, &user)) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + user + "!");
         return NULL;
     }
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Allocating tmpImage (" + std::to_string(IMAGE_SIZE) + " bytes, use shared memory in PSRAM)...");
-    sharedMemoryInUseFor = "Aligning";
     return shared_region; // Use 1th part of the shared memory for the tmpImage (only user)
 }
 
 
 void psram_free_shared_temp_image_memory(void) {
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Shared memory used for tmpImage (PSRAM, part of shared memory) is free again");
-    sharedMemoryInUseFor = "";
+    shared_release();
 }
 
 
@@ -127,33 +178,33 @@ void psram_free_shared_temp_image_memory(void) {
  * Tensor Arena. Therefore we do not need to monitor the usage.
  *******************************************************************/
 void *psram_get_shared_tensor_arena_memory(void) {
-    if ((sharedMemoryInUseFor == "") || (sharedMemoryInUseFor == "Digitization_Model")) {
-        sharedMemoryInUseFor = "Digitization_Tensor";
+    std::string user;
+    if (shared_claim("Digitization_Tensor", "Digitization_Model", &user)) {
         LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Allocating Tensor Arena (" + std::to_string(TENSOR_ARENA_SIZE) + " bytes, use shared memory in PSRAM)...");
         return shared_region; // Use 1th part of the shared memory for Tensor
     }
     else {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + sharedMemoryInUseFor + "!");
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + user + "!");
         return NULL;
     }
 }
 
 
 void *psram_get_shared_model_memory(void) {
-    if ((sharedMemoryInUseFor == "") || (sharedMemoryInUseFor == "Digitization_Tensor")) {
-        sharedMemoryInUseFor = "Digitization_Model";
+    std::string user;
+    if (shared_claim("Digitization_Model", "Digitization_Tensor", &user)) {
         LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Allocating Model memory (" + std::to_string(MAX_MODEL_SIZE) + " bytes, use shared memory in PSRAM)...");
         return (uint8_t *)shared_region + TENSOR_ARENA_SIZE; // Use 2nd part of the shared memory (after Tensor Arena) for the model
     }
     else {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + sharedMemoryInUseFor + "!");
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + user + "!");
         return NULL;
     }
 }
 
 
 void psram_free_shared_tensor_arena_and_model_memory(void) {
-    sharedMemoryInUseFor = "";
+    shared_release();
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Shared memory used for Tensor Arena and model (PSRAM, part of shared memory) is free again");
 }
 

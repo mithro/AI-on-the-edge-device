@@ -119,15 +119,16 @@ static esp_err_t send_editflow_bad_request(httpd_req_t *req, const std::string &
     return ESP_OK;
 }
 
-// A refused /editflow copy / cutref request. Anyone on the network can repeat such a request, so the log file on the
-// card (wear) gets one WARN per minute at most per kind (each caller keeps its own last_warn_us / suppressed), without
-// the paths the request named: those go to the serial console only (ESP_LOGI, never the card log); the refusals in
-// between are counted in the next WARN.
-static void log_editflow_refusal(int64_t &last_warn_us, int &suppressed, const char *what, const std::string &detail)
+// A card log line that anyone on the network can cause again and again (a refused /editflow copy / cutref request, a
+// copy that does not fit the settings partition, a failed cutref). The log file on the card (wear) gets one line per
+// minute at most per kind (each caller keeps its own last_log_us / suppressed), without the paths the request named:
+// those go to the serial console only (ESP_LOGI, never the card log); the lines in between are counted in the next one.
+static void log_editflow_limited(esp_log_level_t level, int64_t &last_log_us, int &suppressed, const char *what,
+                                 const std::string &detail)
 {
     ESP_LOGI(TAG, "%s: %s", what, detail.c_str()); // console only
     const int64_t now_us = esp_timer_get_time();
-    if (last_warn_us != 0 && (now_us - last_warn_us) < 60LL * 1000 * 1000)
+    if (last_log_us != 0 && (now_us - last_log_us) < 60LL * 1000 * 1000)
     {
         suppressed++;
         return;
@@ -138,9 +139,15 @@ static void log_editflow_refusal(int64_t &last_warn_us, int &suppressed, const c
         msg += "; " + std::to_string(suppressed) + " more since the last such message";
     }
     msg += "; at most one such message per minute)";
-    LogFile.WriteToFile(ESP_LOG_WARN, TAG, msg);
-    last_warn_us = now_us;
+    LogFile.WriteToFile(level, TAG, msg);
+    last_log_us = now_us;
     suppressed = 0;
+}
+
+// A refused /editflow copy / cutref request: a WARN, rate-limited per kind (log_editflow_limited)
+static void log_editflow_refusal(int64_t &last_warn_us, int &suppressed, const char *what, const std::string &detail)
+{
+    log_editflow_limited(ESP_LOG_WARN, last_warn_us, suppressed, what, detail);
 }
 
 // Path below /sdcard named by a setup page for editflow copy / cutref. The work folder moved
@@ -1197,7 +1204,11 @@ esp_err_t handler_editflow(httpd_req_t *req)
         else if (copy_error == ENOSPC && out.rfind(STORAGE_SETTINGS_MOUNT "/", 0) == 0)
         {
             zw = "Copy failed: not enough space in the settings partition";
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, zw + " (" + out + "), the previous file is kept");
+            static int64_t last_log_us = 0;
+            static int suppressed = 0;
+            log_editflow_limited(ESP_LOG_ERROR, last_log_us, suppressed,
+                                 "Copy failed: not enough space in the settings partition, the previous file is kept",
+                                 in + " -> " + out);
             httpd_resp_set_status(req, "507 Insufficient Storage");
             httpd_resp_set_type(req, "text/plain");
         }
@@ -1309,13 +1320,18 @@ esp_err_t handler_editflow(httpd_req_t *req)
             httpd_resp_send(req, zw.c_str(), zw.length());
             return ESP_OK; // answered: not on to the busy check below (a second response)
         }
-        if (!psram_init_shared_memory_for_take_image_step())
+        std::string shared_user;
+        if (!psram_init_shared_memory_for_take_image_step(&shared_user))
         {
-            // Idle, but the shared PSRAM for the image work cannot be had: not "busy", the device is short of memory
-            zw = "Out of memory";
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cutting the alignment marks: out of memory (shared PSRAM)");
-            httpd_resp_set_status(req, "500 Internal Server Error");
-            httpd_resp_set_type(req, "text/plain");
+            // Idle, but the shared PSRAM region (reserved at boot, so never short of memory) is in use by another
+            // step, e.g. a /editflow test_take or another cutref still running: busy, the same answer as above
+            static int64_t last_warn_us = 0;
+            static int suppressed = 0;
+            // shared_user is an internal step name (no path from the request), so it may go to the card log
+            const std::string what = "Cutting the alignment marks not possible: shared PSRAM in use for '" +
+                                      shared_user + "'";
+            log_editflow_refusal(last_warn_us, suppressed, what.c_str(), "state: '" + flowctrl.getActStatus() + "'");
+            zw = "Device Busy";
             httpd_resp_send(req, zw.c_str(), zw.length());
             return ESP_OK;
         }
@@ -1362,7 +1378,10 @@ esp_err_t handler_editflow(httpd_req_t *req)
         }
         else
         {
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, zw);
+            // zw names the paths: they go to the console only, the card log gets one line per minute at most
+            static int64_t last_log_us = 0;
+            static int suppressed = 0;
+            log_editflow_limited(ESP_LOG_ERROR, last_log_us, suppressed, "Cutting the alignment marks failed", zw);
             httpd_resp_set_status(req, "500 Internal Server Error");
             httpd_resp_set_type(req, "text/plain");
         }

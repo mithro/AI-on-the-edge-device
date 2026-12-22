@@ -107,18 +107,12 @@ bool CAlignAndCutImage::CutAndSave(std::string _template1, int x1, int y1, int d
         return false;
     }
 
-    x2 = x1 + dx;
-    y2 = y1 + dy;
-    x2 = std::min(x2, width - 1);
-    y2 = std::min(y2, height - 1);
-
-    dx = x2 - x1;
-    dy = y2 - y1;
-    if ((dx <= 0) || (dy <= 0))
-    {
-        ESP_LOGE(TAG, "CutAndSave %s: empty area", _template1.c_str());
-        return false;
-    }
+    // Clip the area to the image: x2 / y2 are exclusive ends (the loops below read x1 .. x2-1, y1 .. y2-1), so they
+    // may reach width / height (the last column / row included). Clipped as dx <= width - x1 (no x1 + dx overflow).
+    dx = std::min(dx, width - x1);
+    dy = std::min(dy, height - y1);
+    x2 = x1 + dx; // <= width
+    y2 = y1 + dy; // <= height
 
     int memsize = dx * dy * channels;
     uint8_t* odata = (unsigned char*) malloc_psram_heap(std::string(TAG) + "->odata", memsize, MALLOC_CAP_SPIRAM);

@@ -32,6 +32,14 @@ class CImageBasis
         std::string filename;
         std::string name; // Just used for diagnostics
         int memsize = 0;
+        // rgb_image came from stbi_load*() (STBI_MALLOC, make_stb.cpp: the shared PSRAM region for a large image while
+        // it is claimed for "TakeImage", else the PSRAM heap): freed with stbi_image_free(), which never frees the
+        // shared region. Otherwise an owned rgb_image (memsize > 0) is from malloc_psram_heap(): free_psram_heap().
+        bool stbiBuffer = false;
+
+        // Frees rgb_image with the allocator it came from, if this object owns it (not externalImage), and sets it to
+        // NULL, memsize to 0. "tmpImage" (the shared region, copy constructor) gives the region back instead.
+        void ReleaseOwnedBuffer();
 
         void memCopy(uint8_t* _source, uint8_t* _target, int _size);
         bool isInImage(int x, int y);
@@ -65,7 +73,9 @@ class CImageBasis
         bool ImageOkay();
         bool CopyFromMemory(uint8_t* _source, int _size);
 
-        void SetIndepended(){externalImage = false;};
+        // Takes over the buffer given to the constructor: it must be from malloc_psram_heap() (freed with
+        // free_psram_heap(), so memsize is set; before, memsize stayed 0 and the buffer leaked)
+        void SetIndepended(){externalImage = false; stbiBuffer = false; memsize = width * height * channels;};
 
         void CreateEmptyImage(int _width, int _height, int _channels);
         void EmptyImage();

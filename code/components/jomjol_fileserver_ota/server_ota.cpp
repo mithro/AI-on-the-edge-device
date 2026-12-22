@@ -69,27 +69,36 @@ static const char *const OTA_HTML_READONLY_MSG =
     "update them on a PC with tools/sdcard. Firmware-only updates (.bin) still work.";
 
 // A model upload must leave at least this much free in the settings partition (LittleFS needs
-// free blocks for its own metadata, and config.ini / the marker images live there too), plus the size of the current
+// free blocks for its own metadata, and config.ini / the marker images live there too), plus room to replace the
 // reference image (ota_model_reserve_bytes).
 static const size_t OTA_MODEL_MIN_FREE_BYTES = 32 * 1024;
+
+// Room kept for replacing the reference image is never less than this: also with no reference image yet (the first
+// one still has to fit) or a small one (a later one at a higher resolution / quality is larger). 96 KiB is about a
+// VGA (640x480) JPEG at quality 12 with a busy picture.
+static const uint64_t OTA_REFERENCE_ROOM_MIN_BYTES = 96 * 1024;
 
 // The reference image in the settings partition. Saving a new one (edit_reference.html, /editflow?task=copy:
 // CopyFileReplace) needs room for reference.jpg and reference.jpg.tmp at the same time until the rename.
 static const char *const OTA_REFERENCE_IMAGE = STORAGE_SETTINGS_MOUNT "/reference.jpg";
 
-// Free space a model install must leave in the settings partition: OTA_MODEL_MIN_FREE_BYTES plus the size of the
-// current reference image, so that the reference image can still be replaced afterwards (its temporary copy needs
-// about as much room as the image itself). The current size rather than a fixed allowance: it follows the camera
-// resolution / quality the image was taken with (a new image is about as large), so a small image does not block a
-// model that fits, and a large one is not under-reserved. No reference image yet: only OTA_MODEL_MIN_FREE_BYTES.
+// Free space a model install must leave in the settings partition:
+//   OTA_MODEL_MIN_FREE_BYTES + max(size of the current reference image * 5/4, OTA_REFERENCE_ROOM_MIN_BYTES)
+// so that the reference image can still be replaced afterwards (its temporary copy needs about as much room as the
+// image itself). The current size follows the camera resolution / quality the image was taken with (a new image is
+// about as large); the 5/4 margin covers a new image of the same scene being somewhat larger (JPEG size varies with
+// the picture), and the floor covers a missing or small current image.
 static uint64_t ota_model_reserve_bytes(void)
 {
     struct stat st;
-    uint64_t reserve = OTA_MODEL_MIN_FREE_BYTES;
+    uint64_t room = OTA_REFERENCE_ROOM_MIN_BYTES;
     if (stat(OTA_REFERENCE_IMAGE, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
-        reserve += (uint64_t)st.st_size;
+        const uint64_t with_margin = (uint64_t)st.st_size + (uint64_t)st.st_size / 4;
+        if (with_margin > room) {
+            room = with_margin;
+        }
     }
-    return reserve;
+    return (uint64_t)OTA_MODEL_MIN_FREE_BYTES + room;
 }
 
 esp_err_t handler_reboot(httpd_req_t *req);

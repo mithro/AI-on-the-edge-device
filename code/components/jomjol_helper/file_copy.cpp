@@ -30,13 +30,22 @@ std::string FormatFileName(std::string input); // Helper.cpp (the host tests: id
 
 static const char *TAG = "HELPER";
 
-// The write function CopyFile() uses: fwrite(), or a host test's (file_copy_set_write_fn_for_test)
+// The write / close functions CopyFile() uses for its target: fwrite() / fclose(), or a host test's
+// (file_copy_set_write_fn_for_test / file_copy_set_close_fn_for_test, host builds only)
 static file_write_fn copy_write_fn = fwrite;
+static file_close_fn copy_close_fn = fclose;
 
+#ifndef ESP_PLATFORM
 void file_copy_set_write_fn_for_test(file_write_fn fn)
 {
 	copy_write_fn = (fn != NULL) ? fn : fwrite;
 }
+
+void file_copy_set_close_fn_for_test(file_close_fn fn)
+{
+	copy_close_fn = (fn != NULL) ? fn : fclose;
+}
+#endif
 
 // errno of a failed step, never 0 (a step that failed without setting errno: EIO)
 static int failed_errno(int e)
@@ -117,7 +126,7 @@ static bool copy_file(string input, string output, int *error)
 	// the fclose() error of the target is checked below (the last buffered data is written there: ENOSPC too).
 	fclose(fpSourceFile);
 	errno = 0;
-	if (fclose(fpTargetFile) != 0 && ok)
+	if (copy_close_fn(fpTargetFile) != 0 && ok)
 	{
 		*error = failed_errno(errno);
 		ok = false;

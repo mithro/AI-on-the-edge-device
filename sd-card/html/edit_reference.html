@@ -866,7 +866,7 @@
             if (!SaveConfigToServer(domainname)) {
                 // SaveConfigToServer showed its error; the device kept the previous config.ini, but the new reference
                 // image is saved, so the two may not match until saved again
-                firework.launch('Reference image saved, settings not saved – please save again.', 'danger', 30000);
+                firework.launch('Reference image saved, settings not saved - please save again.', 'danger', 30000);
                 return;
             }
             				

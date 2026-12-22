@@ -4,12 +4,21 @@
 
 #include "esp_heap_caps.h"
 
+#include <string>
+
 
 bool reserve_psram_shared_region(void);
 
 
-/* Memory used in Take Image Step */
-bool psram_init_shared_memory_for_take_image_step(void);
+/* Who uses the shared region now ("" = nobody): a copy, read under the lock that guards it (the flow task and httpd
+ * handlers both claim the region). */
+std::string psram_shared_memory_in_use_for(void);
+
+/* Memory used in Take Image Step.
+ * Fails (false) only when the shared region is already in use (never for lack of memory: the region is reserved at
+ * boot). With in_use_for == NULL that is logged as an ERROR; otherwise *in_use_for gets the current user and the caller
+ * reports it (checked and read under one lock). */
+bool psram_init_shared_memory_for_take_image_step(std::string *in_use_for = NULL);
 void psram_deinit_shared_memory_for_take_image_step(void);
 void *psram_reserve_shared_stbi_memory(size_t size);
 void *psram_reallocate_shared_stbi_memory(void *ptr, size_t newsize);

@@ -445,6 +445,9 @@ void CImageBasis::CreateEmptyImage(int _width, int _height, int _channels)
         LogFile.WriteHeapInfo("CreateEmptyImage");
     #endif
 
+    ReleaseOwnedBuffer(); // an earlier buffer of this object (none in the firmware today): not leaked
+    externalImage = false;
+
     memsize = width * height * channels;
 
     rgb_image = (unsigned char*)malloc_psram_heap(std::string(TAG) + "->CImageBasis (" + name + ")", memsize, MALLOC_CAP_SPIRAM);
@@ -453,6 +456,7 @@ void CImageBasis::CreateEmptyImage(int _width, int _height, int _channels)
     {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CreateEmptyImage: Can't allocate enough memory: " + std::to_string(memsize));
         LogFile.WriteHeapInfo("CreateEmptyImage");
+        memsize = 0;
         RGBImageRelease();
         return;
     }
@@ -493,16 +497,25 @@ bool CImageBasis::LoadFromMemory(stbi_uc *_buffer, int len, bool rebootOnFailure
 {
     RGBImageLock();
 
-    if (rgb_image != NULL) {
-        stbi_image_free(rgb_image);
-        //free_psram_heap(std::string(TAG) + "->rgb_image (LoadFromMemory)", rgb_image);
-    }
+    // The previous buffer with the allocator it came from (never someone else's, never the shared region)
+    ReleaseOwnedBuffer();
+    externalImage = false; // the new buffer is this object's
 
+    width = 0;
+    height = 0;
+    channels = 0;
     rgb_image = stbi_load_from_memory(_buffer, len, &width, &height, &channels, STBI_rgb);
+    if (rgb_image != NULL)
+    {
+        // stbi_load_from_memory() returns STBI_rgb (3 channels) whatever *channels says about the file
+        channels = STBI_rgb;
+        memsize = width * height * channels;
+        stbiBuffer = true; // freed with stbi_image_free() (ReleaseOwnedBuffer)
+    }
     bpp = channels;
     ESP_LOGD(TAG, "Image loaded from memory: %d, %d, %d", width, height, channels);
     
-    if ((width * height * channels) == 0)
+    if ((rgb_image == NULL) || ((width * height * channels) == 0))
     {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Image with size 0 loaded --> reboot to be done! "
                 "Check that your camera module is working and connected properly.");
@@ -663,6 +676,10 @@ CImageBasis::CImageBasis(string _name, std::string _image)
         RGBImageRelease();
         return;
     }
+    // Owned, from STBI_MALLOC: the destructor frees it with stbi_image_free() (before, memsize stayed 0 and the
+    // destructor skipped the free: every image loaded from a file leaked its PSRAM heap buffer)
+    memsize = width * height * channels;
+    stbiBuffer = true;
     
     RGBImageRelease();
 
@@ -732,25 +749,36 @@ void CImageBasis::Contrast(float _contrast)  //input range [-100..100]
 }
 
 
+void CImageBasis::ReleaseOwnedBuffer()
+{
+    if (!externalImage && (rgb_image != NULL)) {
+        if (name == "tmpImage") { // This image is placed in the shared part of PSRAM (copy constructor)
+            // Only when it got the region: a NULL rgb_image (region in use) must not give back someone else's claim
+            psram_free_shared_temp_image_memory();
+        }
+        else if (stbiBuffer) { // stbi_load*(): the matching free (a buffer in the shared region is left alone)
+            stbi_image_free(rgb_image);
+        }
+        else if (memsize != 0) { // malloc_psram_heap()
+            free_psram_heap(std::string(TAG) + "->CImageBasis (" + name + ", " + to_string(memsize) + ")", rgb_image);
+        }
+        else {
+            LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Not freeing (" + name + " as there was never PSRAM allocated for it)");
+        }
+    }
+    if (!externalImage) {
+        rgb_image = NULL; // an external buffer stays its owner's: the pointer is kept for it
+    }
+    memsize = 0;
+    stbiBuffer = false;
+}
+
+
 CImageBasis::~CImageBasis()
 {
     RGBImageLock();
 
-
-    if (!externalImage) {
-        if (name == "tmpImage") { // This image should be placed in the shared part of PSRAM
-            psram_free_shared_temp_image_memory();
-        }
-        else { // All other images are much smaller and can go into the normal PSRAM region
-            //stbi_image_free(rgb_image);
-            if (memsize == 0) {
-                LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Not freeing (" + name + " as there was never PSRAM allocated for it)");
-            }
-            else {
-                free_psram_heap(std::string(TAG) + "->CImageBasis (" + name + ", " + to_string(memsize) + ")", rgb_image);
-            }
-        }
-    }
+    ReleaseOwnedBuffer();
 
     RGBImageRelease();
 }
@@ -830,19 +858,31 @@ bool CImageBasis::SaveToFile(std::string _imageout)
 
 void CImageBasis::Resize(int _new_dx, int _new_dy)
 {
-    memsize = _new_dx * _new_dy * channels;
-    uint8_t* odata = (unsigned char*)malloc_psram_heap(std::string(TAG) + "->odata", memsize, MALLOC_CAP_SPIRAM);
+    // Resized into a new heap buffer, which replaces rgb_image; the old one is freed with its own allocator (before,
+    // it leaked and the intermediate copy was not needed). Unused in the firmware today.
+    const int newsize = _new_dx * _new_dy * channels;
+    if ((rgb_image == NULL) || (newsize <= 0))
+    {
+        ESP_LOGE(TAG, "Resize - no image or empty size");
+        return;
+    }
+    uint8_t* odata = (unsigned char*)malloc_psram_heap(std::string(TAG) + "->CImageBasis Resize (" + name + ")", newsize, MALLOC_CAP_SPIRAM);
+    if (odata == NULL)
+    {
+        ESP_LOGE(TAG, "Resize - out of memory");
+        return;
+    }
 
     RGBImageLock();
 
     stbir_resize_uint8(rgb_image, width, height, 0, odata, _new_dx, _new_dy, 0, channels);
 
-    rgb_image = (unsigned char*)malloc_psram_heap(std::string(TAG) + "->CImageBasis Resize (" + name + ")", memsize, MALLOC_CAP_SPIRAM);
-    memCopy(odata, rgb_image, memsize);
+    ReleaseOwnedBuffer();
+    externalImage = false; // the new buffer is this object's
+    rgb_image = odata;
+    memsize = newsize;
     width = _new_dx;
     height = _new_dy;
-
-    free_psram_heap(std::string(TAG) + "->odata", odata);
 
     RGBImageRelease();
 }

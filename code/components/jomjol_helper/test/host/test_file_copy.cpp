@@ -1,7 +1,7 @@
 // Host tests of file_copy.cpp: CopyFileReplace() keeps its target when the copy fails, refuses wlan.ini and a
 // directory target, falls back to remove + rename where rename() refuses an existing target (FatFS: EEXIST), and
 // RenameFile() across file systems (EXDEV) never loses both files, and reports a full target file system as ENOSPC
-// (injected write function). Runs in a fresh temporary folder.
+// (injected write function, or close function: ENOSPC first at fclose()). Runs in a fresh temporary folder.
 #include "file_copy.h"
 
 #include <errno.h>
@@ -337,6 +337,74 @@ static void testEnospc(void)
     EXPECT(readFile(P("nospace.jpg")) == big);
 }
 
+// Injected close function: closes the file (no leak), then fails like a file system that found no room for the last
+// buffered data at the close (every write itself succeeded)
+static int closeCalls = 0;
+static int closeEnospc(FILE *f)
+{
+    closeCalls++;
+    fclose(f);
+    errno = ENOSPC;
+    return EOF;
+}
+
+// Injected close function: closes the file, then fails without setting errno (reported as EIO)
+static int closeFailNoErrno(FILE *f)
+{
+    fclose(f);
+    errno = 0;
+    return EOF;
+}
+
+static void testEnospcAtClose(void)
+{
+    // ENOSPC first appears at fclose() (the writes all succeeded): false with ENOSPC (507 for the settings
+    // partition), the target kept, the partial "<out>.tmp" removed
+    std::string big(3000, 'c');
+    writeFile(P("closefail_src.jpg"), big);
+    writeFile(P("closefail.jpg"), "old image");
+    int error = 0;
+
+    file_copy_set_close_fn_for_test(closeEnospc);
+    closeCalls = 0;
+    EXPECT(!CopyFileReplace(P("closefail_src.jpg"), P("closefail.jpg"), &error));
+    EXPECT(error == ENOSPC);
+    EXPECT(closeCalls == 1); // only the target goes through the hook (the source is closed with fclose())
+    EXPECT(readFile(P("closefail.jpg")) == "old image");
+    EXPECT(!exists(P("closefail.jpg.tmp")));
+
+    // FatFS-like rename: the same, the target kept
+    error = 0;
+    EXPECT(!CopyFileReplaceWith(P("closefail_src.jpg"), P("closefail.jpg"), renameFat, &error));
+    EXPECT(error == ENOSPC);
+    EXPECT(readFile(P("closefail.jpg")) == "old image");
+    EXPECT(!exists(P("closefail.jpg.tmp")));
+
+    // A new target: nothing left behind; plain CopyFile() removes its copy too
+    error = 0;
+    EXPECT(!CopyFileReplace(P("closefail_src.jpg"), P("closefail_new.jpg"), &error));
+    EXPECT(error == ENOSPC);
+    EXPECT(!exists(P("closefail_new.jpg")));
+    EXPECT(!exists(P("closefail_new.jpg.tmp")));
+    EXPECT(!CopyFile(P("closefail_src.jpg"), P("closefail_plain.jpg")));
+    EXPECT(!exists(P("closefail_plain.jpg")));
+
+    // A close that fails without errno: an error, but not ENOSPC (500, not 507)
+    file_copy_set_close_fn_for_test(closeFailNoErrno);
+    error = 0;
+    EXPECT(!CopyFileReplace(P("closefail_src.jpg"), P("closefail.jpg"), &error));
+    EXPECT(error == EIO);
+    EXPECT(readFile(P("closefail.jpg")) == "old image");
+    EXPECT(!exists(P("closefail.jpg.tmp")));
+
+    // fclose() again: works
+    file_copy_set_close_fn_for_test(NULL);
+    error = 123;
+    EXPECT(CopyFileReplace(P("closefail_src.jpg"), P("closefail.jpg"), &error));
+    EXPECT(error == 0);
+    EXPECT(readFile(P("closefail.jpg")) == big);
+}
+
 static void testFatFallback(void)
 {
     // FatFS refuses an existing target: removed, then renamed
@@ -457,6 +525,7 @@ int main(void)
     testDirectoryTargetRefused();
     testSourceIsTmpRefused();
     testEnospc();
+    testEnospcAtClose();
     testFatFallback();
     testRenameFile();
     testLeftoverSweep();
