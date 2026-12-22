@@ -48,6 +48,8 @@
 #include "Helper.h"
 #include "statusled.h"
 #include "sd_partitions.h"
+#include "fmt_int64.h"
+#include "diag_err_name.h"
 
 #include "../../include/defines.h"
 
@@ -74,6 +76,7 @@ static volatile bool WIFIConnected = false;
 static int WIFIReconnectCnt = 0;
 static volatile bool WIFIReconfiguring = false;	// Set while the STA settings get replaced: no automatic reconnect until the next WIFI_EVENT_STA_START
 static bool mdnsStarted = false;
+static bool mdnsDiagOff = false;	// WlanDiagMdnsOff(): no mDNS again until reboot
 static std::string driverStoredSSID = "";		// STA settings stored by the WiFi driver (NVS) at boot, before they get overwritten
 static std::string driverStoredPassword = "";
 static bool wifiInitDone = false;				// wifi_init_sta() initialized the WiFi driver
@@ -185,7 +188,7 @@ static char * get_btm_neighbor_list(uint8_t *report, size_t report_len)
 		}
 
 		if (2U + nr_len > report_len) {
-			ESP_LOGD(TAG, "Roaming CTRL: Invalid Neighbor Report element: id=%u len=%zu nr_len=%u",
+			ESP_LOGD(TAG, "Roaming CTRL: Invalid Neighbor Report element: id=%u len=%u nr_len=%u",
 					data[0], report_len, nr_len);
 			ret = -1;
 			goto cleanup;
@@ -754,7 +757,7 @@ static void wifi_apply_hostname(const std::string &hostname)
 			LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Set hostname to: " + hostname);
         }
 
-		if (!mdnsStarted) {
+		if (!mdnsStarted && !mdnsDiagOff) {
 			//initialize mDNS service
 			retval = mdns_init();
 			if (retval != ESP_OK) {
@@ -1186,20 +1189,49 @@ static const char *wifi_second_chan_name(wifi_second_chan_t second)
 }
 
 
+static const char *wifi_bandwidth_name(wifi_bandwidth_t bw)
+{
+	switch (bw) {
+		case WIFI_BW_HT20:	return "HT20";
+		case WIFI_BW_HT40:	return "HT40";
+		default:			return "other";
+	}
+}
+
+
+/* Channel width in use, from the negotiated phy mode (esp_wifi_get_bandwidth() returns the configured width: the
+ * driver default HT40 even when the AP runs 20 MHz, no secondary channel). */
+static const char *wifi_phy_width_name(wifi_phy_mode_t mode)
+{
+	switch (mode) {
+		case WIFI_PHY_MODE_11B:
+		case WIFI_PHY_MODE_11G:		return "20 MHz (non-HT)";
+		case WIFI_PHY_MODE_HT20:	return "HT20";
+		case WIFI_PHY_MODE_HT40:	return "HT40";
+		default:					return "unknown";
+	}
+}
+
+
 struct WlanDiag {
 	bool connected;
 	int rssi;				// -127: not associated
 	int channel;			// 0: unknown
-	const char *secondChannel;
+	const char *apSecondChannel;	// HT secondary channel of the AP (esp_wifi_sta_get_ap_info), "unknown" if not associated
+	const char *channelSecond;		// Secondary channel from esp_wifi_get_channel()
 	int apPhy11b;			// -1: not associated
 	int apPhy11g;
 	int apPhy11n;
 	const char *phyMode;
 	const char *apModes;	// What the AP offers (b/g/n flags of its beacon)
 	uint8_t protocols;		// esp_wifi_get_protocol bitmap (WIFI_PROTOCOL_11B 1, 11G 2, 11N 4, LR 8)
-	const char *bandwidth;
+	const char *bandwidthConfigured;	// esp_wifi_get_bandwidth(WIFI_IF_STA): the configured width, not what is in use
+	int bandwidthConfiguredRaw;			// Its wifi_bandwidth_t value (1 HT20, 2 HT40), -1: call failed
+	const char *bandwidthGetResult;		// Result of esp_wifi_get_bandwidth()
+	const char *bandwidthInUse;			// From the negotiated phy mode
 	const char *ps;
-	const char *psGetResult;	// esp_err_to_name() of esp_wifi_get_ps()
+	const char *psGetResult;	// Result of esp_wifi_get_ps() (diag_err_name: esp_err_to_name() has no names in this build)
+	int psGetErr;
 	int listenInterval;		// -1: unknown
 	char countryCode[4];	// esp_wifi_get_country(): cc (printable characters only), "" if unknown
 	int countrySchan;		// -1: unknown
@@ -1222,6 +1254,8 @@ struct WlanDiag {
 	int64_t uptimeS;
 	int64_t firstIpS;		// Uptime of the first IP address, -1: none yet
 	char apModesBuf[12];
+	char psGetResultBuf[DIAG_ERR_NAME_LEN];
+	char bandwidthGetResultBuf[DIAG_ERR_NAME_LEN];
 };
 
 
@@ -1232,10 +1266,15 @@ static void wifi_collect_diag(struct WlanDiag &d)
 	d.rssi = -127;
 	d.phyMode = "unknown";
 	d.apModes = "";
-	d.bandwidth = "unknown";
+	d.bandwidthConfigured = "unknown";
+	d.bandwidthConfiguredRaw = -1;
+	d.bandwidthGetResult = "not initialized";
+	d.bandwidthInUse = "unknown";
 	d.ps = "unknown";
 	d.psGetResult = "not initialized";
-	d.secondChannel = "unknown";
+	d.psGetErr = -1;
+	d.apSecondChannel = "unknown";
+	d.channelSecond = "unknown";
 	d.apPhy11b = -1;
 	d.apPhy11g = -1;
 	d.apPhy11n = -1;
@@ -1254,22 +1293,25 @@ static void wifi_collect_diag(struct WlanDiag &d)
 		if (esp_wifi_sta_get_ap_info(ap.get()) == ESP_OK) {
 			d.rssi = ap->rssi;
 			d.channel = ap->primary;
-			d.secondChannel = wifi_second_chan_name(ap->second);
+			d.apSecondChannel = wifi_second_chan_name(ap->second);
 			d.apPhy11b = ap->phy_11b ? 1 : 0;
 			d.apPhy11g = ap->phy_11g ? 1 : 0;
 			d.apPhy11n = ap->phy_11n ? 1 : 0;
 			snprintf(d.apModesBuf, sizeof(d.apModesBuf), "%s%s%s", ap->phy_11b ? "b" : "", ap->phy_11g ? "g" : "", ap->phy_11n ? "n" : "");
 			d.apModes = d.apModesBuf;
 			wifi_phy_mode_t phy;
-			if (esp_wifi_sta_get_negotiated_phymode(&phy) == ESP_OK)
+			if (esp_wifi_sta_get_negotiated_phymode(&phy) == ESP_OK) {
 				d.phyMode = wifi_phy_mode_name(phy);
+				d.bandwidthInUse = wifi_phy_width_name(phy);
+			}
 		}
-		else {
+		{
 			uint8_t primary = 0;
 			wifi_second_chan_t second;
 			if (esp_wifi_get_channel(&primary, &second) == ESP_OK) {
-				d.channel = primary;
-				d.secondChannel = wifi_second_chan_name(second);
+				if (d.channel == 0)
+					d.channel = primary;
+				d.channelSecond = wifi_second_chan_name(second);
 			}
 		}
 
@@ -1278,12 +1320,18 @@ static void wifi_collect_diag(struct WlanDiag &d)
 			d.protocols = protocols;
 
 		wifi_bandwidth_t bw;
-		if (esp_wifi_get_bandwidth(WIFI_IF_STA, &bw) == ESP_OK)
-			d.bandwidth = (bw == WIFI_BW_HT40) ? "HT40" : ((bw == WIFI_BW_HT20) ? "HT20" : "other");
+		esp_err_t bwErr = esp_wifi_get_bandwidth(WIFI_IF_STA, &bw);
+		d.bandwidthGetResult = diag_err_name(bwErr, d.bandwidthGetResultBuf);
+		if (bwErr == ESP_OK) {
+			d.bandwidthConfigured = wifi_bandwidth_name(bw);
+			d.bandwidthConfiguredRaw = (int)bw;
+		}
 
+		/* Was "UNKNOWN ERROR" even for ESP_OK: CONFIG_ESP_ERR_TO_NAME_LOOKUP=n leaves esp_err_to_name() without names */
 		wifi_ps_type_t ps;
 		esp_err_t psErr = esp_wifi_get_ps(&ps);
-		d.psGetResult = esp_err_to_name(psErr);
+		d.psGetErr = (int)psErr;
+		d.psGetResult = diag_err_name(psErr, d.psGetResultBuf);
 		if (psErr == ESP_OK)
 			d.ps = wifi_ps_name(ps);
 
@@ -1347,28 +1395,56 @@ std::string WlanDiagJson(void)
 	struct WlanDiag &d = *dHeap;
 	wifi_collect_diag(d);
 
-	char buf[1152];
+	/* No %lld / %llu: the ROM printf (CONFIG_NEWLIB_NANO_FORMAT) printed "ld" for them (invalid JSON); fmt_int64.h */
+	char uptimeStr[FMT_INT64_LEN];
+	char firstIpStr[FMT_INT64_LEN];
+	char buf[1408];
 	snprintf(buf, sizeof(buf),
-			 "{\"connected\":%s,\"rssi\":%d,\"channel\":%d,\"second_channel\":\"%s\",\"phy_mode\":\"%s\",\"ap_phy\":\"%s\","
+			 "{\"connected\":%s,\"rssi\":%d,\"channel\":%d,\"ap_second_channel\":\"%s\",\"channel_second\":\"%s\","
+			 "\"phy_mode\":\"%s\",\"ap_phy\":\"%s\","
 			 "\"ap_phy_11b\":%d,\"ap_phy_11g\":%d,\"ap_phy_11n\":%d,\"protocols\":%u,"
-			 "\"bandwidth\":\"%s\",\"power_save\":\"%s\",\"power_save_get_result\":\"%s\",\"listen_interval\":%d,"
+			 "\"bandwidth_in_use\":\"%s\",\"bandwidth_configured\":\"%s\",\"bandwidth_configured_raw\":%d,"
+			 "\"bandwidth_get_result\":\"%s\","
+			 "\"power_save\":\"%s\",\"power_save_get_result\":\"%s\",\"power_save_get_err\":%d,\"listen_interval\":%d,"
 			 "\"pmf_capable\":%d,\"pmf_required\":%d,"
 			 "\"country\":{\"cc\":\"%s\",\"schan\":%d,\"nchan\":%d},"
 			 "\"pm\":{\"configured\":%d,\"max_freq_mhz\":%d,\"min_freq_mhz\":%d,\"light_sleep_enable\":%d},"
 			 "\"set_config_calls\":%lu,\"set_storage_calls\":%lu,\"driver_calls_while_connected\":%lu,"
 			 "\"disconnects\":%lu,\"last_disconnect_reason\":%lu,"
 			 "\"heap_internal_free\":%u,\"heap_internal_largest\":%u,\"heap_internal_min_free\":%u,\"psram_free\":%u,"
-			 "\"uptime_s\":%lld,\"first_ip_uptime_s\":%lld}",
-			 d.connected ? "true" : "false", d.rssi, d.channel, d.secondChannel, d.phyMode, d.apModes,
+			 "\"uptime_s\":%s,\"first_ip_uptime_s\":%s}",
+			 d.connected ? "true" : "false", d.rssi, d.channel, d.apSecondChannel, d.channelSecond, d.phyMode, d.apModes,
 			 d.apPhy11b, d.apPhy11g, d.apPhy11n, (unsigned)d.protocols,
-			 d.bandwidth, d.ps, d.psGetResult, d.listenInterval, d.pmfCapable, d.pmfRequired,
+			 d.bandwidthInUse, d.bandwidthConfigured, d.bandwidthConfiguredRaw, d.bandwidthGetResult,
+			 d.ps, d.psGetResult, d.psGetErr, d.listenInterval, d.pmfCapable, d.pmfRequired,
 			 d.countryCode, d.countrySchan, d.countryNchan,
 			 d.pmConfigured, d.pmMaxFreqMhz, d.pmMinFreqMhz, d.pmLightSleep,
 			 (unsigned long)d.setConfigCalls, (unsigned long)d.setStorageCalls, (unsigned long)d.callsWhileConnected,
 			 (unsigned long)d.disconnects, (unsigned long)d.lastDisconnectReason,
 			 (unsigned)d.internalFree, (unsigned)d.internalLargest, (unsigned)d.internalMinFree, (unsigned)d.psramFree,
-			 (long long)d.uptimeS, (long long)d.firstIpS);
+			 fmt_i64(uptimeStr, d.uptimeS), fmt_i64(firstIpStr, d.firstIpS));
 	return std::string(buf);
+}
+
+
+/* Bench diagnostics (GET /api/v1/diag?mdns=off): stop the mDNS responder until reboot (a later hostname change does
+ * not start it again). Returns whether it was running. */
+bool WlanDiagMdnsOff(void)
+{
+	bool wasRunning = mdnsStarted;
+	mdnsDiagOff = true;
+	if (mdnsStarted) {
+		mdns_free();
+		mdnsStarted = false;
+		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "mDNS stopped via /api/v1/diag, until reboot");
+	}
+	return wasRunning;
+}
+
+
+bool WlanMdnsRunning(void)
+{
+	return mdnsStarted;
 }
 
 
@@ -1419,15 +1495,18 @@ static void task_wlan_diag(void *pvParameter)
 		auto dHeap = std::make_unique<struct WlanDiag>();
 		struct WlanDiag &d = *dHeap;
 		wifi_collect_diag(d);
-		char buf[400];
-		snprintf(buf, sizeof(buf), "WiFi 60 s after first IP: connected %d, RSSI %d, channel %d, phy %s (AP %s, protocols 0x%x), %s, "
+		char uptimeStr[FMT_INT64_LEN];
+		char buf[512];
+		snprintf(buf, sizeof(buf), "WiFi 60 s after first IP: connected %d, RSSI %d, channel %d, phy %s (AP %s, protocols 0x%x), "
+				 "width in use %s (configured %s), "
 				 "power save %s, listen interval %d, set_config %lu, set_storage %lu, while connected %lu, disconnects %lu "
-				 "(last reason %lu), internal heap free %u largest %u min %u, PSRAM free %u, uptime %lld s",
-				 d.connected ? 1 : 0, d.rssi, d.channel, d.phyMode, d.apModes, (unsigned)d.protocols, d.bandwidth,
+				 "(last reason %lu), internal heap free %u largest %u min %u, PSRAM free %u, uptime %s s",
+				 d.connected ? 1 : 0, d.rssi, d.channel, d.phyMode, d.apModes, (unsigned)d.protocols, d.bandwidthInUse,
+				 d.bandwidthConfigured,
 				 d.ps, d.listenInterval, (unsigned long)d.setConfigCalls, (unsigned long)d.setStorageCalls,
 				 (unsigned long)d.callsWhileConnected, (unsigned long)d.disconnects, (unsigned long)d.lastDisconnectReason,
 				 (unsigned)d.internalFree, (unsigned)d.internalLargest, (unsigned)d.internalMinFree, (unsigned)d.psramFree,
-				 (long long)d.uptimeS);
+				 fmt_i64(uptimeStr, d.uptimeS));
 		LogFile.WriteToFile(ESP_LOG_INFO, TAG, std::string(buf));
 	}
 

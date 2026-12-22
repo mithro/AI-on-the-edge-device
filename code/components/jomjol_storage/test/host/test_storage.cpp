@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fakes.h"
+#include "fmt_int64.h"
 #include "manifest.h"
 #include "prealloc_image.h"
 #include "prealloc_text.h"
@@ -137,6 +138,24 @@ static PreallocTextOptions opts(unsigned retry, unsigned preclear_per_tick = 128
 }
 
 // ---------------------------------------------------------------------------------------------
+
+// fmt_int64.h: the firmware's ROM printf has no %lld / PRIu64; compare with glibc's
+static void test_fmt_int64()
+{
+    char buf[FMT_INT64_LEN];
+    char ref[32];
+    const int64_t si[] = {0, 1, -1, 9, 10, -10, 1766237400LL, -1766237400LL, INT64_MAX, INT64_MIN};
+    for (int64_t v : si) {
+        snprintf(ref, sizeof(ref), "%lld", (long long)v);
+        CHECK_EQ(std::string(fmt_i64(buf, v)), std::string(ref));
+    }
+    const uint64_t ui[] = {0, 7, 4294967295ULL, 4294967296ULL, 18446744073709551615ULL};
+    for (uint64_t v : ui) {
+        snprintf(ref, sizeof(ref), "%llu", (unsigned long long)v);
+        CHECK_EQ(std::string(fmt_u64(buf, v)), std::string(ref));
+    }
+    CHECK_EQ(strlen(fmt_i64(buf, INT64_MIN)) + 1, FMT_INT64_LEN);
+}
 
 static void test_day_number()
 {
@@ -2460,6 +2479,7 @@ int main()
         const char *name;
         void (*fn)();
     } tests[] = {
+        {"fmt_int64", test_fmt_int64},
         {"day_number", test_day_number},
         {"empty_slot_and_read", test_empty_slot_and_read},
         {"append_only_whole_blocks", test_append_only_whole_blocks},

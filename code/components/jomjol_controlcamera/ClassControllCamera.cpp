@@ -75,6 +75,8 @@ int xclk = 20; // Orginal value
 int xclk = XCLK_FREQ_MHZ;
 #endif
 
+static bool xclkTimerPaused = false;   // DeinitCam() paused the XCLK LEDC timer
+
 static camera_config_t camera_config = {
     .pin_pwdn = CAM_PIN_PWDN,
     .pin_reset = CAM_PIN_RESET,
@@ -135,6 +137,12 @@ esp_err_t CCamera::InitCam(void)
     // De-init in case it was already initialized
     esp_camera_deinit();
     vTaskDelay(cam_xDelay);
+    // DeinitCam() paused the XCLK timer: ledc_timer_config() in esp_camera_init() does not resume it
+    if (xclkTimerPaused)
+    {
+        ledc_timer_resume(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
+        xclkTimerPaused = false;
+    }
 
     // initialize the camera
     esp_err_t err = esp_camera_init(&camera_config);
@@ -181,6 +189,25 @@ esp_err_t CCamera::InitCam(void)
     {
         return ESP_FAIL;
     }
+}
+
+esp_err_t CCamera::DeinitCam(esp_err_t *timer_pause_err)
+{
+    CCstatus.CameraInitSuccessful = false;   // camera handlers and the flow check this before using the camera
+    esp_err_t err = esp_camera_deinit();     // also ledc_stop() on the XCLK channel (camera_disable_out_clock)
+    esp_err_t perr = ledc_timer_pause(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
+    xclkTimerPaused = (perr == ESP_OK);
+    if (timer_pause_err)
+    {
+        *timer_pause_err = perr;
+    }
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Camera deinitialised (XCLK stopped) via /api/v1/diag");
+    return err;
+}
+
+const camera_config_t *CCamera::GetCameraConfig(void)
+{
+    return &camera_config;
 }
 
 bool CCamera::testCamera(void)

@@ -204,9 +204,18 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 
 #only necessary for task analysis (include/defines.h -> TASK_ANALYSIS_ON)
 #set in [env:esp32cam-dev-task-analysis]
-#CONFIG_FREERTOS_USE_TRACE_FACILITY=1
-#CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
-#CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
+
+# fork, bench diagnostics FOR NOW (WiFi packet loss hunt): GET /api/v1/tasks (code/main/server_diag.cpp) needs
+# per-task run time counters. 32-bit counter of esp_timer microseconds (wraps every 71.6 min; the endpoint measures a
+# window). Cost, measured 22 Dec 2026 on the storage-split app: +1.2 KB app size for these options alone (the
+# diagnostics code is another ~13.5 KB), a few bytes per task control block, and an esp_timer read at every context
+# switch. Remove once the WiFi loss is found.
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
+CONFIG_FREERTOS_RUN_TIME_STATS_USING_ESP_TIMER=y
+CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U32=y
+# Core affinity in TaskStatus_t (xCoreID) for the same endpoint
+CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID=y
 CONFIG_FREERTOS_TASK_FUNCTION_WRAPPER=n
 
 #force disable HIMEM as not used in default config, can be enabled with [env:esp32cam-dev-himem]

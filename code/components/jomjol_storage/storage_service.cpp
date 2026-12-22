@@ -15,6 +15,7 @@
 #include "storage_port.h"
 
 #include "ClassLogFile.h"
+#include "fmt_int64.h"
 #include "manifest.h"
 #include "prealloc_image.h"
 #include "prealloc_text.h"
@@ -452,8 +453,8 @@ void json_kv_str(std::string &out, const char *key, const std::string &value)
 
 void json_kv_u64(std::string &out, const char *key, uint64_t value)
 {
-    char num[24];
-    snprintf(num, sizeof(num), "%" PRIu64, value);
+    char num[FMT_INT64_LEN];   // no PRIu64 in the ROM printf (fmt_int64.h)
+    fmt_u64(num, value);
     out += '"';
     out += key;
     out += "\":";

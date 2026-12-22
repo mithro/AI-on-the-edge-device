@@ -84,12 +84,47 @@ NVS at once. Stock never reconfigures a connected station. Rules now:
   esp_wifi_start, hostname + mDNS. Fork additions in between, all before esp_wifi_start: reading the
   driver's stored STA settings (esp_wifi_get_config), set_storage(RAM) for settings on trial, and
   the static IP / DNS settings (stock sets them around esp_wifi_init; same netif, same effect).
-- GET /api/v1/wifi (JSON, no SSID / password / BSSID): RSSI, channel, negotiated phy mode, AP
-  b/g/n flags, protocol bitmap, bandwidth, power-save mode (esp_wifi_get_ps), listen interval,
+- GET /api/v1/wifi (JSON, no SSID / password / BSSID): RSSI, channel, the AP's HT secondary
+  channel (`ap_second_channel`, from its beacon) and the one esp_wifi_get_channel() reports
+  (`channel_second`), negotiated phy mode, AP b/g/n flags, protocol bitmap, channel width in use
+  (`bandwidth_in_use`, from the negotiated phy mode) and as configured (`bandwidth_configured`,
+  esp_wifi_get_bandwidth(): the driver default HT40 even when the AP runs 20 MHz, so it is not what
+  the link uses), power-save mode (esp_wifi_get_ps, its result by name and code), listen interval,
   PMF flags, counters of esp_wifi_set_config / esp_wifi_set_storage calls since boot and of those
   made while connected (must stay 0), disconnect events and the last reason, internal heap free /
   largest block / minimum, PSRAM free, uptime and the uptime of the first IP. The same numbers are
   logged once (INFO) 60 s after the first IP address (task wlan_diag).
+- Two traps of this build, both fixed in the diagnostics: the ROM printf (CONFIG_NEWLIB_NANO_FORMAT)
+  has no 64-bit conversions, so `%lld` / `%llu` / PRIu64 printed "ld" / "lu" (uptime_s was invalid
+  JSON, /api/v1/storage counters read "lu", and image index lines on card partition 3 started with
+  "ld," and were skipped): 64-bit values go through fmt_int64.h. And CONFIG_ESP_ERR_TO_NAME_LOOKUP=n
+  makes esp_err_to_name() return "UNKNOWN ERROR" for every code, ESP_OK included (the old
+  power_save_get_result): the diagnostics use diag_err_name.h.
+
+## Bench diagnostics (WiFi packet loss)
+A bench build (for now: the FreeRTOS run time counters cost app size and an esp_timer read per
+context switch, see code/sdkconfig.defaults) has two more endpoints, code/main/server_diag.cpp:
+- GET /api/v1/tasks[?window_ms=N]: per task the CPU time in an N ms window (default 1000, 0..10000;
+  0 = since boot, wraps every 71.6 min) as `run_us` and `cpu_permille` (of one core), core affinity,
+  current / base priority, state and `stack_min_free_bytes`; per core the idle share. The request
+  holds httpd for the window. Counters advance at context switches: a task that never leaves the
+  CPU in the window is under-counted.
+- GET /api/v1/diag: without parameters it only reads: camera (initialised, XCLK frequency
+  configured and as the LEDC timer runs, XCLK GPIO / LEDC timer / channel / duty, frame buffers,
+  PWDN GPIO), SDMMC host (requested and real clock, bus width configured / in use, host and slot
+  flags, pull-ups, pins), flash LED (GPIO, LEDC timer / channel / frequency / duty, whether it
+  shares SD D1: not in the 1-line mode this build uses), mDNS, SNTP, heap, uptime. Parameters
+  switch parts off until reboot (camera=init undoes camera=deinit); guarded as /api/v1/wifi?ps=
+  (basic auth, else basic_auth_host_ok()); all values are checked before anything changes (400);
+  they run in the order camera, sd, led, mdns, sntp, and `actions` gives each result and error code:
+  - `camera=deinit`: esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel) and the XCLK
+    LEDC timer paused; `camera=init`: PowerResetCamera() + InitCam() as at boot, then one frame grab.
+  - `sd=unmount`: every card partition unmounted (no flush, no card writes; partition 1 is read
+    only anyway), SDMMC host deinit, the slot's pins reset to GPIO inputs (CLK, CMD, D0, D3; D1 / D2
+    only in 4-line mode). The card stays unavailable until reboot.
+  - `led=off`: flash LED LEDC channel stopped (output low) and its timer paused.
+  - `mdns=off`: mdns_free(); `sntp=off`: esp_netif_sntp_deinit().
+  - httpd cannot be switched off (it serves the request).
 
 ## Removing the password from the card
 After the import, the card copy and any leftover wlan.ini.tmp / wlan.ini.bak on the card are

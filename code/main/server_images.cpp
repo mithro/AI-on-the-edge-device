@@ -13,6 +13,8 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
+#include "fmt_int64.h"
+
 #include "basic_auth.h"
 #include "prealloc_image.h"
 #include "sd_partitions.h"
@@ -232,7 +234,8 @@ static void list_line(ListState &st, const char *line, size_t len)
         st.out += ",";
     }
     char num[96];
-    snprintf(num, sizeof(num), "{\"time\":%lld,\"local\":\"", unix_time);
+    char time_str[FMT_INT64_LEN];   // no %lld in the ROM printf (fmt_int64.h)
+    snprintf(num, sizeof(num), "{\"time\":%s,\"local\":\"", fmt_i64(time_str, unix_time));
     st.out += num;
     st.out += local_time_string(unix_time);
     st.out += "\",\"kind\":\"";
@@ -568,8 +571,8 @@ static esp_err_t image_get_handler(httpd_req_t *req)
     }
 
     // Header values must stay valid until the response is sent.
-    char time_hdr[24];
-    snprintf(time_hdr, sizeof(time_hdr), "%lld", e.unix_time);
+    char time_hdr[FMT_INT64_LEN];   // no %lld in the ROM printf (fmt_int64.h)
+    fmt_i64(time_hdr, e.unix_time);
     std::string name_hdr;
     for (char c : e.name) {   // header-safe copy of the index name
         name_hdr += (c >= 0x20 && c < 0x7f && c != '"') ? c : '_';

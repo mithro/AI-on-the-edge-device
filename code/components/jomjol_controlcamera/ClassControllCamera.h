@@ -84,6 +84,12 @@ public:
 
     CCamera(void);
     esp_err_t InitCam(void);
+    // Bench diagnostics (GET /api/v1/diag?camera=deinit): esp_camera_deinit() (stops the I2S DMA, frees the frame
+    // buffers, stops the XCLK LEDC channel) and also pauses the XCLK LEDC timer. Marks the camera not initialised.
+    // *timer_pause_err: result of ledc_timer_pause(). InitCam() starts both again.
+    esp_err_t DeinitCam(esp_err_t *timer_pause_err);
+    // The esp_camera_init() settings this class uses (XCLK frequency, LEDC timer / channel, pins, frame buffers)
+    const camera_config_t *GetCameraConfig(void);
 
     void LightOnOff(bool status);
     void LEDOnOff(bool status);

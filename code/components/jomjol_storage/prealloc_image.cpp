@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "fmt_int64.h"
+
 namespace {
 
 const uint32_t SECTOR = 512;
@@ -395,8 +397,11 @@ bool PreallocImageStore::write_locked(time_t now, uint32_t slot, const Extent &e
     }
     std::string n = name;
     sanitize_field(n);
-    char head[64];
-    snprintf(head, sizeof(head), "%lld,", (long long)now);
+    // fmt_int64.h: "%lld" printed "ld" with the ROM printf, so index lines written by earlier
+    // builds of this fork start with "ld," and are skipped by parse_index_line().
+    char head[FMT_INT64_LEN + 1];
+    fmt_i64(head, (int64_t)now);
+    strcat(head, ",");
     char nums[32];
     snprintf(nums, sizeof(nums), ",%u,%u,", (unsigned)slot, (unsigned)len);
     return index_->append(now, std::string(head) + kind_ + nums + n);

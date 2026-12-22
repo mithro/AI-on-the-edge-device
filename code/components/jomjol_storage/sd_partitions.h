@@ -95,3 +95,34 @@ bool sd_partitions_path_part(const char *vfs_path, storage_part_t *part);
 // FatFS size information of a mounted partition (f_getfree; may scan the FAT once).
 esp_err_t sd_partitions_fs_info(storage_part_t part, uint64_t *total_bytes, uint64_t *free_bytes,
                                 uint32_t *cluster_bytes);
+
+// ---- Bench diagnostics (GET /api/v1/diag) ----
+
+struct sd_partitions_host_diag_t {
+    bool config_known;       // init_card() ran (the settings below are what it used)
+    bool host_up;            // SDMMC host driver running (card answered at boot, not shut down since)
+    bool diag_shutdown;      // sd_partitions_diag_shutdown() ran
+    bool card_present;
+    bool card_failed;        // card marked failed (or shut down): no card access
+    esp_err_t init_err;      // sd_partitions_init_error()
+    int slot;
+    int host_max_freq_khz;   // sdmmc_host_t.max_freq_khz requested
+    uint32_t host_flags;     // sdmmc_host_t.flags (SDMMC_HOST_FLAG_*)
+    int slot_width;          // sdmmc_slot_config_t.width requested
+    uint32_t slot_flags;     // sdmmc_slot_config_t.flags (SDMMC_SLOT_FLAG_*)
+    bool internal_pullup;    // SDMMC_SLOT_FLAG_INTERNAL_PULLUP (plus the manual D3 pull-up)
+    int slot_width_in_use;   // sdmmc_host_get_slot_width(), -1: host not running
+    int real_freq_khz;       // sdmmc_host_get_real_freq(), -1: host not running
+    int card_max_freq_khz;   // sdmmc_card_t.max_freq_khz, -1: no card
+    int card_bus_width;      // 1 << sdmmc_card_t.log_bus_width, -1: no card
+    bool card_is_ddr;
+    int gpio_clk, gpio_cmd, gpio_d0, gpio_d1, gpio_d2, gpio_d3;   // -1: not used
+};
+void sd_partitions_host_diag(sd_partitions_host_diag_t *out);
+
+// Unmount every card partition (no flush, no card writes), deinit the SDMMC host and reset the slot's
+// pins to plain GPIO inputs, for bench tests of what the card costs WiFi. The card stays unavailable
+// (marked failed) until reboot. ESP_ERR_TIMEOUT: a card access held the card for more than 30 s (shut
+// down anyway). *unmounted: partitions that were mounted; *host_deinit_err: sdmmc_host_deinit()
+// (ESP_ERR_INVALID_STATE: the host was not running); *pins_reset: pins given back.
+esp_err_t sd_partitions_diag_shutdown(int *unmounted, esp_err_t *host_deinit_err, int *pins_reset);

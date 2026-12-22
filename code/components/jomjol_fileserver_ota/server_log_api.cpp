@@ -11,6 +11,7 @@
 #include "esp_log.h"
 
 #include "basic_auth.h"
+#include "fmt_int64.h"
 #include "storage_paths.h"
 #include "storage_service.h"
 
@@ -107,8 +108,8 @@ esp_err_t log_api_send_day(httpd_req_t *req, const char *kind, long day, uint64_
     }
 
     std::string day_str = storage_day_format(day);
-    char next_str[24];
-    snprintf(next_str, sizeof(next_str), "%" PRIu64, end);
+    char next_str[FMT_INT64_LEN];   // no PRIu64 in the ROM printf (fmt_int64.h)
+    fmt_u64(next_str, end);
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Access-Control-Expose-Headers", "X-Log-Day, X-Log-Next-Offset");
@@ -135,8 +136,9 @@ esp_err_t log_api_send_day(httpd_req_t *req, const char *kind, long day, uint64_
             // Data already went out with 200: the status cannot change any more. End without
             // the final (empty) chunk and let httpd close the connection, so the client sees an
             // incomplete chunked body (an error), not a complete but silently cut log.
-            ESP_LOGW(TAG, "%s %s: read failed at offset %" PRIu64 ", connection closed", kind,
-                     day_str.c_str(), off);
+            char off_str[FMT_INT64_LEN];
+            ESP_LOGW(TAG, "%s %s: read failed at offset %s, connection closed", kind,
+                     day_str.c_str(), fmt_u64(off_str, off));
             ret = ESP_FAIL;
             break;
         }
@@ -147,8 +149,9 @@ esp_err_t log_api_send_day(httpd_req_t *req, const char *kind, long day, uint64_
                 free(buf);
                 return send_unavailable(req);
             }
-            ESP_LOGW(TAG, "%s %s: no progress at offset %" PRIu64 ", connection closed", kind,
-                     day_str.c_str(), off);
+            char off_str[FMT_INT64_LEN];
+            ESP_LOGW(TAG, "%s %s: no progress at offset %s, connection closed", kind,
+                     day_str.c_str(), fmt_u64(off_str, off));
             ret = ESP_FAIL;
             break;
         }

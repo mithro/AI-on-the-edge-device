@@ -1,0 +1,531 @@
+// Bench diagnostics for the WiFi packet loss hunt: see server_diag.h and docs-fork/wifi-in-flash.md
+// ("Bench diagnostics").
+//
+// No %lld / %llu / PRI*64 here: the ROM printf (CONFIG_NEWLIB_NANO_FORMAT) has no 64-bit conversions
+// (fmt_int64.h). No esp_err_to_name(): CONFIG_ESP_ERR_TO_NAME_LOOKUP=n makes it "UNKNOWN ERROR" for every
+// code (diag_err_name.h).
+#include "server_diag.h"
+
+#include <algorithm>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_camera.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_sntp.h"
+#include "esp_timer.h"
+#include "driver/gpio.h"
+#include "driver/ledc.h"
+#include "sdkconfig.h"
+
+#include "ClassControllCamera.h"
+#include "ClassLogFile.h"
+#include "basic_auth.h"
+#include "connect_wlan.h"
+#include "diag_err_name.h"
+#include "fmt_int64.h"
+#include "sd_partitions.h"
+#include "server_GPIO.h"
+#include "server_camera.h"
+#include "time_sntp.h"
+
+#include "../include/defines.h"
+
+static const char *TAG = "DIAG";
+
+static void json_escape_append(std::string &out, const char *s)
+{
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c == '"' || c == '\\') {
+            out += '\\';
+            out += (char)c;
+        } else if (c < 0x20 || c >= 0x7f) {
+            char esc[8];
+            snprintf(esc, sizeof(esc), "\\u%04x", c);
+            out += esc;
+        } else {
+            out += (char)c;
+        }
+    }
+}
+
+// Appends printf output (only %d %u %x %s %ld %lu: see the top of this file)
+static void appendf(std::string &out, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void appendf(std::string &out, const char *fmt, ...)
+{
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return;
+    }
+    if ((size_t)n < sizeof(buf)) {
+        out.append(buf, (size_t)n);
+        return;
+    }
+    std::string big((size_t)n + 1, '\0');   // longer than buf: format again into a big enough buffer
+    va_start(ap, fmt);
+    vsnprintf(&big[0], big.size(), fmt, ap);
+    va_end(ap);
+    out.append(big.c_str(), (size_t)n);
+}
+
+static void append_err(std::string &out, const char *key, esp_err_t err)
+{
+    char name[DIAG_ERR_NAME_LEN];
+    appendf(out, "\"%s\":\"%s\",\"%s_code\":%d", key, diag_err_name(err, name), key, (int)err);
+}
+
+static esp_err_t send_json(httpd_req_t *req, const std::string &out)
+{
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_send(req, out.c_str(), out.length());
+}
+
+// Query string of the request ("" if none); false: the query could not be read
+static bool get_query(httpd_req_t *req, std::string &query)
+{
+    query.clear();
+    size_t len = httpd_req_get_url_query_len(req);
+    if (len == 0) {
+        return true;
+    }
+    query.assign(len + 1, '\0');
+    if (httpd_req_get_url_query_str(req, &query[0], query.size()) != ESP_OK) {
+        return false;
+    }
+    query.resize(strlen(query.c_str()));
+    return true;
+}
+
+// Value of key in the query: 1 found (in val), 0 absent, -1 present but unreadable (too long)
+static int query_value(const std::string &query, const char *key, char *val, size_t val_len)
+{
+    if (query.empty()) {
+        return 0;
+    }
+    esp_err_t err = httpd_query_key_value(query.c_str(), key, val, val_len);
+    if (err == ESP_ERR_NOT_FOUND) {
+        return 0;
+    }
+    return err == ESP_OK ? 1 : -1;
+}
+
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * GET /api/v1/tasks[?window_ms=N]
+ *
+ * Per task: CPU time in the window (two uxTaskGetSystemState() snapshots N ms apart, default 1000, 0..10000; 0 = since
+ * boot, which wraps every 71.6 min with the 32-bit microsecond counter), core affinity, current and base priority,
+ * state and the stack high-water mark (minimum free stack since the task started, bytes). Per core: idle share.
+ * cpu_permille is per mille of one core (all tasks add up to about 2000 on the two cores). The counters advance at
+ * context switches, so a task that has not left the CPU since the window started is under-counted. The request
+ * holds this httpd task (core 1) for the window. Needs CONFIG_FREERTOS_USE_TRACE_FACILITY and
+ * CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS (sdkconfig.defaults), else 501. */
+
+#if defined(CONFIG_FREERTOS_USE_TRACE_FACILITY) && defined(CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS)
+
+struct TaskSnapshot {
+    TaskStatus_t *tasks = nullptr;
+    UBaseType_t count = 0;
+    configRUN_TIME_COUNTER_TYPE total = 0;   // portGET_RUN_TIME_COUNTER_VALUE(): esp_timer microseconds
+    TaskSnapshot() = default;
+    TaskSnapshot(const TaskSnapshot &) = delete;
+    TaskSnapshot &operator=(const TaskSnapshot &) = delete;
+    ~TaskSnapshot() { free(tasks); }
+};
+
+static bool take_snapshot(TaskSnapshot &s)
+{
+    for (int attempt = 0; attempt < 3; attempt++) {
+        UBaseType_t cap = uxTaskGetNumberOfTasks() + 4;   // room for tasks created meanwhile
+        free(s.tasks);
+        s.tasks = static_cast<TaskStatus_t *>(malloc(cap * sizeof(TaskStatus_t)));
+        if (!s.tasks) {
+            s.count = 0;
+            return false;
+        }
+        s.count = uxTaskGetSystemState(s.tasks, cap, &s.total);   // 0: array too small
+        if (s.count > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *task_state_name(eTaskState st)
+{
+    switch (st) {
+        case eRunning:   return "running";
+        case eReady:     return "ready";
+        case eBlocked:   return "blocked";
+        case eSuspended: return "suspended";
+        case eDeleted:   return "deleted";
+        default:         return "invalid";
+    }
+}
+
+static unsigned permille(uint32_t part, uint32_t whole)
+{
+    return whole ? (unsigned)(((uint64_t)part * 1000u + whole / 2) / whole) : 0u;
+}
+
+static esp_err_t tasks_api_handler(httpd_req_t *req)
+{
+    std::string query;
+    if (!get_query(req, query)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid query string");
+    }
+    int window_ms = 1000;
+    char val[12];
+    int q = query_value(query, "window_ms", val, sizeof(val));
+    if (q != 0) {
+        char *end = nullptr;
+        long v = (q > 0) ? strtol(val, &end, 10) : -1;
+        if (q < 0 || end == val || *end != '\0' || v < 0 || v > 10000) {
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "window_ms: 0 (since boot) to 10000");
+        }
+        window_ms = (int)v;
+    }
+
+    TaskSnapshot first;
+    TaskSnapshot second;
+    if (window_ms > 0) {
+        if (!take_snapshot(first)) {
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+        }
+        vTaskDelay(pdMS_TO_TICKS(window_ms));
+    }
+    if (!take_snapshot(second)) {
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "out of memory");
+    }
+
+    // Time and per-task counters in the window (unsigned differences: right across one 32-bit wrap)
+    const uint32_t span = (uint32_t)(second.total - (window_ms > 0 ? first.total : 0));
+    std::vector<uint32_t> run(second.count, 0);
+    std::vector<bool> fresh(second.count, false);
+    for (UBaseType_t i = 0; i < second.count; i++) {
+        const TaskStatus_t &t = second.tasks[i];
+        uint32_t before = 0;
+        bool found = (window_ms == 0);
+        for (UBaseType_t j = 0; !found && j < first.count; j++) {
+            if (first.tasks[j].xHandle == t.xHandle && first.tasks[j].xTaskNumber == t.xTaskNumber) {
+                before = (uint32_t)first.tasks[j].ulRunTimeCounter;
+                found = true;
+            }
+        }
+        run[i] = (uint32_t)t.ulRunTimeCounter - before;
+        fresh[i] = !found;   // created in the window: its whole counter counts
+    }
+    std::vector<UBaseType_t> order(second.count);
+    for (UBaseType_t i = 0; i < second.count; i++) {
+        order[i] = i;
+    }
+    std::sort(order.begin(), order.end(), [&run](UBaseType_t a, UBaseType_t b) { return run[a] > run[b]; });
+
+    std::string out;
+    out.reserve(256 + (size_t)second.count * 200);
+    char up[FMT_INT64_LEN];
+    appendf(out, "{\"window_ms\":%d,\"measured_us\":%lu,\"counter\":\"esp_timer us, %u bit\",\"uptime_s\":%s,"
+            "\"task_count\":%u,\"cores\":[",
+            window_ms, (unsigned long)span, (unsigned)(sizeof(configRUN_TIME_COUNTER_TYPE) * 8),
+            fmt_i64(up, esp_timer_get_time() / 1000000), (unsigned)second.count);
+    for (int core = 0; core < configNUMBER_OF_CORES; core++) {
+        TaskHandle_t idle = xTaskGetIdleTaskHandleForCore(core);
+        uint32_t idle_run = 0;
+        for (UBaseType_t i = 0; i < second.count; i++) {
+            if (second.tasks[i].xHandle == idle) {
+                idle_run = run[i];
+            }
+        }
+        unsigned idle_pm = std::min(permille(idle_run, span), 1000u);
+        appendf(out, "%s{\"core\":%d,\"idle_permille\":%u,\"busy_permille\":%u}", core ? "," : "", core, idle_pm,
+                1000u - idle_pm);
+    }
+    out += "],\"tasks\":[";
+    for (UBaseType_t k = 0; k < second.count; k++) {
+        const UBaseType_t i = order[k];
+        const TaskStatus_t &t = second.tasks[i];
+        out += k ? ",{\"name\":\"" : "{\"name\":\"";
+        json_escape_append(out, t.pcTaskName ? t.pcTaskName : "");
+        out += "\",\"core\":";
+#if configTASKLIST_INCLUDE_COREID
+        if (t.xCoreID == tskNO_AFFINITY) {
+            out += "\"any\"";
+        } else {
+            appendf(out, "%d", (int)t.xCoreID);
+        }
+#else
+        out += "\"unknown\"";   // needs CONFIG_FREERTOS_VTASKLIST_INCLUDE_COREID
+#endif
+        appendf(out, ",\"prio\":%u,\"base_prio\":%u,\"state\":\"%s\",\"run_us\":%lu,\"cpu_permille\":%u,"
+                "\"stack_min_free_bytes\":%lu,\"num\":%u%s}",
+                (unsigned)t.uxCurrentPriority, (unsigned)t.uxBasePriority, task_state_name(t.eCurrentState),
+                (unsigned long)run[i], permille(run[i], span), (unsigned long)t.usStackHighWaterMark,
+                (unsigned)t.xTaskNumber, fresh[i] ? ",\"new_in_window\":true" : "");
+    }
+    out += "]}";
+    return send_json(req, out);
+}
+
+#else
+
+static esp_err_t tasks_api_handler(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "501 Not Implemented");
+    return send_json(req, "{\"error\":\"built without CONFIG_FREERTOS_USE_TRACE_FACILITY and "
+                          "CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS\"}");
+}
+
+#endif
+
+
+/* ------------------------------------------------------------------------------------------------------------------
+ * GET /api/v1/diag[?camera=deinit|init&sd=unmount&led=off&mdns=off&sntp=off]
+ *
+ * Without parameters: reads only. The state of the parts that could disturb WiFi: camera (XCLK frequency, LEDC
+ * timer / channel, initialised), SDMMC host (frequency, bus width, flags, pull-ups), flash LED (LEDC on FLASH_GPIO),
+ * mDNS, SNTP, httpd.
+ * Each parameter changes state until reboot (camera=init undoes camera=deinit) and is guarded like /api/v1/wifi?ps=
+ * and /reboot: basic auth if set, else the Host header must name this device (basic_auth_host_ok()). Several may be
+ * given; they run in the order camera, sd, led, mdns, sntp, and "actions" says what each did and its error codes.
+ * Unknown values: 400, nothing changed. The web server itself cannot be switched off (it serves this request).
+ *   camera=deinit  esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel stopped) + XCLK LEDC timer paused
+ *   camera=init    PowerResetCamera() + Camera.InitCam() (the boot path, XCLK timer resumed) + one frame grab
+ *   sd=unmount     all card partitions unmounted (no flush, no card writes), SDMMC host deinit, slot pins reset;
+ *                  the card stays unavailable until reboot
+ *   led=off        flash LED off: its LEDC channel stopped (output low) and its LEDC timer paused
+ *   mdns=off       mdns_free(), no mDNS until reboot
+ *   sntp=off       esp_netif_sntp_deinit(), no SNTP until reboot */
+
+struct DiagRequest {
+    const char *key;
+    char value[12];
+    int present;   // query_value(): 1, 0, -1
+};
+
+static void diag_camera(std::string &out, bool init)
+{
+    if (!init) {
+        esp_err_t pause_err = ESP_ERR_INVALID_STATE;
+        const bool was = Camera.getCameraInitSuccessful();
+        esp_err_t err = Camera.DeinitCam(&pause_err);
+        appendf(out, "{\"param\":\"camera\",\"value\":\"deinit\",\"was_initialised\":%s,", was ? "true" : "false");
+        append_err(out, "deinit_result", err);
+        out += ",";
+        append_err(out, "xclk_timer_pause_result", pause_err);
+        out += "}";
+        return;
+    }
+    PowerResetCamera();   // as at boot (main.cpp): power down line low-high-low, 2 s
+    esp_err_t err = Camera.InitCam();
+    bool fb_ok = false;
+    if (err == ESP_OK) {
+        fb_ok = Camera.testCamera();
+    }
+    LogFile.WriteToFile(err == ESP_OK ? ESP_LOG_INFO : ESP_LOG_ERROR, TAG,
+                        std::string("Camera init via /api/v1/diag: ") + (err == ESP_OK ? "OK" : "failed") +
+                        (err == ESP_OK ? (fb_ok ? ", frame grab OK" : ", frame grab failed") : ""));
+    out += "{\"param\":\"camera\",\"value\":\"init\",";
+    append_err(out, "init_result", err);
+    appendf(out, ",\"frame_grab_ok\":%s}", fb_ok ? "true" : "false");
+}
+
+static void diag_sd_unmount(std::string &out)
+{
+    int unmounted = 0;
+    int pins = 0;
+    esp_err_t host_err = ESP_ERR_INVALID_STATE;
+    esp_err_t err = sd_partitions_diag_shutdown(&unmounted, &host_err, &pins);
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "SD card unmounted, SDMMC host shut down via /api/v1/diag (" +
+                        std::to_string(unmounted) + " partitions), until reboot");
+    out += "{\"param\":\"sd\",\"value\":\"unmount\",";
+    append_err(out, "result", err);
+    appendf(out, ",\"partitions_unmounted\":%d,", unmounted);
+    append_err(out, "host_deinit_result", host_err);
+    appendf(out, ",\"pins_reset\":%d}", pins);
+}
+
+static void diag_led_off(std::string &out)
+{
+    out += "{\"param\":\"led\",\"value\":\"off\",";
+    GpioHandler *gpioHandler = gpio_handler_get();
+    const bool via_gpio_handler = (gpioHandler != NULL) && gpioHandler->isEnabled();
+    if (via_gpio_handler) {
+        gpioHandler->flashLightEnable(false);   // a flash LED configured in [GPIO]
+    }
+    appendf(out, "\"gpio_handler_flash_off\":%s,", via_gpio_handler ? "true" : "false");
+#ifdef USE_PWM_LEDFLASH
+    esp_err_t stop_err = ledc_stop(LEDC_MODE, LEDC_CHANNEL, 0);   // output held low
+    esp_err_t pause_err = ledc_timer_pause(LEDC_MODE, LEDC_TIMER);
+    append_err(out, "ledc_stop_result", stop_err);
+    out += ",";
+    append_err(out, "ledc_timer_pause_result", pause_err);
+#else
+    esp_err_t err = gpio_set_level(FLASH_GPIO, 0);
+    append_err(out, "gpio_set_level_result", err);
+#endif
+    out += "}";
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Flash LED PWM stopped via /api/v1/diag, until reboot");
+}
+
+static void diag_status(std::string &out)
+{
+    char up[FMT_INT64_LEN];
+
+    // Camera
+    const camera_config_t *cfg = Camera.GetCameraConfig();
+    sensor_t *sensor = esp_camera_sensor_get();
+    appendf(out, "\"camera\":{\"initialised\":%s,\"driver_running\":%s,\"sensor_pid\":%d,",
+            Camera.getCameraInitSuccessful() ? "true" : "false", sensor ? "true" : "false",
+            sensor ? (int)sensor->id.PID : -1);
+    appendf(out, "\"xclk_hz_configured\":%d,\"xclk_ledc_timer_hz\":%lu,\"xclk_gpio\":%d,\"xclk_ledc_timer\":%d,"
+            "\"xclk_ledc_channel\":%d,\"xclk_ledc_duty\":%ld,",
+            cfg->xclk_freq_hz, (unsigned long)ledc_get_freq(LEDC_LOW_SPEED_MODE, cfg->ledc_timer), (int)cfg->pin_xclk,
+            (int)cfg->ledc_timer, (int)cfg->ledc_channel,
+            (long)(int32_t)ledc_get_duty(LEDC_LOW_SPEED_MODE, cfg->ledc_channel));
+    appendf(out, "\"fb_count\":%u,\"fb_in_psram\":%s,\"grab_mode\":%d,\"pixel_format\":%d,\"frame_size\":%d,"
+            "\"jpeg_quality\":%d,\"pwdn_gpio\":%d},",
+            (unsigned)cfg->fb_count, cfg->fb_location == CAMERA_FB_IN_PSRAM ? "true" : "false", (int)cfg->grab_mode,
+            (int)cfg->pixel_format, (int)cfg->frame_size, cfg->jpeg_quality, (int)cfg->pin_pwdn);
+
+    // SDMMC host
+    sd_partitions_host_diag_t sd;
+    sd_partitions_host_diag(&sd);
+    appendf(out, "\"sdmmc\":{\"config_known\":%s,\"host_running\":%s,\"shut_down_by_diag\":%s,\"card_present\":%s,"
+            "\"card_failed\":%s,",
+            sd.config_known ? "true" : "false", sd.host_up ? "true" : "false", sd.diag_shutdown ? "true" : "false",
+            sd.card_present ? "true" : "false", sd.card_failed ? "true" : "false");
+    append_err(out, "init_result", sd.init_err);
+    appendf(out, ",\"slot\":%d,\"max_freq_khz\":%d,\"real_freq_khz\":%d,\"card_max_freq_khz\":%d,"
+            "\"bus_width_configured\":%d,\"bus_width_in_use\":%d,\"card_bus_width\":%d,\"card_ddr\":%s,",
+            sd.slot, sd.host_max_freq_khz, sd.real_freq_khz, sd.card_max_freq_khz, sd.slot_width,
+            sd.slot_width_in_use, sd.card_bus_width, sd.card_is_ddr ? "true" : "false");
+    appendf(out, "\"host_flags\":\"0x%lx\",\"slot_flags\":\"0x%lx\",\"internal_pullups\":%s,\"d3_extra_pullup\":%s,"
+            "\"gpio\":{\"clk\":%d,\"cmd\":%d,\"d0\":%d,\"d1\":%d,\"d2\":%d,\"d3\":%d}},",
+            (unsigned long)sd.host_flags, (unsigned long)sd.slot_flags, sd.internal_pullup ? "true" : "false",
+            sd.config_known ? "true" : "false",   // init_card(): gpio_set_pull_mode(D3) for AI-Thinker clones
+            sd.gpio_clk, sd.gpio_cmd, sd.gpio_d0, sd.gpio_d1, sd.gpio_d2, sd.gpio_d3);
+
+    // Flash LED
+#ifdef USE_PWM_LEDFLASH
+    GpioHandler *gpioHandler = gpio_handler_get();
+    appendf(out, "\"flash_led\":{\"gpio\":%d,\"pwm\":true,\"ledc_timer\":%d,\"ledc_channel\":%d,\"ledc_timer_hz\":%lu,"
+            "\"ledc_duty\":%ld,\"intensity\":%d,\"gpio_handler_enabled\":%s,\"shares_sd_d1\":%s},",
+            (int)FLASH_GPIO, (int)LEDC_TIMER, (int)LEDC_CHANNEL, (unsigned long)ledc_get_freq(LEDC_MODE, LEDC_TIMER),
+            (long)(int32_t)ledc_get_duty(LEDC_MODE, LEDC_CHANNEL), Camera.LedIntensity,
+            (gpioHandler != NULL && gpioHandler->isEnabled()) ? "true" : "false",
+            ((int)FLASH_GPIO == (int)GPIO_SDCARD_D1) ? "true" : "false");
+#else
+    appendf(out, "\"flash_led\":{\"gpio\":%d,\"pwm\":false,\"level\":%d},", (int)FLASH_GPIO,
+            gpio_get_level(FLASH_GPIO));
+#endif
+
+    appendf(out, "\"mdns\":{\"running\":%s},\"sntp\":{\"enabled\":%s},"
+            "\"httpd\":{\"running\":true,\"switchable\":false},",
+            WlanMdnsRunning() ? "true" : "false", esp_sntp_enabled() ? "true" : "false");
+    appendf(out, "\"heap_internal_free\":%u,\"heap_internal_largest\":%u,\"psram_free\":%u,\"uptime_s\":%s",
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM), fmt_i64(up, esp_timer_get_time() / 1000000));
+}
+
+static esp_err_t diag_api_handler(httpd_req_t *req)
+{
+    std::string query;
+    if (!get_query(req, query)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid query string");
+    }
+    DiagRequest camera = {"camera", {}, 0};
+    DiagRequest sd = {"sd", {}, 0};
+    DiagRequest led = {"led", {}, 0};
+    DiagRequest mdns = {"mdns", {}, 0};
+    DiagRequest sntp = {"sntp", {}, 0};
+    DiagRequest *all[] = {&camera, &sd, &led, &mdns, &sntp};
+    bool any = false;
+    for (DiagRequest *r : all) {
+        r->present = query_value(query, r->key, r->value, sizeof(r->value));
+        any = any || (r->present != 0);
+    }
+    if (any && !basic_auth_host_ok(req)) {
+        return basic_auth_send_host_rejected(req);
+    }
+    // Check every value before changing anything
+    const bool bad = (camera.present < 0) || (camera.present > 0 && strcmp(camera.value, "deinit") != 0 &&
+                                                strcmp(camera.value, "init") != 0) ||
+                     (sd.present < 0) || (sd.present > 0 && strcmp(sd.value, "unmount") != 0) ||
+                     (led.present < 0) || (led.present > 0 && strcmp(led.value, "off") != 0) ||
+                     (mdns.present < 0) || (mdns.present > 0 && strcmp(mdns.value, "off") != 0) ||
+                     (sntp.present < 0) || (sntp.present > 0 && strcmp(sntp.value, "off") != 0);
+    if (bad) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                   "values: camera=deinit|init, sd=unmount, led=off, mdns=off, sntp=off");
+    }
+
+    std::string out = "{\"actions\":[";
+    bool first = true;
+    auto sep = [&out, &first]() {
+        if (!first) {
+            out += ",";
+        }
+        first = false;
+    };
+    if (camera.present > 0) {
+        sep();
+        diag_camera(out, strcmp(camera.value, "init") == 0);
+    }
+    if (sd.present > 0) {
+        sep();
+        diag_sd_unmount(out);
+    }
+    if (led.present > 0) {
+        sep();
+        diag_led_off(out);
+    }
+    if (mdns.present > 0) {
+        sep();
+        appendf(out, "{\"param\":\"mdns\",\"value\":\"off\",\"was_running\":%s}", WlanDiagMdnsOff() ? "true" : "false");
+    }
+    if (sntp.present > 0) {
+        sep();
+        appendf(out, "{\"param\":\"sntp\",\"value\":\"off\",\"was_running\":%s}",
+                time_sntp_diag_stop() ? "true" : "false");
+    }
+    out += "],";
+    diag_status(out);
+    out += "}";
+    return send_json(req, out);
+}
+
+
+void register_server_diag_uri(httpd_handle_t server)
+{
+    httpd_uri_t tasks_uri = {};
+    tasks_uri.uri = "/api/v1/tasks";
+    tasks_uri.method = HTTP_GET;
+    tasks_uri.handler = APPLY_BASIC_AUTH_FILTER(tasks_api_handler);
+    if (httpd_register_uri_handler(server, &tasks_uri) != ESP_OK) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cannot register /api/v1/tasks (raise max_uri_handlers?)");
+    }
+
+    // Read-only without parameters; with parameters the handler checks basic_auth_host_ok() (as /api/v1/wifi?ps=)
+    httpd_uri_t diag_uri = {};
+    diag_uri.uri = "/api/v1/diag";
+    diag_uri.method = HTTP_GET;
+    diag_uri.handler = APPLY_BASIC_AUTH_FILTER(diag_api_handler);
+    if (httpd_register_uri_handler(server, &diag_uri) != ESP_OK) {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Cannot register /api/v1/diag (raise max_uri_handlers?)");
+    }
+}

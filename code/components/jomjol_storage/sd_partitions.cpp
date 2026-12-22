@@ -24,6 +24,7 @@
 #include "driver/sdmmc_host.h"
 #include "driver/gpio.h"
 
+#include "fmt_int64.h"
 #include "storage_paths.h"
 #include "../../include/defines.h"
 
@@ -63,6 +64,14 @@ uint8_t *s_bounce = nullptr;
 constexpr int k_fail_limit = 3;
 volatile bool s_card_failed = false;
 int s_consecutive_errors = 0;        // protected by s_card_mutex
+
+// Bench diagnostics (sd_partitions_host_diag / sd_partitions_diag_shutdown, GET /api/v1/diag): the host
+// and slot settings init_card() used, and whether the SDMMC host driver is running.
+sdmmc_host_t s_host_cfg = {};
+sdmmc_slot_config_t s_slot_cfg = {};
+bool s_host_cfg_set = false;
+bool s_host_up = false;              // host and slot initialised and the card answered (not deinit since)
+bool s_diag_shutdown = false;        // sd_partitions_diag_shutdown() ran
 
 bool part_ok(storage_part_t part)
 {
@@ -311,6 +320,9 @@ esp_err_t init_card(sdmmc_host_t &host)
     // AI-Thinker clones (it prevents init failures and reboot loops on those boards).
     slot_config.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
     gpio_set_pull_mode(GPIO_SDCARD_D3, GPIO_PULLUP_ONLY);
+    s_host_cfg = host;
+    s_slot_cfg = slot_config;
+    s_host_cfg_set = true;
 
     esp_err_t err = (*host.init)();
     if (err != ESP_OK) {
@@ -343,6 +355,7 @@ esp_err_t init_card(sdmmc_host_t &host)
         return ESP_ERR_NOT_SUPPORTED;
     }
     s_card = card;
+    s_host_up = true;
     return ESP_OK;
 }
 
@@ -396,8 +409,9 @@ esp_err_t parse_mbr()
             continue;
         }
         if (e[i].start == 0 || e[i].count == 0 || (uint64_t)e[i].start + e[i].count > capacity) {
-            ESP_LOGE(TAG, "partition %d out of range (start %" PRIu32 ", %" PRIu32 " sectors, card %" PRIu64 ")",
-                     i + 1, e[i].start, e[i].count, capacity);
+            char cap_str[FMT_INT64_LEN];   // no PRIu64 in the ROM printf (fmt_int64.h)
+            ESP_LOGE(TAG, "partition %d out of range (start %" PRIu32 ", %" PRIu32 " sectors, card %s)",
+                     i + 1, e[i].start, e[i].count, fmt_u64(cap_str, capacity));
             continue;
         }
         e[i].ok = true;
@@ -535,6 +549,9 @@ bool sd_partitions_long_wait(void)
 
 esp_err_t sd_partitions_init(void)
 {
+    if (s_diag_shutdown) {
+        return ESP_ERR_INVALID_STATE;   // shut down for a bench test: only a reboot brings the card back
+    }
     if (s_card) {
         return ESP_OK;   // already done
     }
@@ -793,4 +810,114 @@ esp_err_t sd_partitions_fs_info(storage_part_t part, uint64_t *total_bytes, uint
         *cluster_bytes = (uint32_t)clbytes;
     }
     return ESP_OK;
+}
+
+// ---- Bench diagnostics (GET /api/v1/diag) ----
+
+void sd_partitions_host_diag(sd_partitions_host_diag_t *out)
+{
+    if (!out) {
+        return;
+    }
+    *out = {};
+    out->config_known = s_host_cfg_set;
+    out->host_up = s_host_up;
+    out->diag_shutdown = s_diag_shutdown;
+    out->card_present = s_card != nullptr;
+    out->card_failed = s_card_failed;
+    out->init_err = s_init_err;
+    out->real_freq_khz = -1;
+    out->card_max_freq_khz = -1;
+    out->card_bus_width = -1;
+    out->slot_width_in_use = -1;
+    if (s_host_cfg_set) {
+        out->slot = s_host_cfg.slot;
+        out->host_max_freq_khz = s_host_cfg.max_freq_khz;
+        out->host_flags = s_host_cfg.flags;
+        out->slot_width = s_slot_cfg.width;
+        out->slot_flags = s_slot_cfg.flags;
+        out->internal_pullup = (s_slot_cfg.flags & SDMMC_SLOT_FLAG_INTERNAL_PULLUP) != 0;
+    }
+    out->gpio_clk = GPIO_SDCARD_CLK;
+    out->gpio_cmd = GPIO_SDCARD_CMD;
+    out->gpio_d0 = GPIO_SDCARD_D0;
+    out->gpio_d1 = GPIO_SDCARD_D1;
+    out->gpio_d2 = GPIO_SDCARD_D2;
+    out->gpio_d3 = GPIO_SDCARD_D3;
+    if (s_host_up && s_host_cfg_set) {
+        out->slot_width_in_use = (int)sdmmc_host_get_slot_width(s_host_cfg.slot);
+        int khz = 0;
+        if (sdmmc_host_get_real_freq(s_host_cfg.slot, &khz) == ESP_OK) {
+            out->real_freq_khz = khz;
+        }
+    }
+    const sdmmc_card_t *card = s_card;
+    if (card) {
+        out->card_max_freq_khz = card->max_freq_khz;
+        out->card_bus_width = 1 << card->log_bus_width;
+        out->card_is_ddr = card->is_ddr != 0;
+    }
+}
+
+esp_err_t sd_partitions_diag_shutdown(int *unmounted, esp_err_t *host_deinit_err, int *pins_reset)
+{
+    if (unmounted) {
+        *unmounted = 0;
+    }
+    if (host_deinit_err) {
+        *host_deinit_err = ESP_ERR_INVALID_STATE;
+    }
+    if (pins_reset) {
+        *pins_reset = 0;
+    }
+    // Wait (as a write would) for a card access in progress, then keep everyone else out.
+    const bool locked = lock_card(k_write_lock_ticks);
+    s_diag_shutdown = true;
+    s_card_failed = true;   // every user now sees no card: partitions unmounted, raw I/O refused
+
+    // Unmount without flushing or writing anything (partition 1 is read only anyway; data the storage
+    // service has not written yet is dropped). f_mount(NULL) does no card I/O.
+    for (int i = 0; i < STORAGE_PART_COUNT; i++) {
+        part_state_t &p = s_parts[i];
+        if (p.info.mounted && unmounted) {
+            (*unmounted)++;
+        }
+        if (p.info.mounted || p.fs || p.info.pdrv != FF_DRV_NOT_USED) {
+            unmount_part(p, (storage_part_t)i);
+        }
+        p.valid = false;
+    }
+    heap_caps_free(s_bounce);
+    s_bounce = nullptr;
+
+    esp_err_t herr = ESP_ERR_INVALID_STATE;   // the host was not running (no card at boot)
+    if (s_host_up) {
+        herr = sdmmc_host_deinit();          // frees the interrupt, stops the card clock and the module clock
+        s_host_up = false;
+    }
+    if (host_deinit_err) {
+        *host_deinit_err = herr;
+    }
+    // Free the slot's pins: back to plain GPIO inputs (gpio_reset_pin: input, pull-up). D1 / D2 only in
+    // 4-line mode (in 1-line mode GPIO4 / GPIO12 belong to the flash LED / others, not to the card).
+    if (s_host_cfg_set) {
+        gpio_num_t pins[6] = {GPIO_SDCARD_CLK, GPIO_SDCARD_CMD, GPIO_SDCARD_D0, GPIO_SDCARD_D3, GPIO_NUM_NC,
+                              GPIO_NUM_NC};
+        if (s_slot_cfg.width >= 4) {
+            pins[4] = (gpio_num_t)GPIO_SDCARD_D1;
+            pins[5] = (gpio_num_t)GPIO_SDCARD_D2;
+        }
+        for (gpio_num_t pin : pins) {
+            if (pin != GPIO_NUM_NC && gpio_reset_pin(pin) == ESP_OK && pins_reset) {
+                (*pins_reset)++;
+            }
+        }
+    }
+    free(s_card);
+    s_card = nullptr;
+    if (locked) {
+        unlock_card();
+    }
+    ESP_LOGW(TAG, "SD card unmounted and SDMMC host shut down for a bench test (until reboot)");
+    return locked ? ESP_OK : ESP_ERR_TIMEOUT;
 }
