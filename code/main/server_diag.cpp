@@ -526,10 +526,11 @@ static void diag_status(std::string &out)
             idle.settleOverrideMs, (unsigned long)idle.wakes, (unsigned long)idle.lightWakes,
             (unsigned long)idle.lightWakeFallbacks, (unsigned long)idle.lightWakeRegsLost,
             (unsigned long)idle.wakeFailures, (unsigned long)idle.sleeps, idle.lastWakeMs, idle.maxWakeMs);
-    appendf(out, "\"preview_pending\":%s,\"reboot_guard\":{\"fallback_camera_on\":%s,\"wake_reboots_at_boot\":%lu,"
-            "\"flow_wake_fails_in_row\":%d}}},",
+    appendf(out, "\"preview_pending\":%s,\"reboot_guard\":{\"fallback_camera_on\":%s,\"probation\":%s,"
+            "\"wake_reboots_at_boot\":%lu,\"guard_reboot_at_boot\":%s,\"flow_wake_fails_in_row\":%d}}},",
             idle.previewPending ? "true" : "false", idle.fallback ? "true" : "false",
-            (unsigned long)idle.guardRebootsAtBoot, idle.flowWakeFailsInRow);
+            idle.probation ? "true" : "false", (unsigned long)idle.guardRebootsAtBoot,
+            idle.guardRebootAtBoot ? "true" : "false", idle.flowWakeFailsInRow);
 
     // SDMMC host
     sd_partitions_host_diag_t sd;

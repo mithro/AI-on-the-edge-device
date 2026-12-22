@@ -113,15 +113,19 @@ static volatile int lastWakeMs = 0;
 static volatile int maxWakeMs = 0;
 
 // Reboot-loop guard (CheckWakeRebootGuard()): flow captures whose wake failed reboot only on the second one in a row
-// (the first skips the round); after CAMERA_WAKE_GUARD_REBOOTS such reboots in a row the next boot runs the camera
-// always on at 20 MHz (fallback). The count survives esp_restart() (RTC_NOINIT); a power-on clears it.
+// (the first skips the round); such a reboot (a guard reboot) raises the count and sets the guard-reboot flag just
+// before it. After CAMERA_WAKE_GUARD_REBOOTS guard reboots in a row the next boot runs the camera always on at
+// 20 MHz (fallback). Count and flag survive esp_restart() and panic / watchdog resets (RTC_NOINIT); a power-on clears
+// both. The flag is read and cleared once at every boot (ReadWakeGuardBootState(), first thing in app_main), so only
+// the boot right after a guard reboot sees it.
 // In fallback the count is kept. After CAMERA_WAKE_GUARD_RECOVER_ROUNDS flow rounds with an image or
 // CAMERA_WAKE_GUARD_RECOVER_US (camera_wake_check.h), whichever comes first, FlowRoundDone() turns the configured
 // idle mode and XCLK back on at runtime (probation). The count is still kept, so a wake failure that reboots again
 // (count + 1) brings the next boot straight back to fallback. After the same period in probation it is cleared.
-// Outside fallback and probation a flow round with an image clears it.
+// An ordinary reboot (config save, OTA, /reboot, crash: no flag) in fallback or probation boots into probation
+// (cameraWakeGuardBootMode()): the fallback's 24 h do not start again. Outside fallback and probation a flow round with
+// an image clears the count.
 #define CAMERA_WAKE_GUARD_MAGIC 0x43574B47u   // "CWKG"
-#define CAMERA_WAKE_GUARD_REBOOTS 2
 typedef struct
 {
     uint32_t magic;
@@ -129,6 +133,14 @@ typedef struct
     uint32_t check;
 } camera_wake_guard_t;
 static RTC_NOINIT_ATTR camera_wake_guard_t camWakeGuard;
+typedef struct
+{
+    uint32_t magic;     // CAMERA_WAKE_GUARD_REBOOT_MAGIC: the coming reboot is a guard reboot
+    uint32_t check;     // CAMERA_WAKE_GUARD_REBOOT_CHECK
+} camera_wake_guard_reboot_t;
+static RTC_NOINIT_ATTR camera_wake_guard_reboot_t camWakeGuardReboot;
+static bool guardBootStateRead = false;     // ReadWakeGuardBootState() done (this boot)
+static bool guardRebootAtBoot = false;      // this boot follows a guard reboot (flag was set)
 static bool wakeFallback = false;           // this boot: camera always on at 20 MHz (guard tripped)
 static uint32_t guardRebootsAtBoot = 0;
 static int flowWakeFailsInRow = 0;          // flow captures in a row whose wake failed (this boot)
@@ -157,6 +169,12 @@ static void wakeGuardWrite(uint32_t reboots)
     camWakeGuard.magic = CAMERA_WAKE_GUARD_MAGIC;
     camWakeGuard.reboots = reboots;
     camWakeGuard.check = wakeGuardCheckValue(reboots);
+}
+
+static void wakeGuardRebootFlagSet(bool set)
+{
+    camWakeGuardReboot.magic = set ? CAMERA_WAKE_GUARD_REBOOT_MAGIC : 0;
+    camWakeGuardReboot.check = set ? CAMERA_WAKE_GUARD_REBOOT_CHECK : 0;
 }
 
 // esp32-camera internals used by the light idle power-down (driver/private_include/cam_hal.h and xclk.h; not in the
@@ -262,10 +280,10 @@ static bool cameraOff(const char *who)
 }
 
 // Camera lock not taken in CAMERA_LOCK_WAIT_MS: one log line, the caller gives up (no reboot)
-static void lockTimeout(const char *who)
+static void lockTimeout(const char *who, esp_log_level_t level = ESP_LOG_ERROR)
 {
-    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(who) + ": camera lock not free after " +
-                                                std::to_string(CAMERA_LOCK_WAIT_MS) + " ms, skipped");
+    LogFile.WriteToFile(level, TAG, std::string(who) + ": camera lock not free after " +
+                                        std::to_string(CAMERA_LOCK_WAIT_MS) + " ms, skipped");
 }
 
 // Free memory for a wake failure log line: the full wake needs DMA memory (internal RAM) for the I2S DMA buffer and
@@ -912,26 +930,57 @@ void CCamera::IdlePowerDown(void)
     sleepLocked();
 }
 
-void CCamera::CheckWakeRebootGuard(void)
+void CCamera::ReadWakeGuardBootState(void)
 {
+    if (guardBootStateRead)
+    {
+        return; // once per boot: the flag is already consumed
+    }
+    guardBootStateRead = true;
     if (esp_reset_reason() == ESP_RST_POWERON)
     {
-        // RTC memory is not kept over a power-on (its content is random): start counting from 0
+        // RTC memory is not kept over a power-on (its content is random): start counting from 0, no guard reboot
         wakeGuardWrite(0);
+        guardRebootAtBoot = false;
     }
+    else
+    {
+        guardRebootAtBoot = cameraWakeGuardRebootFlagValid(camWakeGuardReboot.magic, camWakeGuardReboot.check);
+    }
+    wakeGuardRebootFlagSet(false); // consumed: a later reboot of any kind must not look like a guard reboot
+}
+
+void CCamera::CheckWakeRebootGuard(void)
+{
+    ReadWakeGuardBootState(); // no-op if app_main did it already (it does, first thing)
     guardRebootsAtBoot = wakeGuardRead();
-    if (guardRebootsAtBoot < CAMERA_WAKE_GUARD_REBOOTS)
+    const camera_wake_guard_boot_t bootMode = cameraWakeGuardBootMode(guardRebootsAtBoot, guardRebootAtBoot);
+    if (bootMode == CAMERA_WAKE_GUARD_BOOT_NORMAL)
     {
         return;
     }
     CameraLockGuard lock;
     if (!lock.locked())
     {
-        lockTimeout("CheckWakeRebootGuard"); // fallback set all the same (boot, nothing else uses the camera yet)
+        // Fallback / probation set all the same (boot, nothing else uses the camera yet)
+        lockTimeout("CheckWakeRebootGuard");
     }
-    wakeFallback = true;
     guardPeriodStartUs = esp_timer_get_time();
     guardPeriodGoodRounds = 0;
+    if (bootMode == CAMERA_WAKE_GUARD_BOOT_PROBATION)
+    {
+        // Ordinary reboot in fallback or probation: the configured idle mode and XCLK (nothing to change, the
+        // camera is not initialised yet); the count is kept, so a guard reboot brings the fallback back
+        guardProbation = true;
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Camera wake reboot count is " + std::to_string(guardRebootsAtBoot) +
+                                                   ", but this reboot was not caused by a failed camera wake: "
+                                                   "configured idle power-down and camera clock (no fallback); the "
+                                                   "count is cleared after " +
+                                                   std::to_string(CAMERA_WAKE_GUARD_RECOVER_ROUNDS) +
+                                                   " flow rounds with an image or 24 h without wake failures");
+        return;
+    }
+    wakeFallback = true;
     updateXclkSetting();
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "The last " + std::to_string(guardRebootsAtBoot) +
                                                " reboots were caused by failed camera wakes: the camera stays on at " +
@@ -951,7 +1000,7 @@ void CCamera::FlowRoundDone(void)
     CameraLockGuard lock;
     if (!lock.locked())
     {
-        lockTimeout("FlowRoundDone");
+        lockTimeout("FlowRoundDone", ESP_LOG_DEBUG); // every round while a stream holds the camera
         return;
     }
     if (wakeFallback || guardProbation)
@@ -1089,6 +1138,8 @@ void CCamera::GetIdleStatus(camera_idle_status_t *st)
     st->maxWakeMs = maxWakeMs;
     st->previewPending = previewPending;
     st->fallback = wakeFallback;
+    st->probation = guardProbation;
+    st->guardRebootAtBoot = guardRebootAtBoot;
     st->guardRebootsAtBoot = guardRebootsAtBoot;
     st->flowWakeFailsInRow = flowWakeFailsInRow;
 }
@@ -1698,6 +1749,7 @@ static esp_err_t flowWakeFailedLocked(CameraLockGuard &lock, const char *what)
                                                 std::to_string(CAMERA_WAKE_GUARD_REBOOTS) +
                                                 " in a row the camera stays on for one boot)");
     lock.unlock(); // task_reboot deletes this (flow) task: it must not own the camera lock then
+    wakeGuardRebootFlagSet(true); // the next boot is a guard reboot (CheckWakeRebootGuard(): fallback at the count)
     doReboot();
     return ESP_FAIL;
 }

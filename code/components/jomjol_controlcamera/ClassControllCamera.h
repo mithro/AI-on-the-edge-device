@@ -125,6 +125,8 @@ typedef struct
     int maxWakeMs;
     bool previewPending;   // the setup page preview settings (CFstatus) are what a wake applies
     bool fallback;         // reboot-loop guard: camera always on at 20 MHz for this boot
+    bool probation;        // reboot-loop guard: configured idle mode back, wake-failure reboot count kept for now
+    bool guardRebootAtBoot; // this boot followed a reboot caused by a failed camera wake (guard-reboot flag)
     uint32_t guardRebootsAtBoot; // wake-failure reboots in a row counted at boot (RTC memory)
     int flowWakeFailsInRow;      // flow captures in a row whose wake failed (this boot)
 } camera_idle_status_t;
@@ -181,14 +183,21 @@ public:
     void SetIdlePowerDownConfig(int mode);
     esp_err_t SetIdlePowerDownOverride(int mode);
     void IdlePowerDown(void);
+    // Reboot-loop guard, first thing in app_main (before any init step that could crash or reboot; no logging): reads
+    // and clears the guard-reboot flag (RTC memory, set just before a reboot caused by a failed camera wake), so a
+    // stale flag can never reach a later boot. A power-on reset clears the count and the flag. Once per boot (later
+    // calls do nothing).
+    void ReadWakeGuardBootState(void);
     // Reboot-loop guard, called once at boot before the first InitCam(): if the last two reboots in a row were
-    // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value), this boot runs
-    // the camera always on at 20 MHz (idle power-down off, unless /api/v1/diag says otherwise) and logs one warning.
-    // A power-on reset clears the count.
+    // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value) and this boot
+    // is one of them (guard-reboot flag), it runs the camera always on at 20 MHz (idle power-down off, unless
+    // /api/v1/diag says otherwise) and logs one warning. With that count but an ordinary reboot (config save, OTA,
+    // /reboot, crash) it resumes probation: configured idle mode, count kept (one warning).
     void CheckWakeRebootGuard(void);
     // End of a flow round (task_autodoFlow), if the round's capture succeeded: in fallback, after 288 such rounds or
-    // 24 h the configured idle mode and XCLK come back at runtime (count kept, so a wake-failure reboot returns to
-    // fallback), after the same period again the count is reset; otherwise the count is reset at once.
+    // 24 h the configured idle mode and XCLK come back at runtime (probation: count kept, so a wake-failure reboot
+    // returns to fallback), after the same period in probation the count is reset; otherwise the count is reset at
+    // once. Camera lock busy (a stream): the round is not counted (debug log line).
     void FlowRoundDone(void);
     // Setup page preview (MainFlowControl test_take): true after the preview settings (CFstatus) were applied, so a
     // wake applies them again instead of the saved settings (CCstatus); cleared by setSensorDatenFromCCstatus().

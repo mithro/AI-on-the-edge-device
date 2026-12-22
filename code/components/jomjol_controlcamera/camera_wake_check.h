@@ -52,4 +52,28 @@ camera_wake_check_t ov16LightWakeVerdict(int idHigh, int idLow, uint16_t expecte
 // goodRounds: flow rounds with a camera image since the period started; elapsedUs: time since it started
 bool cameraWakeGuardPeriodDone(uint32_t goodRounds, int64_t elapsedUs);
 
+// Wake-failure reboots in a row (RTC memory) from which the next guard reboot starts in fallback
+#define CAMERA_WAKE_GUARD_REBOOTS 2u
+
+// Guard-reboot flag (RTC memory, ClassControllCamera.cpp): set by the flow capture immediately before the reboot
+// that a failed camera wake causes, read and cleared once at every boot. Valid only as the exact magic / check pair
+// (RTC memory holds random data after a power-on, zeros after the clear).
+#define CAMERA_WAKE_GUARD_REBOOT_MAGIC 0x43574252u // "CWBR"
+#define CAMERA_WAKE_GUARD_REBOOT_CHECK (~CAMERA_WAKE_GUARD_REBOOT_MAGIC ^ 0x1F0D5EEDu)
+bool cameraWakeGuardRebootFlagValid(uint32_t magic, uint32_t check);
+
+typedef enum
+{
+    CAMERA_WAKE_GUARD_BOOT_NORMAL = 0, // configured idle mode; a flow round with an image clears the count
+    CAMERA_WAKE_GUARD_BOOT_FALLBACK,   // camera always on at 20 MHz, then probation (FlowRoundDone())
+    CAMERA_WAKE_GUARD_BOOT_PROBATION,  // configured idle mode, count kept until a recovery period without failures
+} camera_wake_guard_boot_t;
+
+// What this boot does. reboots: the wake-failure reboot count read at boot (0 after a power-on);
+// guardReboot: the guard-reboot flag was set for this boot (the reboot was the one a failed wake caused).
+// Fallback only for a guard reboot with the count at CAMERA_WAKE_GUARD_REBOOTS or more. An ordinary reboot (config
+// save, OTA, /reboot, crash) with that count, i.e. from fallback or probation, resumes probation: the fallback's
+// 24 h are not started again, and the count is kept, so the next guard reboot brings the fallback back.
+camera_wake_guard_boot_t cameraWakeGuardBootMode(uint32_t reboots, bool guardReboot);
+
 #endif // CAMERA_WAKE_CHECK_H

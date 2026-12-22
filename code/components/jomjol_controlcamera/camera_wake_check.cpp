@@ -27,3 +27,17 @@ bool cameraWakeGuardPeriodDone(uint32_t goodRounds, int64_t elapsedUs)
 {
     return (goodRounds >= CAMERA_WAKE_GUARD_RECOVER_ROUNDS) || (elapsedUs >= CAMERA_WAKE_GUARD_RECOVER_US);
 }
+
+bool cameraWakeGuardRebootFlagValid(uint32_t magic, uint32_t check)
+{
+    return (magic == CAMERA_WAKE_GUARD_REBOOT_MAGIC) && (check == CAMERA_WAKE_GUARD_REBOOT_CHECK);
+}
+
+camera_wake_guard_boot_t cameraWakeGuardBootMode(uint32_t reboots, bool guardReboot)
+{
+    if (reboots < CAMERA_WAKE_GUARD_REBOOTS)
+    {
+        return CAMERA_WAKE_GUARD_BOOT_NORMAL;
+    }
+    return guardReboot ? CAMERA_WAKE_GUARD_BOOT_FALLBACK : CAMERA_WAKE_GUARD_BOOT_PROBATION;
+}

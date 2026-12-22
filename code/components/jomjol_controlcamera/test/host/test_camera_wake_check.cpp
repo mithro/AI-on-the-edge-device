@@ -1,4 +1,5 @@
-// Host tests of camera_wake_check.cpp (light wake check verdicts, reboot-loop guard recovery period)
+// Host tests of camera_wake_check.cpp (light wake check verdicts, reboot-loop guard recovery period, guard-reboot
+// flag and boot mode)
 #include "camera_wake_check.h"
 
 #include <cstdio>
@@ -61,11 +62,100 @@ static void testGuardPeriod(void)
     EXPECT(!cameraWakeGuardPeriodDone(10, -5));            // clock not past the start
 }
 
+static void testGuardRebootFlag(void)
+{
+    EXPECT(cameraWakeGuardRebootFlagValid(CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK));
+    EXPECT(!cameraWakeGuardRebootFlagValid(0, 0)); // cleared at every boot
+    EXPECT(!cameraWakeGuardRebootFlagValid(CAMERA_WAKE_GUARD_REBOOT_MAGIC, 0));
+    EXPECT(!cameraWakeGuardRebootFlagValid(0, CAMERA_WAKE_GUARD_REBOOT_CHECK));
+    EXPECT(!cameraWakeGuardRebootFlagValid(CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK ^ 1u));
+    EXPECT(!cameraWakeGuardRebootFlagValid(0xFFFFFFFFu, 0xFFFFFFFFu));
+    EXPECT(!cameraWakeGuardRebootFlagValid(CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_MAGIC));
+    EXPECT(CAMERA_WAKE_GUARD_REBOOT_CHECK != CAMERA_WAKE_GUARD_REBOOT_MAGIC);
+    EXPECT(CAMERA_WAKE_GUARD_REBOOT_CHECK != ~CAMERA_WAKE_GUARD_REBOOT_MAGIC);
+}
+
+static void testGuardBootMode(void)
+{
+    // Below the count: normal, flag or not
+    EXPECT(cameraWakeGuardBootMode(0, false) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(cameraWakeGuardBootMode(0, true) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(cameraWakeGuardBootMode(1, false) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(cameraWakeGuardBootMode(1, true) == CAMERA_WAKE_GUARD_BOOT_NORMAL); // first guard reboot
+    // At or above the count: fallback only right after a guard reboot
+    EXPECT(cameraWakeGuardBootMode(CAMERA_WAKE_GUARD_REBOOTS, true) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
+    EXPECT(cameraWakeGuardBootMode(CAMERA_WAKE_GUARD_REBOOTS + 5, true) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
+    // The review finding: an ordinary reboot in fallback / probation resumes probation, no fresh 24 h fallback
+    EXPECT(cameraWakeGuardBootMode(CAMERA_WAKE_GUARD_REBOOTS, false) == CAMERA_WAKE_GUARD_BOOT_PROBATION);
+    EXPECT(cameraWakeGuardBootMode(CAMERA_WAKE_GUARD_REBOOTS + 5, false) == CAMERA_WAKE_GUARD_BOOT_PROBATION);
+}
+
+// The RTC state over a sequence of boots, as ClassControllCamera.cpp keeps it: count (cleared at power-on and
+// after a recovery period), flag (set just before a guard reboot, read and cleared at every boot)
+struct GuardRtc
+{
+    uint32_t reboots;
+    uint32_t flagMagic;
+    uint32_t flagCheck;
+};
+
+enum BootKind
+{
+    BOOT_POWER_ON,
+    BOOT_GUARD,    // the flow's second wake failure in a row: count + 1, flag set, esp_restart()
+    BOOT_ORDINARY, // config save, OTA, /reboot, panic: RTC memory kept, flag not set
+};
+
+static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
+{
+    if (kind == BOOT_GUARD)
+    {
+        rtc.reboots++;
+        rtc.flagMagic = CAMERA_WAKE_GUARD_REBOOT_MAGIC;
+        rtc.flagCheck = CAMERA_WAKE_GUARD_REBOOT_CHECK;
+    }
+    bool flag;
+    if (kind == BOOT_POWER_ON)
+    {
+        rtc.reboots = 0;
+        flag = false;
+    }
+    else
+    {
+        flag = cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck);
+    }
+    rtc.flagMagic = 0; // consumed at every boot
+    rtc.flagCheck = 0;
+    return cameraWakeGuardBootMode(rtc.reboots, flag);
+}
+
+static void testGuardSequence(void)
+{
+    GuardRtc rtc = {0xDEADBEEFu, CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK}; // random RTC
+    EXPECT(bootWith(rtc, BOOT_POWER_ON) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // stale flag ignored at power-on
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // and cleared then
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);    // count 2
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // /reboot in fallback: no new 24 h
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // OTA in probation: still probation
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);    // a wake failure in probation: back
+    EXPECT(rtc.reboots == 3);
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // flag of the last boot not reused
+    rtc.reboots = 0; // probation period done (FlowRoundDone())
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1 again
+    EXPECT(bootWith(rtc, BOOT_POWER_ON) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // power-on clears the count
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1, not 2
+}
+
 int main(void)
 {
     testOv2640();
     testOv16();
     testGuardPeriod();
+    testGuardRebootFlag();
+    testGuardBootMode();
+    testGuardSequence();
     if (failures)
     {
         std::printf("%d failure(s)\n", failures);

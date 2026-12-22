@@ -221,10 +221,17 @@ that gets no frame right after its wake skips the round (one log line with the f
 PSRAM free / largest block; the rest of the round is not run, nothing is read or published from an
 empty image). The next round tries again; a second failure in a row reboots (as stock does for a
 camera that gives no frame) and counts the reboot in RTC memory (magic + check value; random after
-power-on, then 0). After 2 such reboots in a row the next boot runs the camera always on at 20 MHz
-(idle power-down off, one WARN at boot; /api/v1/diag overrides still apply); a flow round with an
-image resets the count, so the boot after that uses the configured setting again. HTTP captures
-answer 500 and never reboot. With the idle power-down off, a capture without a frame reboots at
+power-on, then 0). Just before that reboot it also sets a guard-reboot flag in RTC memory, which
+every boot reads and clears first thing in app_main. After 2 such reboots in a row the next boot
+runs the camera always on at 20 MHz (fallback: idle power-down off, one WARN at boot;
+/api/v1/diag overrides still apply). After 288 flow rounds with an image or 24 h, whichever comes
+first, the configured setting comes back at runtime (probation; the count is kept, so the next
+wake-failure reboot goes straight back to fallback); after the same period again the count is
+cleared. An ordinary reboot (config save, OTA, /reboot, crash: no flag) in fallback or probation
+does not restart the fallback: the next boot resumes probation (one WARN). Outside fallback and
+probation a flow round with an image resets the count. /api/v1/diag `reboot_guard` shows
+`fallback_camera_on`, `probation`, `wake_reboots_at_boot` and `guard_reboot_at_boot`. HTTP
+captures answer 500 and never reboot. With the idle power-down off, a capture without a frame reboots at
 once as in stock.
 
 Camera clock: config.ini [TakeImage] `CamXclkFreq` (8, 10, 20 MHz, default 20 as stock). 16 MHz is
