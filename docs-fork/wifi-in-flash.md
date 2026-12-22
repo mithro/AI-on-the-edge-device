@@ -652,7 +652,15 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
     CopyReferenceToImgTmp() was removed).
   - cutref: in= a file in /img/tmp/ or a plain /config/<name>.jpg (the page
     cuts the markers out of /config/reference.jpg), out= and its "_org.jpg"
-    each a file in /img/tmp/ or a plain /config/<name>.jpg.
+    each a file in /img/tmp/ only (never into /config/: the page copies the
+    markers there afterwards with the copy task, which replaces them safely).
+  - Each task answers exactly once and returns (copy and cutref no longer fall
+    through to the "DeviceIsBusy" answer of the flow steps); an unknown or
+    missing task= answers 400 instead of no answer.
+  - Refused copy / cutref requests (and cutref while a round runs) log one WARN
+    per minute at most in the log file on the card, without the requested
+    paths (those go to the console at DEBUG level only), so repeated requests
+    cannot wear the card; the refusals in between are counted in the next WARN.
   - Paths are checked as written: exact "/sdcard/img/tmp/" or "/sdcard/config/"
     prefix (after the page path is mapped below /sdcard), no "//", no "." /
     ".." / '~' / '\\' / control or non-ASCII names, never a protected path
@@ -688,8 +696,24 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   refuses an existing file, so the text is uploaded to /config/config.ini.new
   (a leftover deleted first) and /editflow?task=copy copies it over config.ini
   (CopyFileReplace, atomic in flash), then config.ini.new is deleted. On any
-  failure the device keeps the previous config.ini, the page shows an error
-  and does not report "saved" (nor reboot, in the setup steps).
+  failure the device keeps the previous config.ini, the page shows one error
+  (the upload's own message is not shown as well) and does not report "saved"
+  (nor reboot, in the setup steps). A save cut short (reboot, lost
+  connection) can leave /config/config.ini.new or /config/config.ini.tmp in
+  the settings partition: harmless (config.ini is either the old or the new
+  file, never half written), and the next save removes both (the page deletes
+  config.ini.new first, CopyFileReplace removes a leftover config.ini.tmp).
+  config.ini.new holds the full config.ini text, so like everything in
+  /config/ it is read-sensitive (server_path_read_sensitive: never served to
+  a page on another site).
+- The reference page (edit_reference.html SaveCanvasToImage) saves the new
+  /config/reference.jpg the same way: the image is uploaded to
+  /img/tmp/reference.jpg on the card (a leftover deleted first), copied over
+  /config/reference.jpg with /editflow?task=copy (img/tmp -> plain
+  /config/<name>.jpg is allowed; replaced only once complete), and the staging
+  file is deleted. The image is saved before config.ini; if it fails, config.ini
+  is not saved either and the page shows an error, not "saved". Needs a usable
+  card (the staging file is on it), like taking the reference image itself.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also

@@ -29,7 +29,7 @@ function SaveConfigTextToServer(_text, _domainname) {
      var tmpname = "/config/config.ini.new";
 
      FileDeleteOnServer(tmpname, _domainname);
-     if (!FileSendContent(_text, tmpname, _domainname)) {
+     if (!FileSendContent(_text, tmpname, _domainname, true)) { // one error message: the one below
           FileDeleteOnServer(tmpname, _domainname);
           firework.launch('Saving config.ini failed (upload), the device kept the previous config.ini. Please try again.', 'danger', 30000);
           return false;
@@ -230,7 +230,9 @@ function FileDeleteOnServer(_filename, _domainname = "") {
 }
 
 
-function FileSendContent(_content, _filename, _domainname = "") {
+// Uploads _content as _filename. Returns true if the device answered 200. On failure it shows an error itself,
+// unless _quiet (the caller then shows its own, clearer one).
+function FileSendContent(_content, _filename, _domainname = "", _quiet = false) {
     var xhttp = new XMLHttpRequest();  
     var okay = false;
 
@@ -238,6 +240,9 @@ function FileSendContent(_content, _filename, _domainname = "") {
         if (xhttp.readyState == 4) {
             if (xhttp.status == 200) {
                 okay = true;
+            } 
+			else if (_quiet) {
+				console.log("Upload of " + _filename + " failed: " + xhttp.status + " " + xhttp.responseText);
             } 
 			else if (xhttp.status == 0) {
 				firework.launch('Server closed the connection abruptly!', 'danger', 30000);

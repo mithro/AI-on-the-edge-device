@@ -858,11 +858,14 @@
             drawRotated(false);
 
             WriteConfigININew();
-            if (!SaveConfigToServer(domainname)) {
-                return; // error shown, the device kept the previous config.ini
+            // The image first: if it fails, config.ini is not saved either (the device keeps both as they were)
+            if (!SaveCanvasToImage(canvas, "/config/reference.jpg", domainname)) {
+                firework.launch('Saving the reference image failed, the device kept the previous reference image and config.ini. Please try again.', 'danger', 30000);
+                return;
             }
-
-            SaveCanvasToImage(canvas, "/config/reference.jpg", true, domainname);
+            if (!SaveConfigToServer(domainname)) {
+                return; // error shown, the device kept the previous config.ini (the new reference image is saved)
+            }
             				
             camSettingsSet();
             
@@ -913,16 +916,20 @@
             imageObj.src = dataURL;
         }
 
-        function SaveCanvasToImage(_canvas, _filename, _delete = true, _domainname = ""){
+        // Saves the canvas as _filename (a plain /config/<name>.jpg) without a moment in which it is missing or half
+        // written: uploaded to /img/tmp/<name> on the card first (a leftover of an earlier attempt deleted first), then
+        // the device copies that over _filename (/editflow?task=copy: replaced only once the copy is complete, kept if
+        // it fails), and the staging file is deleted again. Returns true if _filename was replaced; shows no message.
+        function SaveCanvasToImage(_canvas, _filename, _domainname = ""){
             var JPEG_QUALITY=0.8;
             var dataUrl = _canvas.toDataURL('image/jpeg', JPEG_QUALITY);	
             var rtn = dataURLtoBlob(dataUrl);
+            var staging = "/img/tmp/" + _filename.substring(_filename.lastIndexOf("/") + 1);
 
-            if (_delete) {
-                FileDeleteOnServer(_filename, _domainname);
-            }
-
-            FileSendContent(rtn, _filename, _domainname);
+            FileDeleteOnServer(staging, _domainname);
+            var ok = FileSendContent(rtn, staging, _domainname, true) && FileCopyOnServer(staging, _filename, _domainname);
+            FileDeleteOnServer(staging, _domainname);
+            return ok;
         }
 
         function dataURLtoBlob(dataurl) {

@@ -223,6 +223,9 @@ static void test_editflow_rules(void)
     CHECK(!server_path_config_jpg(nullptr));
 
     // copy: the pages' alignment marker copies (img/tmp -> config), and img/tmp -> img/tmp
+    // edit_reference.html stages the new reference image in img/tmp and copies it over /config/reference.jpg
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/reference.jpg", "/sdcard/config/reference.jpg") ==
+          SERVER_PATH_COPY_CARD);
     CHECK(server_path_editflow_copy("/sdcard/img/tmp/ref0.jpg", "/sdcard/config/ref0.jpg") == SERVER_PATH_COPY_CARD);
     CHECK(server_path_editflow_copy("/sdcard/img/tmp/ref1_org.jpg", "/sdcard/config/ref1_org.jpg") ==
           SERVER_PATH_COPY_CARD);
@@ -272,8 +275,18 @@ static void test_editflow_rules(void)
                                       "/sdcard/img/tmp/ref0_org.jpg"));
     CHECK(server_path_editflow_cutref("/sdcard/img/tmp/reference.jpg", "/sdcard/img/tmp/ref1.jpg",
                                       "/sdcard/img/tmp/ref1_org.jpg"));
-    CHECK(server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/config/ref0.jpg",
-                                      "/sdcard/config/ref0_org.jpg"));
+    // never into /config (the page copies the markers there with the copy task)
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/config/ref0.jpg",
+                                       "/sdcard/config/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/img/tmp/ref0.jpg",
+                                       "/sdcard/config/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/config/ref0.jpg",
+                                       "/sdcard/img/tmp/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/img/tmp/reference.jpg", "/sdcard/config/reference.jpg",
+                                       "/sdcard/config/reference_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard//img/tmp/ref0.jpg",
+                                       "/sdcard//img/tmp/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/img/tmp/ref0.jpg", nullptr));
     CHECK(!server_path_editflow_cutref("/sdcard/config/config.ini", "/sdcard/img/tmp/ref0.jpg",
                                        "/sdcard/img/tmp/ref0_org.jpg"));
     CHECK(!server_path_editflow_cutref("/sdcard/log/x.jpg", "/sdcard/img/tmp/ref0.jpg", "/sdcard/img/tmp/ref0_org.jpg"));

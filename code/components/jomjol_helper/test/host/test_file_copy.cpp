@@ -204,6 +204,23 @@ static void testDirectoryTargetRefused(void)
     EXPECT(!exists(P("dirtarget.tmp")));
 }
 
+static void testSourceIsTmpRefused(void)
+{
+    // input == output + ".tmp": refused before the leftover removal, so the source is not unlinked
+    writeFile(P("self.jpg.tmp"), "source");
+    writeFile(P("self.jpg"), "target");
+    EXPECT(!CopyFileReplace(P("self.jpg.tmp"), P("self.jpg")));
+    EXPECT(readFile(P("self.jpg.tmp")) == "source");
+    EXPECT(readFile(P("self.jpg")) == "target");
+    EXPECT(!CopyFileReplaceWith(P("self.jpg.tmp"), P("self.jpg"), renameFat));
+    EXPECT(readFile(P("self.jpg.tmp")) == "source");
+    EXPECT(readFile(P("self.jpg")) == "target");
+    // RenameFile across file systems goes through the same check: both kept
+    EXPECT(!RenameFileWith(P("self.jpg.tmp"), P("self.jpg"), renameXdev));
+    EXPECT(readFile(P("self.jpg.tmp")) == "source");
+    EXPECT(readFile(P("self.jpg")) == "target");
+}
+
 static void testFatFallback(void)
 {
     // FatFS refuses an existing target: removed, then renamed
@@ -322,6 +339,7 @@ int main(void)
     testFailedCopyKeepsTarget();
     testWlanRefused();
     testDirectoryTargetRefused();
+    testSourceIsTmpRefused();
     testFatFallback();
     testRenameFile();
     testLeftoverSweep();

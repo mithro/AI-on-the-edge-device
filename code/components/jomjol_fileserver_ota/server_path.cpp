@@ -167,17 +167,13 @@ bool server_path_config_jpg(const char *vfs_path)
     if (!written_under(vfs_path, prefix) || server_path_protected(vfs_path)) {
         return false;
     }
-    std::vector<std::string> comps;
-    if (!path_components(vfs_path, comps)) {
-        return false;
-    }
     const std::string name = std::string(vfs_path).substr(sizeof(prefix) - 1);
     return name.find('/') == std::string::npos && name.size() > 4 && name[0] != '.' && name[0] != ' ' &&
            ends_with_ci(name, ".jpg");
 }
 
-// A target of copy / cutref: not protected, and a file in /sdcard/img/tmp or a plain *.jpg in /sdcard/config
-static bool editflow_target_ok(const char *vfs_path)
+// A target of copy: not protected, and a file in /sdcard/img/tmp or a plain *.jpg in /sdcard/config
+static bool editflow_copy_target_ok(const char *vfs_path)
 {
     return vfs_path != NULL && !server_path_protected(vfs_path) &&
            (editflow_img_tmp(vfs_path) || server_path_config_jpg(vfs_path));
@@ -191,7 +187,7 @@ server_path_copy_kind server_path_editflow_copy(const char *in, const char *out)
     if (strcmp(in, SERVER_PATH_CONFIG_INI_NEW) == 0 && strcmp(out, SERVER_PATH_CONFIG_INI) == 0) {
         return SERVER_PATH_COPY_CONFIG_INI;
     }
-    if (editflow_img_tmp(in) && editflow_target_ok(out)) {
+    if (editflow_img_tmp(in) && editflow_copy_target_ok(out)) {
         return SERVER_PATH_COPY_CARD;
     }
     return SERVER_PATH_COPY_REFUSED;
@@ -199,6 +195,7 @@ server_path_copy_kind server_path_editflow_copy(const char *in, const char *out)
 
 bool server_path_editflow_cutref(const char *in, const char *out, const char *out2)
 {
-    return (editflow_img_tmp(in) || server_path_config_jpg(in)) && editflow_target_ok(out) &&
-           editflow_target_ok(out2);
+    // Cuts only into the setup work folder: the page copies the markers into /config afterwards (copy task)
+    // (editflow_img_tmp: not protected either, see server_path_in_img_tmp)
+    return (editflow_img_tmp(in) || server_path_config_jpg(in)) && editflow_img_tmp(out) && editflow_img_tmp(out2);
 }

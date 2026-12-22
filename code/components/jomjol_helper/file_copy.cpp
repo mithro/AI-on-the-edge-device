@@ -81,7 +81,8 @@ bool CopyFile(string input, string output)
 	}
 	free(buf);
 
-	// Close The Files
+	// Close The Files. No fsync() needed: FatFS f_close() and LittleFS lfs_file_close() write the file out (sync), and
+	// the fclose() error of the target is checked below.
 	fclose(fpSourceFile);
 	if (fclose(fpTargetFile) != 0)
 	{
@@ -107,7 +108,8 @@ bool CopyFile(string input, string output)
  * refuses an existing target (EEXIST), so a regular output is removed there first (a short window without it, on
  * the card only). The copy needs room for both files (output and "<output>.tmp") until the rename.
  * False if any step fails; output is then unchanged, except when the FatFS rename fails after output was removed
- * (the complete copy is then left in "<output>.tmp"). wlan.ini (any variant) and a directory output are refused. */
+ * (the complete copy is then left in "<output>.tmp"). wlan.ini (any variant), a directory output and an input that is
+ * "<output>.tmp" itself (it would be removed as a leftover) are refused. */
 bool CopyFileReplaceWith(string input, string output, file_rename_fn rename_fn)
 {
 	input = FormatFileName(input);
@@ -120,6 +122,11 @@ bool CopyFileReplaceWith(string input, string output, file_rename_fn rename_fn)
 	}
 
 	const string tmp = output + ".tmp";
+	if (input == tmp) // would unlink the source as a "leftover" below
+	{
+		ESP_LOGE(TAG, "CopyFileReplace: source %s is the temporary copy of %s, refused", input.c_str(), output.c_str());
+		return false;
+	}
 	unlink(tmp.c_str()); // leftover of an interrupted earlier copy
 	if (!CopyFile(input, tmp)) // removes its partial copy itself
 	{

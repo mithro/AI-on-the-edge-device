@@ -76,8 +76,8 @@ enum server_path_copy_kind {
 server_path_copy_kind server_path_editflow_copy(const char *in, const char *out);
 
 // /editflow?task=cutref: in is a file in /sdcard/img/tmp or server_path_config_jpg() (the page cuts the
-// markers out of /config/reference.jpg); out and out2 (the "_org.jpg" copy) each a file in /sdcard/img/tmp
-// or server_path_config_jpg(), not protected.
+// markers out of /config/reference.jpg); out and out2 (the "_org.jpg" copy) each a file in /sdcard/img/tmp,
+// not protected. Never into /sdcard/config: the page copies the markers there with the copy task.
 bool server_path_editflow_cutref(const char *in, const char *out, const char *out2);
 
 #endif //SERVER_PATH_H

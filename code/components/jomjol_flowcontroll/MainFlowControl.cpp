@@ -117,6 +117,29 @@ static esp_err_t send_editflow_bad_request(httpd_req_t *req, const std::string &
     return ESP_OK;
 }
 
+// A refused /editflow copy / cutref request. Anyone on the network can repeat such a request, so the log file on the
+// card (wear) gets one WARN per minute at most, without the paths the request named (they go to the console at DEBUG
+// level only); the refusals in between are counted in the next WARN.
+static void log_editflow_refusal(int64_t &last_warn_us, int &suppressed, const char *what, const std::string &detail)
+{
+    ESP_LOGD(TAG, "%s: %s", what, detail.c_str());
+    const int64_t now_us = esp_timer_get_time();
+    if (last_warn_us != 0 && (now_us - last_warn_us) < 60LL * 1000 * 1000)
+    {
+        suppressed++;
+        return;
+    }
+    std::string msg = std::string(what) + " (details at DEBUG level on the console only";
+    if (suppressed > 0)
+    {
+        msg += "; " + std::to_string(suppressed) + " more since the last such message";
+    }
+    msg += "; at most one such message per minute)";
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, msg);
+    last_warn_us = now_us;
+    suppressed = 0;
+}
+
 // Path below /sdcard named by a setup page for editflow copy / cutref. The work folder moved
 // from /img_tmp to /img/tmp (card partition 3, STORAGE_IMG_TMP_DIR); an old page's "/img_tmp/..."
 // is mapped there too. The folder is created when a file is written into it.
@@ -1140,7 +1163,9 @@ esp_err_t handler_editflow(httpd_req_t *req)
         const server_path_copy_kind kind = server_path_editflow_copy(in.c_str(), out.c_str());
         if (kind == SERVER_PATH_COPY_REFUSED)
         {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "editflow copy refused: " + in + " -> " + out);
+            static int64_t last_warn_us = 0;
+            static int suppressed = 0;
+            log_editflow_refusal(last_warn_us, suppressed, "editflow copy refused", in + " -> " + out);
             httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
                                 "Not allowed: copy only from /img/tmp/ to /img/tmp/ or /config/<name>.jpg");
             return ESP_FAIL;
@@ -1171,6 +1196,7 @@ esp_err_t handler_editflow(httpd_req_t *req)
             httpd_resp_set_type(req, "text/plain");
         }
         httpd_resp_send(req, zw.c_str(), zw.length());
+        return ESP_OK; // answered: not on to the busy check below (a second response)
     }
 
     if (_task.compare("cutref") == 0)
@@ -1242,12 +1268,15 @@ esp_err_t handler_editflow(httpd_req_t *req)
             return ESP_FAIL;
         }
         // Only from /img/tmp/ or /config/<name>.jpg (the page cuts the markers out of /config/reference.jpg) into
-        // /img/tmp/ or /config/<name>.jpg (server_path_editflow_cutref)
+        // /img/tmp/ (server_path_editflow_cutref); the page copies the markers into /config with the copy task
         if (!server_path_editflow_cutref(in.c_str(), out.c_str(), out2.c_str()))
         {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "editflow cutref refused: " + in + " -> " + out + ", " + out2);
+            static int64_t last_warn_us = 0;
+            static int suppressed = 0;
+            log_editflow_refusal(last_warn_us, suppressed, "editflow cutref refused",
+                                 in + " -> " + out + ", " + out2);
             httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
-                                "Not allowed: cutref only from /img/tmp/ or /config/<name>.jpg to /img/tmp/ or /config/<name>.jpg");
+                                "Not allowed: cutref only from /img/tmp/ or /config/<name>.jpg to /img/tmp/");
             return ESP_FAIL;
         }
         out = editflow_sdcard_path(outchar, true); // makes /img/tmp if out is in it
@@ -1275,12 +1304,25 @@ esp_err_t handler_editflow(httpd_req_t *req)
         }
         else
         {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string("Taking image for Alignment Mark not possible while device") + " is busy with a round (Current State: '" + flowctrl.getActStatus() + "')!");
+            static int64_t last_warn_us = 0;
+            static int suppressed = 0;
+            log_editflow_refusal(last_warn_us, suppressed,
+                                 "Cutting the alignment marks not possible while the device is busy with a round",
+                                 "current state: '" + flowctrl.getActStatus() + "'");
             zw = "Device Busy";
         }
 
         httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
         httpd_resp_send(req, zw.c_str(), zw.length());
+        return ESP_OK; // answered: not on to the busy check below (a second response)
+    }
+
+    // Every task above answers and returns; only the flow steps below remain. Any other (or no) task: 400, so that
+    // each request gets exactly one response
+    if ((_task.compare("test_take") != 0) && (_task.compare("cam_settings") != 0) && (_task.compare("test_align") != 0))
+    {
+        return send_editflow_bad_request(req, "Unknown task (namenumbers, data, tflite, copy, cutref, test_take, "
+                                              "cam_settings or test_align)");
     }
 
     // wird beim Erstellen eines neuen Referenzbildes aufgerufen
@@ -1708,6 +1750,7 @@ esp_err_t handler_editflow(httpd_req_t *req)
                 std::string _zw = "CamSettingsSet";
                 httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
                 httpd_resp_send(req, _zw.c_str(), _zw.length());
+                return ESP_OK;
             }
             else
             {
@@ -1746,6 +1789,7 @@ esp_err_t handler_editflow(httpd_req_t *req)
                 std::string image_temp = flowctrl.doSingleStep("[TakeImage]", _host);
                 httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
                 httpd_resp_send(req, image_temp.c_str(), image_temp.length());
+                return ESP_OK;
             }
         }
 
@@ -1761,6 +1805,7 @@ esp_err_t handler_editflow(httpd_req_t *req)
             std::string zw = flowctrl.doSingleStep("[Alignment]", _host);
             httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
             httpd_resp_send(req, zw.c_str(), zw.length());
+            return ESP_OK;
         }
     }
     else
