@@ -247,14 +247,21 @@
                     }
 
                     if (!refsCopied) {
-                        // A marker image was not copied (the device kept the old one): do not save marker
-                        // positions that may not match it
+                        // A marker image was not copied (the device kept that file): do not save marker positions
+                        // that may not match the images. Earlier copies may have worked, so the images on the device
+                        // may be a mix of old and new ones until saved again
                         document.getElementById("overlay").style.display = "none";
-                        firework.launch('Saving the alignment marker image failed, config.ini not saved. Please try again.', 'danger', 30000);
+                        firework.launch('Saving the alignment marker images failed, config.ini not saved. The marker images on the device may be partly updated: please save again before rebooting.', 'danger', 30000);
                         return;
                     }
 
-                    SaveConfigToServer(domainname);
+                    if (!SaveConfigToServer(domainname)) {
+                        // SaveConfigToServer showed its error; the device kept the previous config.ini, which may
+                        // not match the new marker images
+                        document.getElementById("overlay").style.display = "none";
+                        firework.launch('The marker images were updated, but config.ini was not saved. Please save again before rebooting.', 'danger', 30000);
+                        return;
+                    }
             
                     document.getElementById("updatemarker").disabled = false;
                     // document.getElementById("savemarker").disabled = true;

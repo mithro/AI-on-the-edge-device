@@ -1,9 +1,12 @@
+// Saves config.ini (config_split) on the device. Returns true if config.ini was replaced; else shows an error and
+// returns false (the device keeps the previous config.ini). See SaveConfigTextToServer().
 function SaveConfigToServer(_domainname){
      // leere Zeilen am Ende löschen
      var zw = config_split.length - 1;
 	 
-     while (config_split[zw] == "") {
+     while (zw >= 0 && config_split[zw] == "") {
           config_split.pop();
+          zw--;
      }
 
      var config_gesamt = "";
@@ -13,9 +16,31 @@ function SaveConfigToServer(_domainname){
           config_gesamt = config_gesamt + config_split[i] + "\n";
      } 
 
-     FileDeleteOnServer("/config/config.ini", _domainname);
+     return SaveConfigTextToServer(config_gesamt, _domainname);
+}
 
-     FileSendContent(config_gesamt, "/config/config.ini", _domainname);          
+// Saves _text as config.ini on the device without a moment in which config.ini is missing or half written. The
+// upload endpoint refuses an existing file, so (instead of deleting config.ini first) the text is uploaded to
+// /config/config.ini.new (a leftover of an earlier attempt deleted first), and the device copies that over
+// config.ini (/editflow?task=copy: complete copy to config.ini.tmp, then renamed over config.ini, atomic in the
+// settings partition in flash; config.ini is kept if any step fails). The temporary file is deleted again.
+// Returns true if config.ini was replaced; else shows an error and returns false.
+function SaveConfigTextToServer(_text, _domainname) {
+     var tmpname = "/config/config.ini.new";
+
+     FileDeleteOnServer(tmpname, _domainname);
+     if (!FileSendContent(_text, tmpname, _domainname)) {
+          FileDeleteOnServer(tmpname, _domainname);
+          firework.launch('Saving config.ini failed (upload), the device kept the previous config.ini. Please try again.', 'danger', 30000);
+          return false;
+     }
+
+     var ok = FileCopyOnServer(tmpname, "/config/config.ini", _domainname);
+     FileDeleteOnServer(tmpname, _domainname);
+     if (!ok) {
+          firework.launch('Saving config.ini failed, the device kept the previous config.ini. Please try again.', 'danger', 30000);
+     }
+     return ok;
 }
 
 function UpdateConfig(zw, _index, _enhance, _domainname){

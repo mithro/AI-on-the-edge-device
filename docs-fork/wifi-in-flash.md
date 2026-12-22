@@ -608,8 +608,9 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   Without a usable card (SDCARD_MISSING, SDCARD_CHECK_BAD or FOLDER_CHECK_BAD: the
   flow task is not started) the endpoints that start, initialise or need the flow
   reply 503 and never call InitFlow(): /doinit, /json, /value, /flow_start,
-  /setPreValue(.html) and /editflow?task=test_take|test_align|copy|cutref (flow
-  steps, card file copies). The text is "SD card missing: REST API <endpoint> not
+  /setPreValue(.html), /editflow?task=test_take|test_align|cutref (flow steps,
+  card images) and the card copies of /editflow?task=copy (see below; its
+  config.ini.new -> config.ini copy is flash only and needs no card). The text is "SD card missing: REST API <endpoint> not
   available" without a card, "SD card failed the card check: REST API <endpoint>
   not available" with a card that failed it, and "SD card failed the folder check
   (or config.ini missing): REST API <endpoint> not available" when a mandatory
@@ -620,26 +621,75 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   HEAP_TOO_SMALL, CAM_BAD: first byte of the status flags), with which the flow
   task is not started either; normal boots, setup mode and the non-critical flags
   (CAM_FB_BAD) are not refused (jomjol_flowcontroll/flow_card_gate.cpp, host
-  tests in jomjol_flowcontroll/test/host). Before, an unusable card let /doinit
-  run InitFlow(), which must not set up the flow (model, MQTT/InfluxDB/webhook
-  clients) on an unusable card, and /json, /value answered
-  403 "Flow not (yet) started". A missing config.ini sets FOLDER_CHECK_BAD (the
-  folder check includes it), so /doinit is refused then too: upload config.ini
-  to /config/ and reboot, as before. /ota with a
+  tests in jomjol_flowcontroll/test/host). /json and /value answer the same 503
+  texts (card text, or "Flow not available (critical error at boot)") whenever
+  the flow task was not started for one of these reasons; only a flow that is
+  merely not started yet still gives 403 "Flow not (yet) started". Before, an
+  unusable card let /doinit run InitFlow(), which must not set up the flow
+  (model, MQTT/InfluxDB/webhook clients) on an unusable card, and /json, /value
+  answered 403 "Flow not (yet) started". A missing config.ini sets
+  FOLDER_CHECK_BAD (the folder check includes it), so /doinit is refused then
+  too: upload config.ini to /config/ and reboot, as before; the boot log says so
+  ("No /sdcard/config/config.ini: ... upload config.ini to /config/ and reboot")
+  whatever other flags are set (it was only logged without a critical flag,
+  i.e. never in the folder check case). /doinit keeps its "MQTT published
+  without the flow" refusal as a defensive check (unreachable today: that
+  publisher only runs after a critical boot error). /ota with a
   .zip/.bin replies 503 pointing to /ota_direct (also with a card that failed the
   R/W check); /editflow?task=data|tflite reply
   with an empty list, ?task=namenumbers with an empty string, ?task=cam_settings
   only changes the camera settings in RAM. The error page
   served for "/" without a usable card (missing, or failed the R/W check) only
   offers Reboot and mentions /ota_direct.
+- /editflow?task=copy and ?task=cutref only use the files the setup pages need
+  (server_path_editflow_copy / server_path_editflow_cutref in
+  jomjol_fileserver_ota/server_path.cpp, host tests in its test/host); anything
+  else answers 403, so they can no longer read or overwrite any /sdcard file:
+  - copy: in= a file in /img/tmp/, out= a file in /img/tmp/ or a plain
+    "<name>.jpg" directly in /config/ (the alignment markers); or exactly
+    /config/config.ini.new -> /config/config.ini (saving config.ini, below).
+    Copies out of /config/ are refused (no page makes them any more; the unused
+    CopyReferenceToImgTmp() was removed).
+  - cutref: in= a file in /img/tmp/ or a plain /config/<name>.jpg (the page
+    cuts the markers out of /config/reference.jpg), out= and its "_org.jpg"
+    each a file in /img/tmp/ or a plain /config/<name>.jpg.
+  - Paths are checked as written: exact "/sdcard/img/tmp/" or "/sdcard/config/"
+    prefix (after the page path is mapped below /sdcard), no "//", no "." /
+    ".." / '~' / '\\' / control or non-ASCII names, never a protected path
+    (wlan.ini, slot files, ALIGNPAD.SYS). wlan.ini in any of the paths answers
+    403 "Not allowed to use wlan.ini" (copy now as cutref did).
+  - Each parameter must be present and fit (httpd_query_key_value ESP_OK): in=,
+    out= at most 127 characters, cutref's x=, y=, dx=, dy= at most 9 (so the
+    number cannot overflow), enhance= optional; else 400.
 - /editflow?task=copy replaces its target only once the copy is complete
-  (CopyFileReplace in Helper.cpp: copy to "<out>.tmp", then rename over <out>,
-  atomic in the LittleFS settings partition) and answers 500 "Copy failed: ..."
-  with the target kept when the copy fails (it always answered "Copy Done"
-  before). The alignment page (readconfigparam.js UpdateConfigReference(s)) no
-  longer deletes the marker images in /config/ before copying the new ones over
-  them, and does not save config.ini when a copy failed, so a failed copy no
-  longer loses a reference image in flash.
+  (CopyFileReplace in jomjol_helper/file_copy.cpp: copy to "<out>.tmp", then
+  rename over <out>, atomic in the LittleFS settings partition) and answers 500
+  "Copy failed: ..." with the target kept when the copy fails (it always
+  answered "Copy Done" before). The copy needs free room for both the target
+  and "<out>.tmp" until the rename (a few KB for config.ini or a marker; a full
+  settings partition makes the copy fail, target kept). A leftover
+  "<name>.jpg.tmp" in /config/ (a reboot during a marker copy) is removed at
+  boot (RemoveLeftoverJpgTmpFiles, main.cpp); wlan.ini.tmp is left to the WiFi
+  file recovery. RenameFile() across file systems (EXDEV: card <-> settings
+  partition) now uses CopyFileReplace() and removes the source only after
+  that worked, so source and target are never both lost. Host tests of
+  CopyFile / CopyFileReplace / RenameFile and the sweep (POSIX, rename()
+  injected to act like FatFS or a cross-mount rename):
+  jomjol_helper/test/host.
+- The alignment page (readconfigparam.js UpdateConfigReference(s)) no longer
+  deletes the marker images in /config/ before copying the new ones over them.
+  Per marker it copies "<name>_org.jpg" first and "<name>.jpg" only if that
+  worked, and stops at the first failed copy; config.ini is then not saved and
+  the page says that the marker images may be partly updated and to save again
+  before rebooting.
+- Saving config.ini from the pages (SaveConfigToServer / SaveConfigTextToServer
+  in readconfigcommon.js: alignment, digits, analog, reference, settings, raw
+  editor, setup steps) no longer deletes config.ini first. The upload endpoint
+  refuses an existing file, so the text is uploaded to /config/config.ini.new
+  (a leftover deleted first) and /editflow?task=copy copies it over config.ini
+  (CopyFileReplace, atomic in flash), then config.ini.new is deleted. On any
+  failure the device keeps the previous config.ini, the page shows an error
+  and does not report "saved" (nor reboot, in the setup steps).
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also

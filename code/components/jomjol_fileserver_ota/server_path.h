@@ -48,4 +48,36 @@ bool server_path_read_refused(const char *vfs_path);
 // with MQTT / InfluxDB passwords, certificate keys) and every path server_path_read_refused() refuses.
 bool server_path_read_sensitive(const char *vfs_path);
 
+// ---- /editflow?task=copy and ?task=cutref (MainFlowControl.cpp): which card / flash files they may use ----
+// The pages copy the alignment markers between the setup work folder /sdcard/img/tmp (card) and the
+// settings partition /sdcard/config (flash), and save config.ini through a temporary upload. Nothing else:
+// any other path is refused with 403, so these tasks cannot read or overwrite other card or flash files.
+// The paths are checked as written (vfs_path as the handler opens it), more strictly than the rules
+// above: a path must start with the exact folder ("/sdcard/img/tmp/", "/sdcard/config/") and hold no
+// "//", so that it cannot reach another mount point (e.g. "/sdcard//img/tmp/x" is card partition 2).
+
+// A plain "<name>.jpg" directly in /sdcard/config/ (reference image, alignment markers): exact
+// "/sdcard/config/" prefix, no further '/', name not starting with '.' or ' ', ending in ".jpg" (any case)
+// with no trailing dot / space, not ambiguous and not protected (see server_path_protected).
+bool server_path_config_jpg(const char *vfs_path);
+
+// The temporary upload of config.ini that SaveConfigToServer() (readconfigcommon.js) copies over config.ini.
+#define SERVER_PATH_CONFIG_INI     "/sdcard/config/config.ini"
+#define SERVER_PATH_CONFIG_INI_NEW "/sdcard/config/config.ini.new"
+
+enum server_path_copy_kind {
+    SERVER_PATH_COPY_REFUSED = 0,   // 403
+    SERVER_PATH_COPY_CARD,          // in: a file in /sdcard/img/tmp; out: a file in /sdcard/img/tmp or
+                                    // server_path_config_jpg(); needs the card (partition 3)
+    SERVER_PATH_COPY_CONFIG_INI,    // exactly SERVER_PATH_CONFIG_INI_NEW -> SERVER_PATH_CONFIG_INI (flash only)
+};
+// /editflow?task=copy&in=..&out=..: which copy this is, or SERVER_PATH_COPY_REFUSED. A protected out
+// (server_path_protected: wlan.ini, slot files, ...) is always refused.
+server_path_copy_kind server_path_editflow_copy(const char *in, const char *out);
+
+// /editflow?task=cutref: in is a file in /sdcard/img/tmp or server_path_config_jpg() (the page cuts the
+// markers out of /config/reference.jpg); out and out2 (the "_org.jpg" copy) each a file in /sdcard/img/tmp
+// or server_path_config_jpg(), not protected.
+bool server_path_editflow_cutref(const char *in, const char *out, const char *out2);
+
 #endif //SERVER_PATH_H

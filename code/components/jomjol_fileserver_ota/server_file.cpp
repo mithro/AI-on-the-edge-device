@@ -727,6 +727,7 @@ static esp_err_t upload_post_handler(httpd_req_t *req)
 
         /* Redirect onto root to see the updated file list */
         if (strcmp(filename, "/config/config.ini") == 0 ||
+            strcmp(filename, "/config/config.ini.new") == 0 || // temporary upload of SaveConfigTextToServer()
             strcmp(filename, "/config/ref0.jpg") == 0 ||
             strcmp(filename, "/config/ref0_org.jpg") == 0 ||
             strcmp(filename, "/config/ref1.jpg") == 0 ||
@@ -878,6 +879,7 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
 
         /* Redirect onto root to see the updated file list */
         if (strcmp(filename, "/config/config.ini") == 0 ||
+            strcmp(filename, "/config/config.ini.new") == 0 || // temporary upload of SaveConfigTextToServer()
             strcmp(filename, "/config/ref0.jpg") == 0 ||
             strcmp(filename, "/config/ref0_org.jpg") == 0 ||
             strcmp(filename, "/config/ref1.jpg") == 0 ||

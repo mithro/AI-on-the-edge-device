@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <stddef.h>
+#include <string.h>
 #include <string>
 #include <vector>
 
@@ -120,4 +121,84 @@ bool server_path_read_sensitive(const char *vfs_path)
         return true;
     }
     return under(comps, "config");
+}
+
+
+// ---- /editflow?task=copy and ?task=cutref (see server_path.h) ----
+
+static bool starts_with(const std::string &s, const char *prefix)
+{
+    return s.compare(0, strlen(prefix), prefix) == 0;
+}
+
+static bool ends_with_ci(const std::string &s, const char *suffix)
+{
+    const size_t n = strlen(suffix);
+    if (s.size() < n) {
+        return false;
+    }
+    for (size_t i = 0; i < n; i++) {
+        if (tolower((unsigned char)s[s.size() - n + i]) != tolower((unsigned char)suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Written as the handler opens it: exact prefix, no "//" (another mount point or folder than it reads)
+static bool written_under(const char *vfs_path, const char *prefix)
+{
+    if (vfs_path == NULL) {
+        return false;
+    }
+    const std::string raw(vfs_path);
+    return starts_with(raw, prefix) && raw.size() > strlen(prefix) && raw.find("//") == std::string::npos;
+}
+
+// A file in /sdcard/img/tmp, written as such
+static bool editflow_img_tmp(const char *vfs_path)
+{
+    return written_under(vfs_path, "/sdcard/img/tmp/") && server_path_in_img_tmp(vfs_path);
+}
+
+bool server_path_config_jpg(const char *vfs_path)
+{
+    static const char prefix[] = "/sdcard/config/";
+    if (!written_under(vfs_path, prefix) || server_path_protected(vfs_path)) {
+        return false;
+    }
+    std::vector<std::string> comps;
+    if (!path_components(vfs_path, comps)) {
+        return false;
+    }
+    const std::string name = std::string(vfs_path).substr(sizeof(prefix) - 1);
+    return name.find('/') == std::string::npos && name.size() > 4 && name[0] != '.' && name[0] != ' ' &&
+           ends_with_ci(name, ".jpg");
+}
+
+// A target of copy / cutref: not protected, and a file in /sdcard/img/tmp or a plain *.jpg in /sdcard/config
+static bool editflow_target_ok(const char *vfs_path)
+{
+    return vfs_path != NULL && !server_path_protected(vfs_path) &&
+           (editflow_img_tmp(vfs_path) || server_path_config_jpg(vfs_path));
+}
+
+server_path_copy_kind server_path_editflow_copy(const char *in, const char *out)
+{
+    if (in == NULL || out == NULL) {
+        return SERVER_PATH_COPY_REFUSED;
+    }
+    if (strcmp(in, SERVER_PATH_CONFIG_INI_NEW) == 0 && strcmp(out, SERVER_PATH_CONFIG_INI) == 0) {
+        return SERVER_PATH_COPY_CONFIG_INI;
+    }
+    if (editflow_img_tmp(in) && editflow_target_ok(out)) {
+        return SERVER_PATH_COPY_CARD;
+    }
+    return SERVER_PATH_COPY_REFUSED;
+}
+
+bool server_path_editflow_cutref(const char *in, const char *out, const char *out2)
+{
+    return (editflow_img_tmp(in) || server_path_config_jpg(in)) && editflow_target_ok(out) &&
+           editflow_target_ok(out2);
 }

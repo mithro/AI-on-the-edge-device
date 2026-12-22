@@ -61,7 +61,9 @@ p {font-size: 1em;}
             param["System"]["SetupMode"]["value1"] = "false";
 
             WriteConfigININew();
-            SaveConfigToServer(domainname);  
+            if (!SaveConfigToServer(domainname)) {
+                return; // error shown, the device kept the previous config.ini: no reboot
+            }
 
             var stringota = getDomainname() + "/reboot";
             parent.location = stringota;

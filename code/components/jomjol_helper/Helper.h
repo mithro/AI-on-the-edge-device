@@ -18,9 +18,11 @@ void FindReplace(std::string& line, std::string& oldString, std::string& newStri
 
 bool CopyFile(string input, string output);
 // Copy input over output so that output is never lost or half written: copy to "<output>.tmp", then rename that over
-// output. If any step fails, false is returned and an existing output is kept (one FatFS exception: Helper.cpp).
+// output. If any step fails, false is returned and an existing output is kept (one FatFS exception: file_copy.cpp).
+// Needs room for both output and "<output>.tmp" until the rename. Refuses wlan.ini (any variant) and a directory output.
 bool CopyFileReplace(string input, string output);
 bool DeleteFile(string filename);
+// rename(); across file systems (EXDEV: card <-> settings partition) CopyFileReplace() then remove from (file_copy.cpp)
 bool RenameFile(string from, string to);
 bool RenameFolder(string from, string to);
 bool MakeDir(std::string _what);

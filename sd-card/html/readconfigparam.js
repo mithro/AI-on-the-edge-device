@@ -824,24 +824,7 @@ function isCommented(input) {
     return [isComment, input];
 }    
 
-function SaveConfigToServer(_domainname){
-    // leere Zeilen am Ende löschen
-    var zw = config_split.length - 1;
-	 
-    while (config_split[zw] == "") {
-        config_split.pop();
-    }
-
-    var config_gesamt = "";
-	 
-    for (var i = 0; i < config_split.length; ++i)
-    {
-        config_gesamt = config_gesamt + config_split[i] + "\n";
-    } 
-
-    FileDeleteOnServer("/config/config.ini", _domainname);
-    FileSendContent(config_gesamt, "/config/config.ini", _domainname);          
-}
+// SaveConfigToServer(): readconfigcommon.js (saves config.ini safely, returns whether it worked)
 
 function getConfig() {
     return config_gesamt;
@@ -926,42 +909,30 @@ function getNUMBERS(_name, _type, _create = true) {
     return neuroi;
 }
 
-function CopyReferenceToImgTmp(_domainname) {
-    for (index = 0; index < 2; ++index) {
-        _filenamevon = REFERENCES[index]["name"];
-        _filenamenach = _filenamevon.replace("/config/", "/img/tmp/");
-        FileDeleteOnServer(_filenamenach, _domainname);
-        FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
-     
-        _filenamevon = _filenamevon.replace(".jpg", "_org.jpg");
-        _filenamenach = _filenamenach.replace(".jpg", "_org.jpg");
-        FileDeleteOnServer(_filenamenach, _domainname);
-        FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
-    }
-}
-
 function GetReferencesInfo(){
     return REFERENCES;
 }
 
 // Copy the new alignment marker(s) from /img/tmp/ over the ones in /config/ (settings partition in flash). No delete
 // first: the device replaces each file only once its copy is complete and keeps the old one if the copy fails
-// (/editflow?task=copy). Returns false if any copy failed.
+// (/editflow?task=copy). Per marker the "_org.jpg" copy goes first and the marker itself only if that worked; it
+// stops at the first failed copy. Returns false if any copy failed: the markers on the device may then be partly
+// updated (e.g. a new "_org.jpg" beside the old marker), so the caller asks the user to save again.
 function UpdateConfigReferences(_domainname){
-    var ok = true;
     for (var index = 0; index < 2; ++index) {
-        ok = UpdateConfigReference(index + 1, _domainname) && ok;
+        if (!UpdateConfigReference(index + 1, _domainname)) {
+            return false;
+        }
     }
-    return ok;
+    return true;
 }
 
 function UpdateConfigReference(_anzneueref, _domainname){
     var index = 0;
 
-    if (_anzneueref == 1) {	
+    if (_anzneueref == 1) {
         index = 0;
     }
-
     else if (_anzneueref == 2) {
         index = 1;
     }
@@ -969,13 +940,10 @@ function UpdateConfigReference(_anzneueref, _domainname){
     var _filenamenach = REFERENCES[index]["name"];
     var _filenamevon = _filenamenach.replace("/config/", "/img/tmp/");
 
-    var ok = FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
-
-    _filenamenach = _filenamenach.replace(".jpg", "_org.jpg");
-    _filenamevon = _filenamevon.replace(".jpg", "_org.jpg");
-
-    ok = FileCopyOnServer(_filenamevon, _filenamenach, _domainname) && ok;
-    return ok;
+    if (!FileCopyOnServer(_filenamevon.replace(".jpg", "_org.jpg"), _filenamenach.replace(".jpg", "_org.jpg"), _domainname)) {
+        return false;
+    }
+    return FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
 }	
 
 function getNUMBERInfo(){

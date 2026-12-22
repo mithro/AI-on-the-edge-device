@@ -49,7 +49,7 @@ std::string flowStartRefusalMessage(FlowCardState card, bool criticalBootError, 
 
 bool flowCardNeededForEditflowTask(const std::string &task)
 {
-    return (task == "test_take") || (task == "test_align") || (task == "copy") || (task == "cutref");
+    return (task == "test_take") || (task == "test_align") || (task == "cutref");
 }
 
 std::string uriPathWithoutQuery(const std::string &uri)

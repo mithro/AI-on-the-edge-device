@@ -1,5 +1,5 @@
 // Card gate of the flow endpoints (fork, storage split): /doinit, /json, /value, /flow_start, /setPreValue and the
-// /editflow tasks that run flow steps or copy card files. Pure (no ESP-IDF), host tests in test/host.
+// /editflow tasks that run flow steps or use card files. Pure (no ESP-IDF), host tests in test/host.
 #ifndef FLOW_CARD_GATE_H
 #define FLOW_CARD_GATE_H
 
@@ -32,9 +32,11 @@ std::string flowCardUnusableMessage(FlowCardState state, const std::string &endp
 // critical flag gives "Flow not available (critical error at boot): REST API <endpoint> not available".
 std::string flowStartRefusalMessage(FlowCardState card, bool criticalBootError, const std::string &endpoint);
 
-// /editflow?task=...: true for the tasks that need a usable card (test_take / test_align run flow steps, copy /
-// cutref read and write card files). The list tasks (namenumbers, data, tflite) answer without a card, and
-// cam_settings only changes the camera settings in RAM.
+// /editflow?task=...: true for the tasks that always need a usable card (test_take / test_align run flow steps,
+// cutref reads and writes card images). copy checks the card itself, only for the copies that use the card
+// (server_path_editflow_copy: SERVER_PATH_COPY_CARD), so that config.ini.new -> config.ini in flash works without
+// one. The list tasks (namenumbers, data, tflite) answer without a card, and cam_settings only changes the camera
+// settings in RAM.
 bool flowCardNeededForEditflowTask(const std::string &task);
 
 // The path of a request URI, without its query ("/setPreValue.html?numbers=main" -> "/setPreValue.html"), for the

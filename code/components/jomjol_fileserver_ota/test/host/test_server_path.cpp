@@ -193,6 +193,100 @@ static void test_read_rules(void)
     READ_PLAIN("/sdcard/x/config/config.ini");
 }
 
+// /editflow?task=copy and ?task=cutref: only the setup work folder and the markers in /config
+static void test_editflow_rules(void)
+{
+    // Plain *.jpg directly in /sdcard/config
+    CHECK(server_path_config_jpg("/sdcard/config/ref0.jpg"));
+    CHECK(server_path_config_jpg("/sdcard/config/ref0_org.jpg"));
+    CHECK(server_path_config_jpg("/sdcard/config/reference.jpg"));
+    CHECK(server_path_config_jpg("/sdcard/config/Ref1.JPG"));
+    CHECK(!server_path_config_jpg("/sdcard/config/config.ini"));
+    CHECK(!server_path_config_jpg("/sdcard/config/model.tflite"));
+    CHECK(!server_path_config_jpg("/sdcard/config/ref0.jpg.tmp"));
+    CHECK(!server_path_config_jpg("/sdcard/config/.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config/.x.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config/ x.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config/ref0.jpg."));
+    CHECK(!server_path_config_jpg("/sdcard/config/ref0.jpg "));
+    CHECK(!server_path_config_jpg("/sdcard/config/certs/a.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config/../ref0.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config//ref0.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard//config/ref0.jpg"));     // card partition 2, not flash
+    CHECK(!server_path_config_jpg("/SDCARD/CONFIG/ref0.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config/REF0~1.JPG"));
+    CHECK(!server_path_config_jpg("/sdcard/config/ref\\0.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config/wlan.ini.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/config/"));
+    CHECK(!server_path_config_jpg("/sdcard/ref0.jpg"));
+    CHECK(!server_path_config_jpg("/sdcard/img/tmp/ref0.jpg"));
+    CHECK(!server_path_config_jpg(nullptr));
+
+    // copy: the pages' alignment marker copies (img/tmp -> config), and img/tmp -> img/tmp
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/ref0.jpg", "/sdcard/config/ref0.jpg") == SERVER_PATH_COPY_CARD);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/ref1_org.jpg", "/sdcard/config/ref1_org.jpg") ==
+          SERVER_PATH_COPY_CARD);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/ref_zw.jpg", "/sdcard/img/tmp/x.jpg") == SERVER_PATH_COPY_CARD);
+    // config.ini only from its temporary upload, flash only
+    CHECK(server_path_editflow_copy(SERVER_PATH_CONFIG_INI_NEW, SERVER_PATH_CONFIG_INI) == SERVER_PATH_COPY_CONFIG_INI);
+    CHECK(server_path_editflow_copy("/sdcard/config/config.ini.new", "/sdcard/config/config.ini") ==
+          SERVER_PATH_COPY_CONFIG_INI);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/config.ini", "/sdcard/config/config.ini") ==
+          SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/config/config.ini.new", "/sdcard/config/wlan.ini") ==
+          SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/config/config.ini.new", "/sdcard/config/Config.ini") ==
+          SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/config/config.ini", "/sdcard/config/config.ini.new") ==
+          SERVER_PATH_COPY_REFUSED);
+    // Sources other than img/tmp: refused (no page copies out of /config any more)
+    CHECK(server_path_editflow_copy("/sdcard/config/ref0.jpg", "/sdcard/img/tmp/ref0.jpg") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/config/config.ini", "/sdcard/img/tmp/x.jpg") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/config/wlan.ini", "/sdcard/img/tmp/x") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/wlan.ini", "/sdcard/img/tmp/x") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/log/manifest.txt", "/sdcard/img/tmp/x") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/ro/config_seed/config.ini", "/sdcard/img/tmp/x") ==
+          SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard//img/tmp/x.jpg", "/sdcard/config/ref0.jpg") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/../manifest.txt", "/sdcard/img/tmp/x") ==
+          SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/", "/sdcard/config/ref0.jpg") == SERVER_PATH_COPY_REFUSED);
+    // Targets other than img/tmp or a plain *.jpg in /config: refused
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/config/config.ini") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/config/wlan.ini") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/config/model.tflite") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/img/tmp/wlan.ini") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/img/tmp/ALIGNPAD.SYS") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/img/manifest.txt") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/log/x.jpg") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/x.jpg") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard//img/tmp/x.jpg") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/ro/html/index.html") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", "/sdcard/config/../wlan.ini.jpg") ==
+          SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy(nullptr, "/sdcard/img/tmp/x") == SERVER_PATH_COPY_REFUSED);
+    CHECK(server_path_editflow_copy("/sdcard/img/tmp/x", nullptr) == SERVER_PATH_COPY_REFUSED);
+
+    // cutref: the page cuts the markers out of /config/reference.jpg into img/tmp
+    CHECK(server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/img/tmp/ref0.jpg",
+                                      "/sdcard/img/tmp/ref0_org.jpg"));
+    CHECK(server_path_editflow_cutref("/sdcard/img/tmp/reference.jpg", "/sdcard/img/tmp/ref1.jpg",
+                                      "/sdcard/img/tmp/ref1_org.jpg"));
+    CHECK(server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/config/ref0.jpg",
+                                      "/sdcard/config/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/config.ini", "/sdcard/img/tmp/ref0.jpg",
+                                       "/sdcard/img/tmp/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/log/x.jpg", "/sdcard/img/tmp/ref0.jpg", "/sdcard/img/tmp/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/config/config.ini",
+                                       "/sdcard/config/config_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/img/tmp/ref0.jpg",
+                                       "/sdcard/log/ref0_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/img/tmp/wlan.ini",
+                                       "/sdcard/img/tmp/wlan_org.jpg"));
+    CHECK(!server_path_editflow_cutref("/sdcard/config/reference.jpg", "/sdcard/img/x.jpg", "/sdcard/img/x_org.jpg"));
+    CHECK(!server_path_editflow_cutref(nullptr, "/sdcard/img/tmp/a.jpg", "/sdcard/img/tmp/a_org.jpg"));
+}
+
 int main()
 {
     test_wlan_secret_names();
@@ -200,6 +294,7 @@ int main()
     test_not_secret();
     test_ambiguous_and_storage();
     test_read_rules();
+    test_editflow_rules();
     printf("server path tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

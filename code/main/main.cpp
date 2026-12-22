@@ -38,6 +38,7 @@
     #include "server_mqtt.h"
 #endif //ENABLE_MQTT
 #include "Helper.h"
+#include "file_copy.h"
 #include "statusled.h"
 #include "sdcard_check.h"
 #include "syslog.h"
@@ -490,6 +491,13 @@ extern "C" void app_main(void)
     }
     if (settings_fs_mounted()) {
         MakeDir(STORAGE_SETTINGS_MOUNT "/certs"); // settings LittleFS (flash): mandatory for mqtt certificates
+        // Leftover "<name>.jpg.tmp" of a marker copy cut short by a reboot (/editflow?task=copy, CopyFileReplace):
+        // the old marker is still in place, the half copy only takes room. wlan.ini.tmp is left to RecoverWlanFile.
+        const int removed = RemoveLeftoverJpgTmpFiles(STORAGE_SETTINGS_MOUNT);
+        if (removed > 0) {
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Removed " + std::to_string(removed) + " leftover *.jpg.tmp file(s) from "
+                                STORAGE_SETTINGS_MOUNT);
+        }
     }
 
     // Check for updates
@@ -803,10 +811,14 @@ extern "C" void app_main(void)
     // Without config.ini (in flash) the flow is not started: WiFi and the API run, config.ini can be uploaded
     // to /config/ (file server) and the device rebooted. No access point for this (see CheckStartAPMode).
     // ********************************************
+    // A missing config.ini normally also sets SYSTEM_STATUS_FOLDER_CHECK_BAD (the folder check includes it, with a usable
+    // card), so the hint is logged whatever else is set; the branches below then decide what runs.
     bool bConfigMissing = !FileExists(CONFIG_FILE);
-    if (bConfigMissing && ((getSystemStatus() & 0xFF) == 0)) {
+    if (bConfigMissing) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "No " + std::string(CONFIG_FILE) + ": flow (scheduled capture + AI reading) not started. "
                                                 "WiFi and the API run; upload config.ini to /config/ and reboot");
+    }
+    if (bConfigMissing && ((getSystemStatus() & 0xFF) == 0)) {
         OtaConfirmFlowSettled("no config.ini, no flow");
     }
     else if (getSystemStatus() == 0) { // No error flag is set

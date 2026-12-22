@@ -858,7 +858,9 @@
             drawRotated(false);
 
             WriteConfigININew();
-            SaveConfigToServer(domainname);    
+            if (!SaveConfigToServer(domainname)) {
+                return; // error shown, the device kept the previous config.ini
+            }
 
             SaveCanvasToImage(canvas, "/config/reference.jpg", true, domainname);
             				

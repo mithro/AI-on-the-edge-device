@@ -26,6 +26,7 @@
 
 #include "server_file.h"
 #include "server_ota.h"
+#include "server_path.h"
 
 #include "read_wlanini.h"
 #include "connect_wlan.h"
@@ -95,6 +96,25 @@ bool getIsPlannedReboot(void)
 int getCountFlowRounds(void)
 {
     return countRounds;
+}
+
+// Longest in= / out= path of /editflow?task=copy|cutref (with the terminating NUL)
+#define EDITFLOW_PATH_MAX 128
+
+// httpd_query_key_value() into buf: true only for ESP_OK (false if the key is missing or its value does not fit)
+static bool editflow_query_value(const char *query, const char *key, char *buf, size_t len)
+{
+    return httpd_query_key_value(query, key, buf, len) == ESP_OK;
+}
+
+// 400 text/plain reply of /editflow (missing or too long parameter)
+static esp_err_t send_editflow_bad_request(httpd_req_t *req, const std::string &msg)
+{
+    httpd_resp_set_status(req, "400 Bad Request");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+    httpd_resp_send(req, msg.c_str(), msg.length());
+    return ESP_OK;
 }
 
 // Path below /sdcard named by a setup page for editflow copy / cutref. The work folder moved
@@ -555,7 +575,10 @@ esp_err_t handler_init(httpd_req_t *req)
 
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
 #ifdef ENABLE_MQTT
-    if (MQTTNoFlowActive()) { // Init would reconfigure MQTT under the no-flow publisher (MQTTWithoutFlow.cpp)
+    // Defensive, unreachable today: the no-flow MQTT publisher (MQTTWithoutFlow.cpp) is only started after a
+    // critical boot error, which the refusal above already answers. Kept in case that changes: Init would then
+    // reconfigure MQTT under the no-flow publisher.
+    if (MQTTNoFlowActive()) {
         httpd_resp_set_status(req, "503 Service Unavailable");
         httpd_resp_send(req, "Flow not available (critical error at boot), init not possible", HTTPD_RESP_USE_STRLEN);
         return ESP_OK;
@@ -683,7 +706,6 @@ esp_err_t handler_json(httpd_req_t *req)
 
     ESP_LOGD(TAG, "handler_JSON uri: %s", req->uri);
 
-    const FlowCardState card = flow_card_state_now();
     if (bTaskAutoFlowCreated)
     {
         httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -699,12 +721,15 @@ esp_err_t handler_json(httpd_req_t *req)
             httpd_resp_send(req, NULL, 0);
         }
     }
-    else if (card != FLOW_CARD_USABLE) // No flow without a usable card: say why, not "not (yet)"
-    {
-        return send_sdcard_unusable(req, card, "/json");
-    }
     else
     {
+        // No flow without a usable card or after another critical boot error (PSRAM, heap, camera): the flow task
+        // is never started, so say why (503), not "not (yet)"
+        const std::string refusal = flowStartRefusalMessage(flow_card_state_now(), critical_boot_error_now(), "/json");
+        if (!refusal.empty())
+        {
+            return send_flow_unavailable(req, refusal);
+        }
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Flow not (yet) started: REST API /json not yet available!");
         return ESP_ERR_NOT_FOUND;
     }
@@ -785,7 +810,6 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
     LogFile.WriteHeapInfo("handler water counter - Start");
 #endif
 
-    const FlowCardState card = flow_card_state_now();
     if (bTaskAutoFlowCreated)
     {
         bool _rawValue = false;
@@ -1014,12 +1038,15 @@ esp_err_t handler_wasserzaehler(httpd_req_t *req)
         /* Respond with an empty chunk to signal HTTP response completion */
         httpd_resp_sendstr_chunk(req, NULL);
     }
-    else if (card != FLOW_CARD_USABLE) // No flow without a usable card: say why, not "not (yet)"
-    {
-        return send_sdcard_unusable(req, card, "/value");
-    }
     else
     {
+        // No flow without a usable card or after another critical boot error (PSRAM, heap, camera): the flow task
+        // is never started, so say why (503), not "not (yet)"
+        const std::string refusal = flowStartRefusalMessage(flow_card_state_now(), critical_boot_error_now(), "/value");
+        if (!refusal.empty())
+        {
+            return send_flow_unavailable(req, refusal);
+        }
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Flow not (yet) started: REST API /value not available!");
         return ESP_ERR_NOT_FOUND;
     }
@@ -1054,8 +1081,9 @@ esp_err_t handler_editflow(httpd_req_t *req)
         }
     }
 
-    // Flow steps (test_take, test_align) and card file copies (copy, cutref) need a usable card; the list tasks
-    // answer without one (empty lists), cam_settings only changes the camera settings in RAM
+    // Flow steps (test_take, test_align) and cutref (cuts card images) need a usable card; copy checks it itself
+    // (only its card copies need it, not config.ini.new -> config.ini in flash); the list tasks answer without one
+    // (empty lists), cam_settings only changes the camera settings in RAM
     if (flowCardNeededForEditflowTask(_task))
     {
         const FlowCardState card = flow_card_state_now();
@@ -1085,23 +1113,52 @@ esp_err_t handler_editflow(httpd_req_t *req)
 
     if (_task.compare("copy") == 0)
     {
-        std::string in, out, zw;
-
-        httpd_query_key_value(_query, "in", _valuechar, 30);
-        in = std::string(_valuechar);
-        httpd_query_key_value(_query, "out", _valuechar, 30);
-        out = std::string(_valuechar);
+        // Only the copies the setup pages make (server_path_editflow_copy): an alignment marker from /img/tmp/
+        // over /config/<name>.jpg (or within /img/tmp/), and the temporary config.ini upload over config.ini.
+        // Anything else is refused with 403, so this cannot read or overwrite other card or flash files.
+        char inchar[EDITFLOW_PATH_MAX], outchar[EDITFLOW_PATH_MAX];
+        if (!editflow_query_value(_query, "in", inchar, sizeof(inchar)) ||
+            !editflow_query_value(_query, "out", outchar, sizeof(outchar)))
+        {
+            return send_editflow_bad_request(req, "copy needs in= and out= (at most " +
+                                                      std::to_string(EDITFLOW_PATH_MAX - 1) + " characters each)");
+        }
 
 #ifdef DEBUG_DETAIL_ON
-        ESP_LOGD(TAG, "in: %s", in.c_str());
-        ESP_LOGD(TAG, "out: %s", out.c_str());
+        ESP_LOGD(TAG, "in: %s", inchar);
+        ESP_LOGD(TAG, "out: %s", outchar);
 #endif
 
-        in = editflow_sdcard_path(in, false);
-        out = editflow_sdcard_path(out, true);
+        const std::string in = editflow_sdcard_path(inchar, false);
+        std::string out = editflow_sdcard_path(outchar, false);
 
-        // Replaces an existing out (the web pages copy over the reference images in the settings partition without
-        // deleting them first); a failed copy keeps it (CopyFileReplace) and answers 500, so a page can tell
+        if (isWlanSecretFile(in.c_str()) || isWlanSecretFile(out.c_str())) // WiFi settings (passwords)
+        {
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to use wlan.ini");
+            return ESP_FAIL;
+        }
+        const server_path_copy_kind kind = server_path_editflow_copy(in.c_str(), out.c_str());
+        if (kind == SERVER_PATH_COPY_REFUSED)
+        {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "editflow copy refused: " + in + " -> " + out);
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                                "Not allowed: copy only from /img/tmp/ to /img/tmp/ or /config/<name>.jpg");
+            return ESP_FAIL;
+        }
+        // The marker copies read the card (partition 3); config.ini.new -> config.ini is flash only
+        if (kind == SERVER_PATH_COPY_CARD)
+        {
+            const FlowCardState card = flow_card_state_now();
+            if (card != FLOW_CARD_USABLE)
+            {
+                return send_sdcard_unusable(req, card, "/editflow?task=copy");
+            }
+            out = editflow_sdcard_path(outchar, true); // makes /img/tmp if out is in it
+        }
+
+        // Replaces an existing out (the web pages copy over the reference images and config.ini in the settings
+        // partition without deleting them first); a failed copy keeps it (CopyFileReplace) and answers 500
+        std::string zw;
         httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
         if (CopyFileReplace(in, out))
         {
@@ -1118,73 +1175,82 @@ esp_err_t handler_editflow(httpd_req_t *req)
 
     if (_task.compare("cutref") == 0)
     {
-        std::string in, out, zw;
+        std::string zw;
         int x = 0, y = 0, dx = 20, dy = 20;
         bool enhance = false;
 
-        httpd_query_key_value(_query, "in", _valuechar, 30);
-        in = std::string(_valuechar);
+        char inchar[EDITFLOW_PATH_MAX], outchar[EDITFLOW_PATH_MAX];
+        char xchar[10], ychar[10], dxchar[10], dychar[10]; // at most 9 characters: std::stoi() cannot overflow
+        if (!editflow_query_value(_query, "in", inchar, sizeof(inchar)) ||
+            !editflow_query_value(_query, "out", outchar, sizeof(outchar)) ||
+            !editflow_query_value(_query, "x", xchar, sizeof(xchar)) ||
+            !editflow_query_value(_query, "y", ychar, sizeof(ychar)) ||
+            !editflow_query_value(_query, "dx", dxchar, sizeof(dxchar)) ||
+            !editflow_query_value(_query, "dy", dychar, sizeof(dychar)))
+        {
+            return send_editflow_bad_request(req, "cutref needs in=, out= (at most " +
+                                                      std::to_string(EDITFLOW_PATH_MAX - 1) +
+                                                      " characters each), x=, y=, dx=, dy= (at most 9 characters each)");
+        }
 
-        httpd_query_key_value(_query, "out", _valuechar, 30);
-        out = std::string(_valuechar);
-
-        httpd_query_key_value(_query, "x", _valuechar, 30);
-        std::string _x = std::string(_valuechar);
+        std::string _x = xchar, _y = ychar, _dx = dxchar, _dy = dychar; // isStringNumeric() may rewrite ',' to '.' 
         if (isStringNumeric(_x))
         {
             x = std::stoi(_x);
         }
-
-        httpd_query_key_value(_query, "y", _valuechar, 30);
-        std::string _y = std::string(_valuechar);
         if (isStringNumeric(_y))
         {
             y = std::stoi(_y);
         }
-
-        httpd_query_key_value(_query, "dx", _valuechar, 30);
-        std::string _dx = std::string(_valuechar);
         if (isStringNumeric(_dx))
         {
             dx = std::stoi(_dx);
         }
-
-        httpd_query_key_value(_query, "dy", _valuechar, 30);
-        std::string _dy = std::string(_valuechar);
         if (isStringNumeric(_dy))
         {
             dy = std::stoi(_dy);
         }
 
 #ifdef DEBUG_DETAIL_ON
-        ESP_LOGD(TAG, "in: %s", in.c_str());
-        ESP_LOGD(TAG, "out: %s", out.c_str());
+        ESP_LOGD(TAG, "in: %s", inchar);
+        ESP_LOGD(TAG, "out: %s", outchar);
         ESP_LOGD(TAG, "x: %s", _x.c_str());
         ESP_LOGD(TAG, "y: %s", _y.c_str());
         ESP_LOGD(TAG, "dx: %s", _dx.c_str());
         ESP_LOGD(TAG, "dy: %s", _dy.c_str());
 #endif
 
-        if (httpd_query_key_value(_query, "enhance", _valuechar, 10) == ESP_OK)
+        // enhance is optional (absent: false); present but too long: 400
+        char enhancechar[10];
+        const esp_err_t enhance_err = httpd_query_key_value(_query, "enhance", enhancechar, sizeof(enhancechar));
+        if (enhance_err == ESP_OK)
         {
-            string _enhance = std::string(_valuechar);
-
-            if (_enhance.compare("true") == 0)
-            {
-                enhance = true;
-            }
+            enhance = (strcmp(enhancechar, "true") == 0);
+        }
+        else if (enhance_err != ESP_ERR_NOT_FOUND)
+        {
+            return send_editflow_bad_request(req, "cutref: enhance= too long");
         }
 
-        in = editflow_sdcard_path(in, false);
-        out = editflow_sdcard_path(out, true);
-
-        std::string out2 = out.substr(0, out.length() - 4) + "_org.jpg";
+        const std::string in = editflow_sdcard_path(inchar, false);
+        std::string out = editflow_sdcard_path(outchar, false);
+        const std::string out2 = out.substr(0, out.length() - 4) + "_org.jpg";
 
         if (isWlanSecretFile(in.c_str()) || isWlanSecretFile(out.c_str()) || isWlanSecretFile(out2.c_str())) // WiFi settings (passwords)
         {
             httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not allowed to use wlan.ini");
             return ESP_FAIL;
         }
+        // Only from /img/tmp/ or /config/<name>.jpg (the page cuts the markers out of /config/reference.jpg) into
+        // /img/tmp/ or /config/<name>.jpg (server_path_editflow_cutref)
+        if (!server_path_editflow_cutref(in.c_str(), out.c_str(), out2.c_str()))
+        {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "editflow cutref refused: " + in + " -> " + out + ", " + out2);
+            httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                                "Not allowed: cutref only from /img/tmp/ or /config/<name>.jpg to /img/tmp/ or /config/<name>.jpg");
+            return ESP_FAIL;
+        }
+        out = editflow_sdcard_path(outchar, true); // makes /img/tmp if out is in it
 
         if ((flowctrl.SetupModeActive || flowctrl.isFlowIdle()) && psram_init_shared_memory_for_take_image_step())
         {

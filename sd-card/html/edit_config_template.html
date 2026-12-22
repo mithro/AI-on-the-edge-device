@@ -2837,7 +2837,9 @@ function saveTextAsFile() {
 
 	ReadParameterAll();
 	WriteConfigININew();
-	SaveConfigToServer(domainname);
+	if (!SaveConfigToServer(domainname)) {
+		return; // error shown, the device kept the previous config.ini
+	}
 
     if(window.location.hash) {
         var hash = window.location.hash.substring(1); //Puts hash in variable, and removes the # character

@@ -81,8 +81,9 @@ static void testEditflowTasks(void)
 {
     EXPECT(flowCardNeededForEditflowTask("test_take"));
     EXPECT(flowCardNeededForEditflowTask("test_align"));
-    EXPECT(flowCardNeededForEditflowTask("copy"));
     EXPECT(flowCardNeededForEditflowTask("cutref"));
+    // copy checks the card itself, only for its card copies (config.ini.new -> config.ini is flash only)
+    EXPECT(!flowCardNeededForEditflowTask("copy"));
     // Answer without a card (empty lists) or only touch RAM
     EXPECT(!flowCardNeededForEditflowTask("namenumbers"));
     EXPECT(!flowCardNeededForEditflowTask("data"));

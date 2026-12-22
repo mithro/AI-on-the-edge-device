@@ -69,9 +69,10 @@
 
 	function saveTextAsFile()
 	{
-		FileDeleteOnServer("/config/config.ini", domainname);
 		var textToSave = document.getElementById("inputTextToSave").value;
-		FileSendContent(textToSave, "/config/config.ini", domainname);
+		if (!SaveConfigTextToServer(textToSave, domainname)) {
+			return; // error shown, the device kept the previous config.ini
+		}
 
 		firework.launch('Configuration saved. It will get applied after the next reboot!<br><br>\n<a id="reboot_button" onclick="doReboot()">reboot now</a>', 'success', 5000);
 	}
