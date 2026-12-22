@@ -222,29 +222,37 @@ PSRAM free / largest block; the rest of the round is not run, nothing is read or
 empty image). The next round tries again; a second failure in a row reboots (as stock does for a
 camera that gives no frame) and counts the reboot in RTC memory (magic + check value; random after
 power-on, then 0). Just before that reboot (before its log line) it also sets a guard-reboot flag
-in RTC memory, which every boot reads and clears first thing in app_main. A crash reset (panic,
-interrupt / task / other watchdog, brownout) that was not a planned reboot counts like such a
-guard reboot at the next boot, since a wake can fail by crashing the board (ESP32-CAMs brown out
-when the camera powers up) without setting the flag. After 2 such reboots in a row the next boot
-runs the camera always on at 20 MHz (fallback: idle power-down off, one WARN at boot;
-/api/v1/diag overrides still apply). So with the count at 2 or more, an unrelated crash also gives
-a fallback boot. After 288 flow rounds with an image or 24 h, whichever comes first, the
-configured setting comes back at runtime (probation; the count is kept, so the next guard reboot
-goes straight back to fallback); after the same period again the count is cleared. An ordinary
-reboot (config save, OTA, /reboot: planned, no flag) in fallback or probation does not restart
-the fallback: the next boot resumes probation (one WARN), and the probation period (288 rounds /
-24 h) starts again at that boot. So frequent ordinary reboots can keep the board in probation
-(idle power-down on, count kept) for longer than 24 h. Two reboots that do not come from a wake
-are ordinary reboots too and so end a fallback early (the next boot is probation): a capture
-that gets no frame from a camera that is running (with the idle power-down off, as in fallback,
-this reboots at once as in stock) and a failed CImageBasis::LoadFromMemory(). Outside fallback
-and probation a flow round with an image resets the count. /api/v1/diag `reboot_guard` shows
-`fallback_camera_on` (this boot is in fallback), `probation` (probation now), `wake_reboots_at_boot`
-(the count at boot), `guard_reboot_at_boot` (the flag was set: this boot follows a guard
-reboot), `crash_reset_at_boot` (this boot follows an unplanned crash reset, counted as a guard
-reboot) and `flow_wake_fails_in_row` (flow captures in a row whose wake failed, this boot). HTTP
-captures answer 500 and never reboot. With the idle power-down off, a capture without a frame reboots at
-once as in stock.
+in RTC memory, which every boot reads and clears first thing in app_main. A wake can also fail by
+crashing the board (ESP32-CAMs brown out when the camera powers up; a panic or watchdog in the
+driver), which sets no flag. So a wake-in-progress marker in RTC memory is set while a wake runs
+(light wake, both full-wake tries, the sensor settings, and the first frame grab of a flow capture
+right after a wake) and cleared when it ends. A crash reset (panic, interrupt / task / other
+watchdog, brownout) that was not a planned reboot, with that marker set, raises the count by one
+at the next boot (one WARN at boot, in any mode) and counts as a guard reboot for that boot. So 2
+crashes in wakes in a row reach the fallback like 2 guard reboots. After 2 such reboots in a row
+the next boot runs the camera always on at 20 MHz (fallback: idle power-down off, one WARN at
+boot; /api/v1/diag overrides still apply). A crash outside a wake does not raise the count; with
+the count at 2 or more it boots into fallback instead of probation (a backstop for a wake crash
+the marker missed, so an unrelated crash with that count also gives a fallback boot). After 288
+flow rounds with an image or 24 h, whichever comes first, the configured setting comes back at
+runtime (probation; the count is kept, so the next guard reboot goes straight back to fallback);
+after the same period again the count is cleared. An ordinary reboot (config save, OTA, /reboot:
+planned, no flag) in fallback or probation does not restart the fallback: the next boot resumes
+probation (one WARN), and the probation period (288 rounds / 24 h) starts again at that boot. So
+frequent ordinary reboots can keep the board in probation (idle power-down on, count kept) for
+longer than 24 h. Two reboots that do not come from a wake are ordinary reboots too and so end a
+fallback early (the next boot is probation): a capture that gets no frame from a camera that is
+running (with the idle power-down off, as in fallback, this reboots at once as in stock) and a
+failed CImageBasis::LoadFromMemory(). Outside fallback and probation a flow round with an image
+resets the count. /api/v1/diag `reboot_guard` shows `fallback_camera_on` (this boot is in
+fallback), `probation` (probation now), `wake_reboots_at_boot` (the count at boot, after a wake
+crash's raise), `guard_reboot_at_boot` (the flag was set: this boot follows a guard reboot),
+`crash_reset_at_boot` (this boot follows an unplanned crash reset; it affects the boot only when
+the count is 2 or more: fallback instead of probation), `wake_crash_at_boot` (that crash came
+during a camera wake: the count was raised by one), `reset_reason_at_boot` (esp_reset_reason() of
+this boot: 4 panic, 5 interrupt watchdog, 6 task watchdog, 7 other watchdog, 9 brownout, 3
+software reboot, 1 power-on) and `flow_wake_fails_in_row` (flow captures in a row whose wake
+failed, this boot). HTTP captures answer 500 and never reboot.
 
 Camera clock: config.ini [TakeImage] `CamXclkFreq` (8, 10, 20 MHz, default 20 as stock). 16 MHz is
 not offered: the 1-bit LEDC timer from 80 MHz APB would need the divider 80 / (2 x 16) = 2.5, a

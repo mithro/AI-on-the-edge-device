@@ -138,23 +138,62 @@ static void testGuardCrashReset(void)
            CAMERA_WAKE_GUARD_BOOT_NORMAL);
 }
 
+static void testWakeCrashMarker(void)
+{
+    EXPECT(cameraWakeInProgressMarkerValid(CAMERA_WAKE_IN_PROGRESS_MAGIC, CAMERA_WAKE_IN_PROGRESS_CHECK));
+    EXPECT(!cameraWakeInProgressMarkerValid(0, 0)); // cleared after every wake and at every boot
+    EXPECT(!cameraWakeInProgressMarkerValid(CAMERA_WAKE_IN_PROGRESS_MAGIC, 0));
+    EXPECT(!cameraWakeInProgressMarkerValid(0, CAMERA_WAKE_IN_PROGRESS_CHECK));
+    EXPECT(!cameraWakeInProgressMarkerValid(0xFFFFFFFFu, 0xFFFFFFFFu));
+    EXPECT(!cameraWakeInProgressMarkerValid(CAMERA_WAKE_IN_PROGRESS_MAGIC, CAMERA_WAKE_IN_PROGRESS_CHECK ^ 1u));
+    // Not the guard-reboot flag's pair, either way round
+    EXPECT(!cameraWakeInProgressMarkerValid(CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK));
+    EXPECT(!cameraWakeGuardRebootFlagValid(CAMERA_WAKE_IN_PROGRESS_MAGIC, CAMERA_WAKE_IN_PROGRESS_CHECK));
+    EXPECT(CAMERA_WAKE_IN_PROGRESS_CHECK != CAMERA_WAKE_GUARD_REBOOT_CHECK);
+
+    // Marker set, unplanned crash: a crash in a wake
+    EXPECT(cameraWakeGuardCrashInWake(true, false, CAMERA_WAKE_RST_PANIC));
+    EXPECT(cameraWakeGuardCrashInWake(true, false, CAMERA_WAKE_RST_INT_WDT));
+    EXPECT(cameraWakeGuardCrashInWake(true, false, CAMERA_WAKE_RST_TASK_WDT));
+    EXPECT(cameraWakeGuardCrashInWake(true, false, CAMERA_WAKE_RST_WDT));
+    EXPECT(cameraWakeGuardCrashInWake(true, false, CAMERA_WAKE_RST_BROWNOUT));
+    // Planned (a reboot, or a crash while a planned reboot shuts down, during a wake): not counted
+    EXPECT(!cameraWakeGuardCrashInWake(true, true, CAMERA_WAKE_RST_PANIC));
+    EXPECT(!cameraWakeGuardCrashInWake(true, true, CAMERA_WAKE_RST_BROWNOUT));
+    EXPECT(!cameraWakeGuardCrashInWake(true, true, 3));
+    // Not a crash (esp_restart() without the planned marker, power-on, deep sleep, unknown)
+    EXPECT(!cameraWakeGuardCrashInWake(true, false, 3));
+    EXPECT(!cameraWakeGuardCrashInWake(true, false, 1));
+    EXPECT(!cameraWakeGuardCrashInWake(true, false, 8));
+    EXPECT(!cameraWakeGuardCrashInWake(true, false, 0));
+    // No marker: a crash outside a wake
+    EXPECT(!cameraWakeGuardCrashInWake(false, false, CAMERA_WAKE_RST_PANIC));
+    EXPECT(!cameraWakeGuardCrashInWake(false, false, CAMERA_WAKE_RST_BROWNOUT));
+}
+
 // The RTC state over a sequence of boots, as ClassControllCamera.cpp keeps it: count (cleared at power-on and
-// after a recovery period), flag (set just before a guard reboot, read and cleared at every boot)
+// after a recovery period), flag (set just before a guard reboot, read and cleared at every boot), wake-in-progress
+// marker (set while a wake runs, read and cleared at every boot)
 struct GuardRtc
 {
     uint32_t reboots;
     uint32_t flagMagic;
     uint32_t flagCheck;
+    uint32_t markerMagic;
+    uint32_t markerCheck;
 };
 
 enum BootKind
 {
     BOOT_POWER_ON,
-    BOOT_GUARD,    // the flow's second wake failure in a row: count + 1, flag set, esp_restart()
-    BOOT_ORDINARY, // config save, OTA, /reboot (planned): RTC memory kept, flag not set
-    BOOT_CRASH,    // unplanned panic / watchdog / brownout (e.g. a wake that crashes the board): flag not set
+    BOOT_GUARD,        // the flow's second wake failure in a row: count + 1, flag set, esp_restart()
+    BOOT_ORDINARY,     // config save, OTA, /reboot (planned): RTC memory kept, flag not set
+    BOOT_CRASH,        // unplanned panic / watchdog / brownout outside a wake (or one the marker missed)
+    BOOT_WAKE_CRASH,   // unplanned brownout during a wake (marker set; e.g. the camera's inrush at power-up)
+    BOOT_WAKE_PLANNED, // a planned reboot during a wake (marker set; a panic while it shuts down)
 };
 
+// Mirrors ReadWakeGuardBootState() and CheckWakeRebootGuard()
 static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
 {
     if (kind == BOOT_GUARD)
@@ -163,27 +202,48 @@ static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
         rtc.flagMagic = CAMERA_WAKE_GUARD_REBOOT_MAGIC;
         rtc.flagCheck = CAMERA_WAKE_GUARD_REBOOT_CHECK;
     }
-    bool flag;
+    if ((kind == BOOT_WAKE_CRASH) || (kind == BOOT_WAKE_PLANNED))
+    {
+        rtc.markerMagic = CAMERA_WAKE_IN_PROGRESS_MAGIC;
+        rtc.markerCheck = CAMERA_WAKE_IN_PROGRESS_CHECK;
+    }
+    bool guard;
     if (kind == BOOT_POWER_ON)
     {
         rtc.reboots = 0;
-        flag = false;
+        guard = false;
     }
     else
     {
-        const bool planned = (kind == BOOT_ORDINARY) || (kind == BOOT_GUARD); // doReboot() marks it planned
-        const int reason = (kind == BOOT_CRASH) ? CAMERA_WAKE_RST_BROWNOUT : 3; // 3: ESP_RST_SW
-        flag = cameraWakeGuardCountsAsGuardReboot(cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck),
-                                                  planned, reason);
+        // doReboot() marks it planned
+        const bool planned = (kind == BOOT_ORDINARY) || (kind == BOOT_GUARD) || (kind == BOOT_WAKE_PLANNED);
+        int reason = 3; // ESP_RST_SW
+        if ((kind == BOOT_CRASH) || (kind == BOOT_WAKE_CRASH))
+        {
+            reason = CAMERA_WAKE_RST_BROWNOUT;
+        }
+        else if (kind == BOOT_WAKE_PLANNED)
+        {
+            reason = CAMERA_WAKE_RST_PANIC;
+        }
+        if (cameraWakeGuardCrashInWake(cameraWakeInProgressMarkerValid(rtc.markerMagic, rtc.markerCheck), planned,
+                                       reason))
+        {
+            rtc.reboots++;
+        }
+        guard = cameraWakeGuardCountsAsGuardReboot(cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck),
+                                                   planned, reason);
     }
     rtc.flagMagic = 0; // consumed at every boot
     rtc.flagCheck = 0;
-    return cameraWakeGuardBootMode(rtc.reboots, flag);
+    rtc.markerMagic = 0;
+    rtc.markerCheck = 0;
+    return cameraWakeGuardBootMode(rtc.reboots, guard);
 }
 
 static void testGuardSequence(void)
 {
-    GuardRtc rtc = {0xDEADBEEFu, CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK}; // random RTC
+    GuardRtc rtc = {0xDEADBEEFu, CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK, 0, 0}; // random RTC
     EXPECT(bootWith(rtc, BOOT_POWER_ON) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // stale flag ignored at power-on
     EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // and cleared then
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1
@@ -200,14 +260,15 @@ static void testGuardSequence(void)
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1, not 2
 }
 
-// The review finding: wakes that fail by crashing (brownout at camera power-up) must not loop in probation
+// Backstop: crashes the wake marker did not see (or unrelated ones) with the count at the limit must not loop in
+// probation
 static void testGuardCrashSequence(void)
 {
-    GuardRtc rtc = {0, 0, 0};
+    GuardRtc rtc = {0, 0, 0, 0, 0};
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);    // count 1
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);  // count 2
     EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // config save: probation
-    // Probation turns the idle power-down on; the next wake browns the board out: back to fallback, every time
+    // Probation turns the idle power-down on; the board crashes (marker not set): back to fallback, every time
     for (int i = 0; i < 5; i++)
     {
         EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
@@ -220,6 +281,53 @@ static void testGuardCrashSequence(void)
     EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
 }
 
+// Wakes that fail by crashing the board raise the count (wake-in-progress marker)
+static void testWakeCrashSequence(void)
+{
+    GuardRtc rtc = {0, 0, 0, 0, 0};
+    EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL); // count 0 -> 1
+    EXPECT(rtc.reboots == 1);
+    EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_FALLBACK); // count 1 -> 2
+    EXPECT(rtc.reboots == 2);
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // marker of the last boot not reused
+    EXPECT(rtc.reboots == 2);
+    EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_FALLBACK); // a wake crash in probation: back
+    EXPECT(rtc.reboots == 3);
+
+    // A guard reboot and a wake crash count together
+    rtc = {0, 0, 0, 0, 0};
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1
+    EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_FALLBACK); // count 2
+    rtc = {0, 0, 0, 0, 0};
+    EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL); // count 1
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);    // count 2
+
+    // A planned reboot during a wake (even a panic while it shuts down): not counted
+    rtc = {0, 0, 0, 0, 0};
+    for (int i = 0; i < 3; i++)
+    {
+        EXPECT(bootWith(rtc, BOOT_WAKE_PLANNED) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    }
+    EXPECT(rtc.reboots == 0);
+    rtc.reboots = 1;
+    EXPECT(bootWith(rtc, BOOT_WAKE_PLANNED) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(rtc.reboots == 1);
+
+    // A crash outside a wake: not counted
+    rtc = {0, 0, 0, 0, 0};
+    EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(rtc.reboots == 0);
+
+    // Power-on with random RTC memory that happens to hold a valid marker: ignored, and cleared (a later crash
+    // outside a wake does not count)
+    rtc = {0xDEADBEEFu, 0, 0, CAMERA_WAKE_IN_PROGRESS_MAGIC, CAMERA_WAKE_IN_PROGRESS_CHECK};
+    EXPECT(bootWith(rtc, BOOT_POWER_ON) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(rtc.reboots == 0);
+    EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    EXPECT(rtc.reboots == 0);
+}
+
 int main(void)
 {
     testOv2640();
@@ -230,6 +338,8 @@ int main(void)
     testGuardCrashReset();
     testGuardSequence();
     testGuardCrashSequence();
+    testWakeCrashMarker();
+    testWakeCrashSequence();
     if (failures)
     {
         std::printf("%d failure(s)\n", failures);

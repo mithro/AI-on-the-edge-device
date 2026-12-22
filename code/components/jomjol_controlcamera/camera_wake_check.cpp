@@ -53,6 +53,16 @@ bool cameraWakeGuardCountsAsGuardReboot(bool guardFlag, bool plannedReboot, int 
     return guardFlag || (!plannedReboot && cameraWakeGuardResetIsCrash(resetReason));
 }
 
+bool cameraWakeInProgressMarkerValid(uint32_t magic, uint32_t check)
+{
+    return (magic == CAMERA_WAKE_IN_PROGRESS_MAGIC) && (check == CAMERA_WAKE_IN_PROGRESS_CHECK);
+}
+
+bool cameraWakeGuardCrashInWake(bool marker, bool plannedReboot, int resetReason)
+{
+    return marker && !plannedReboot && cameraWakeGuardResetIsCrash(resetReason);
+}
+
 camera_wake_guard_boot_t cameraWakeGuardBootMode(uint32_t reboots, bool guardReboot)
 {
     if (reboots < CAMERA_WAKE_GUARD_REBOOTS)

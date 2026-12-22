@@ -85,9 +85,24 @@ bool cameraWakeGuardResetIsCrash(int resetReason);
 // (plannedReboot: the planned-reboot marker of MarkPlannedReboot(), set by config save, /reboot, OTA and every
 // doReboot(); a crash or watchdog while such a reboot shuts down keeps it set). A wake that fails by crashing the
 // board (brownout when the camera powers up, a panic or watchdog in the driver) sets no flag, so without this a board
-// in probation would loop: crash, probation (idle power-down on), wake, crash. The price: an unrelated crash while
-// the count is CAMERA_WAKE_GUARD_REBOOTS or more also gives a fallback boot (camera always on for one period).
+// in probation would loop: crash, probation (idle power-down on), wake, crash. This does not raise the count (a crash
+// seen in a wake does: cameraWakeGuardCrashInWake()); it is the backstop for a wake crash the marker missed. The
+// price: an unrelated crash while the count is CAMERA_WAKE_GUARD_REBOOTS or more also gives a fallback boot (camera
+// always on for one period) instead of probation.
 bool cameraWakeGuardCountsAsGuardReboot(bool guardFlag, bool plannedReboot, int resetReason);
+
+// Wake-in-progress marker (RTC memory, ClassControllCamera.cpp): set while a camera wake runs (wakeLocked(): light
+// wake, both full-wake tries, the sensor settings, cam_start(); and the first frame grab of a flow capture right after
+// a wake), cleared when it returns. Read and cleared once at every boot. Valid only as the exact magic / check pair.
+#define CAMERA_WAKE_IN_PROGRESS_MAGIC 0x43574950u // "CWIP"
+#define CAMERA_WAKE_IN_PROGRESS_CHECK (~CAMERA_WAKE_IN_PROGRESS_MAGIC ^ 0x7A3C91E5u)
+bool cameraWakeInProgressMarkerValid(uint32_t magic, uint32_t check);
+
+// This boot follows a crash during a camera wake: the wake-in-progress marker was set (marker: valid), the reset was
+// a crash (cameraWakeGuardResetIsCrash()) and not a planned reboot. Such a boot raises the wake-failure reboot count
+// by one (as a guard reboot does), so wakes that fail by crashing the board (brownout at camera power-up, a panic or
+// watchdog in the driver) reach the fallback after CAMERA_WAKE_GUARD_REBOOTS in a row, also from a count of 0.
+bool cameraWakeGuardCrashInWake(bool marker, bool plannedReboot, int resetReason);
 
 // What this boot does. reboots: the wake-failure reboot count read at boot (0 after a power-on);
 // guardReboot: this boot counts as a guard reboot (cameraWakeGuardCountsAsGuardReboot(): the reboot a failed wake

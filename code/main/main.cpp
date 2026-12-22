@@ -378,8 +378,9 @@ extern "C" void app_main(void)
     // Planned-reboot marker (RTC RAM): read and clear it before anything else, so that a crash in any
     // later init step (card, camera, WiFi) cannot reboot with the marker still set and look planned.
     CheckIsPlannedReboot();
-    // Camera wake reboot-loop guard: guard-reboot flag (RTC RAM) read and cleared now for the same reason. After
-    // CheckIsPlannedReboot(): an unplanned crash reset counts as a guard reboot (it reads getIsPlannedReboot()).
+    // Camera wake reboot-loop guard: guard-reboot flag and wake-in-progress marker (RTC RAM) read and cleared now
+    // for the same reason. After CheckIsPlannedReboot(): it reads getIsPlannedReboot() (only an unplanned crash in a
+    // camera wake raises the wake-failure reboot count).
     Camera.ReadWakeGuardBootState();
 
     //#ifdef CONFIG_HEAP_TRACING_STANDALONE
