@@ -247,8 +247,12 @@ bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning)
             // yield IPI and returns: the task may still run for a moment. Let it actually stop before the caller
             // clears the camera wake marker (AbandonWakeMarker()), or the task could set it again just after.
             // Blocking is fine here: the caller is the /ota_direct httpd handler (it already waits above), and no
-            // lock is held at this point.
-            vTaskDelay(1);
+            // lock is held at this point. eTaskGetState() reports eRunning while the task is current on either
+            // core; wait up to 10 ticks for that to end.
+            for (int i = 0; (i < 10) && (eTaskGetState(xHandletask_autodoFlow) == eRunning); i++)
+            {
+                vTaskDelay(1);
+            }
             return false;
         }
         vTaskDelay(200 / portTICK_PERIOD_MS);
