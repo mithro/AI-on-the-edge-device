@@ -22,6 +22,11 @@
 #endif //ENABLE_WEBHOOK
 #include "ClassFlowCNNGeneral.h"
 
+// aktstatus (and MQTT .../status) after a round whose capture gave no picture (rest of the round skipped), in place
+// of "Flow finished": the round ended as well (isFlowIdle()), but nothing was read or published
+#define FLOW_STATUS_FINISHED "Flow finished"
+#define FLOW_STATUS_NO_CAMERA_IMAGE "No camera image (round skipped)"
+
 class ClassFlowControll :
     public ClassFlow
 {
@@ -41,6 +46,7 @@ protected:
 	std::string aktstatusWithTime;
 	std::string aktstatus;
 	int aktRunNr;
+	int skippedRoundsInRow = 0;	// rounds in a row without a camera image (doFlow(): one line at the start and end of a streak)
 
 public:
 	bool SetupModeActive;
@@ -76,6 +82,9 @@ public:
 	std::string* getActStatusWithTime();
 	std::string* getActStatus();
 	void setActStatus(std::string _aktstatus);
+	// true between rounds: the last round ended ("Flow finished", or FLOW_STATUS_NO_CAMERA_IMAGE when its capture
+	// gave no picture and the rest of the round was skipped)
+	bool isFlowIdle(void);
 
 	std::vector<HTMLInfo*> GetAllDigit();
 	std::vector<HTMLInfo*> GetAllAnalog();	

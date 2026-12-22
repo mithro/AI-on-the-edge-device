@@ -23,10 +23,6 @@
 
 static const char *TAG = "server_cam";
 
-// /capture_with_flashlight: longest flash wait before the grab (query `delay`, ms). CaptureToHTTP() waits it with the
-// camera lock held, so a larger value would hold up the flow round and every other camera user for that long.
-#define CAPTURE_FLASH_DELAY_MAX_MS 10000
-
 void PowerResetCamera()
 {
 #if CAM_PIN_PWDN == GPIO_NUM_NC // Use reset only if pin is available
@@ -165,15 +161,10 @@ esp_err_t handler_capture_with_light(httpd_req_t *req)
                 {
                     delay = 0;
                 }
-                // The flash wait runs with the camera lock held (CaptureToHTTP()): every other camera user (flow
-                // round, stream, settings) waits for it, so it is capped (a longer query value gives the cap)
-                if (delay > CAPTURE_FLASH_DELAY_MAX_MS)
-                {
-                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "handler_capture_with_light: delay " +
-                                                               std::to_string(delay) + " ms capped to " +
-                                                               std::to_string(CAPTURE_FLASH_DELAY_MAX_MS) + " ms");
-                    delay = CAPTURE_FLASH_DELAY_MAX_MS;
-                }
+                // The flash wait runs with the camera lock held (CaptureToHTTP(), which clamps it too): every other
+                // camera user (flow round, stream, settings) waits for it, so it is capped (CAPTURE_FLASH_DELAY_MAX_MS,
+                // one warning)
+                delay = CCamera::ClampCaptureDelay(delay, "/capture_with_flashlight");
             }
         }
 
@@ -208,7 +199,8 @@ esp_err_t handler_capture_with_light(httpd_req_t *req)
     }
 }
 
-// GET /save?filename=img/tmp/<name>.jpg|.bmp[&delay=ms]: capture into a work file on the card.
+// GET /save?filename=img/tmp/<name>.jpg|.bmp[&delay=ms]: capture into a work file on the card (delay: flash wait, at
+// most CAPTURE_FLASH_DELAY_MAX_MS).
 // fork (storage split): only below /sdcard/img/tmp (setup work files, normal FatFS files on card
 // partition 3). Anywhere else a "wb" open would truncate or replace files the firmware writes
 // directly (preallocated slots: card corruption), the settings in flash or the read-only
@@ -268,6 +260,9 @@ esp_err_t handler_capture_save_to_file(httpd_req_t *req)
             {
                 delay = 0;
             }
+            // Flash wait with the camera lock held (CaptureToFile(), which clamps it too): capped as for
+            // /capture_with_flashlight (CAPTURE_FLASH_DELAY_MAX_MS, one warning)
+            delay = CCamera::ClampCaptureDelay(delay, "/save");
         }
     }
     else

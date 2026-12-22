@@ -392,6 +392,11 @@ void ClassFlowControll::setActStatus(std::string _aktstatus)
     aktstatusWithTime = aktstatus;
 }
 
+bool ClassFlowControll::isFlowIdle(void)
+{
+    return (aktstatus == FLOW_STATUS_FINISHED) || (aktstatus == FLOW_STATUS_NO_CAMERA_IMAGE);
+}
+
 void ClassFlowControll::doFlowTakeImageOnly(string time)
 {
     std::string zw_time;
@@ -416,6 +421,7 @@ bool ClassFlowControll::doFlow(string time)
     std::string zw_time;
     int repeat = 0;
     int qos = 1;
+    bool captureSkipped = false; // this round's capture gave no picture: rest of the round skipped
 
     #ifdef DEBUG_DETAIL_ON 
         LogFile.WriteHeapInfo("ClassFlowControll::doFlow - Start");
@@ -464,16 +470,31 @@ bool ClassFlowControll::doFlow(string time)
 
         // No camera image (CaptureToBasisImage() not ESP_OK: e.g. the camera wake failed for the first time in a row,
         // the camera is off or busy, a picture of another size): the rest of the round is skipped (nothing is read
-        // or published from an empty image); the next round tries again (a second wake failure in a row reboots)
-        if ((FlowControll[i] == flowtakeimage) && flowtakeimage->CaptureSkipped()) {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No camera image: rest of this round skipped");
-            result = false;
-            break;
+        // or published from an empty image); the next round tries again (a second wake failure in a row reboots).
+        // One warning at the start of a streak of such rounds and one when an image comes again (the cause is logged
+        // by the camera; lasting causes at ERROR); the status (web page, MQTT) says so for every such round.
+        if (FlowControll[i] == flowtakeimage) {
+            if (flowtakeimage->CaptureSkipped()) {
+                if (skippedRoundsInRow++ == 0) {
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "No camera image: rest of this round skipped (and of the "
+                                                           "following rounds until an image comes again)");
+                }
+                captureSkipped = true;
+                result = false;
+                break;
+            }
+            if (skippedRoundsInRow > 0) {
+                LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Camera image again after " + std::to_string(skippedRoundsInRow) +
+                                                       " skipped round(s)");
+                skippedRoundsInRow = 0;
+            }
         }
     }
 
     zw_time = getCurrentTimeString("%H:%M:%S");
-    aktstatus = "Flow finished";
+    // Round ended: "Flow finished", or after a skipped round (no camera image) a status that says so (also on MQTT),
+    // so a lasting "no picture" state is visible without the log; both count as idle (isFlowIdle())
+    aktstatus = captureSkipped ? FLOW_STATUS_NO_CAMERA_IMAGE : FLOW_STATUS_FINISHED;
     aktstatusWithTime = aktstatus + " (" + zw_time + ")";
     //LogFile.WriteToFile(ESP_LOG_INFO, TAG, aktstatusWithTime);
     #ifdef ENABLE_MQTT

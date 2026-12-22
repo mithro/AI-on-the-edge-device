@@ -136,6 +136,12 @@ typedef struct
 
 #define CAMERA_BURST_MAX 30
 
+// Longest flash LED wait before a grab (ms): CaptureToHTTP() (/capture_with_flashlight `delay`), CaptureToFile()
+// (/save `delay`) and CaptureToBasisImage() (flow: WaitBeforeTakingPicture x 1000) wait it with the camera lock held,
+// so a larger value would hold up the flow round and every other camera user (stream, settings, /capture) for that
+// long. Each of them clamps its delay to this (CCamera::ClampCaptureDelay(): one warning per clamped call).
+#define CAPTURE_FLASH_DELAY_MAX_MS 10000
+
 class CCamera
 {
 protected:
@@ -207,7 +213,9 @@ public:
     // End of a flow round (task_autodoFlow), if the round's capture succeeded: in fallback, after 288 such rounds or
     // 24 h the configured idle mode and XCLK come back at runtime (probation: count kept, so a wake-failure reboot
     // returns to fallback), after the same period in probation the count is reset; otherwise the count is reset at
-    // once. Camera lock busy (a stream): the round is not counted (debug log line).
+    // once. Camera lock busy (a stream): the round is not counted (debug log line). The period (rounds and the 24 h)
+    // only advances in rounds with an image: the elapsed time is checked here only, so without images (rounds
+    // skipped) fallback / probation does not end, however long it has been.
     void FlowRoundDone(void);
     // Setup page preview (MainFlowControl test_take): true after the preview settings (CFstatus) were applied, so a
     // wake applies them again instead of the saved settings (CCstatus); cleared by setSensorDatenFromCCstatus().
@@ -248,6 +256,7 @@ public:
     // the frame buffer with the camera awake and the lock held (as before; one warning). delay > 0: the flash LED is
     // switched on under the camera lock after the wake, delay ms before the grab (counts towards the settle wait), and
     // off right after the grab, before anything is sent (also when the grab fails); 1 ms: flash on, no wait of its own.
+    // delay is clamped to CAPTURE_FLASH_DELAY_MAX_MS (ClampCaptureDelay()).
     esp_err_t CaptureToHTTP(httpd_req_t *req, int delay = 0);
     // Live stream: keeps the camera awake (no idle power-down) until it ends, frames sent from the frame buffer
     esp_err_t CaptureToStream(httpd_req_t *req, bool FlashlightOn);
@@ -262,8 +271,15 @@ public:
 
     framesize_t TextToFramesize(const char *text);
 
+    // delay: flash LED wait before the grab in ms, clamped to CAPTURE_FLASH_DELAY_MAX_MS (as in CaptureToHTTP())
     esp_err_t CaptureToFile(std::string nm, int delay = 0);
+    // Flow capture into _Image (rawImage). delay as CaptureToFile(). Anything but ESP_OK: no picture in _Image
     esp_err_t CaptureToBasisImage(CImageBasis *_Image, int delay = 0);
+    // The flow round's capture gave no picture without calling CaptureToBasisImage() (e.g. no raw image buffer):
+    // the round does not count as one with an image (FlowRoundDone())
+    void FlowCaptureFailed(void);
+    // delay (ms) limited to CAPTURE_FLASH_DELAY_MAX_MS; a larger value logs one warning (who: caller) per call
+    static int ClampCaptureDelay(int delay, const char *who);
 };
 
 extern CCamera Camera;

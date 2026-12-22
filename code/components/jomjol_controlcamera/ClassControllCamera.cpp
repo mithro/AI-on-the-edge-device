@@ -128,6 +128,9 @@ static volatile int maxWakeMs = 0;
 // CAMERA_WAKE_GUARD_RECOVER_US (camera_wake_check.h), whichever comes first, FlowRoundDone() turns the configured
 // idle mode and XCLK back on at runtime (probation). The count is still kept, so a wake failure that reboots again
 // (count + 1) brings the next boot straight back to fallback. After the same period in probation it is cleared.
+// The period only advances in flow rounds with an image: FlowRoundDone() checks it (rounds and elapsed time) only
+// after a round whose capture gave a picture, so while rounds are skipped (no image) fallback / probation does not
+// end, even after more than 24 h.
 // A wake can fail by crashing the board (ESP32-CAMs brown out when the camera powers up), which sets no flag. So a
 // wake-in-progress marker (RTC_NOINIT) is set while a wake runs (WakeInProgress in wakeLocked(), in the runtime
 // re-inits SetXclkMHz() (driver init and sensor settings only) and /api/v1/diag camera=init, and around the first
@@ -1061,6 +1064,8 @@ void CCamera::CheckWakeRebootGuard(void)
 
 void CCamera::FlowRoundDone(void)
 {
+    // Rounds without an image do not count, and the 24 h are only checked below: the fallback / probation period
+    // (rounds and time) advances only in rounds with an image
     if (!flowCaptureOk)
     {
         return;
@@ -1889,6 +1894,23 @@ static esp_err_t flowWakeFailedLocked(CameraLockGuard &lock, const char *what)
     return ESP_FAIL;
 }
 
+int CCamera::ClampCaptureDelay(int delay, const char *who)
+{
+    if (delay <= CAPTURE_FLASH_DELAY_MAX_MS)
+    {
+        return delay;
+    }
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": flash delay " + std::to_string(delay) +
+                                               " ms capped to " + std::to_string(CAPTURE_FLASH_DELAY_MAX_MS) +
+                                               " ms (the wait holds the camera lock)");
+    return CAPTURE_FLASH_DELAY_MAX_MS;
+}
+
+void CCamera::FlowCaptureFailed(void)
+{
+    flowCaptureOk = false; // flow task only (as in CaptureToBasisImage())
+}
+
 // true if _Image is an RGB image whose buffer holds its width x height x 3 bytes (its allocation, getMemsize()); else
 // one error line (until a target fits again) and false. Flow task only.
 static bool captureTargetFits(CImageBasis *_Image, const char *who)
@@ -1926,14 +1948,16 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     // flowCaptureOk is only used by the flow task (here and FlowRoundDone()), so it is cleared before the lock
     flowCaptureOk = false;
 
-    // The target must have an RGB buffer that holds its own width x height (EmptyImage() and the copy below write
-    // that much): no buffer or a size the buffer was not allocated for, no picture
+    // WaitBeforeTakingPicture x 1000: waited with the camera lock held (a mistyped value would block the camera)
+    delay = ClampCaptureDelay(delay, "CaptureToBasisImage");
+
+    // The target must have an RGB buffer that holds its own width x height (the copy below writes that much): no
+    // buffer or a size the buffer was not allocated for, no picture. _Image is not blanked here: on success the copy
+    // overwrites all of it; with no picture the caller blanks it (ClassFlowTakeImage::takePictureWithFlash())
     if ((_Image == NULL) || !captureTargetFits(_Image, "CaptureToBasisImage"))
     {
         return ESP_FAIL;
     }
-
-    _Image->EmptyImage(); // Delete previous stored raw image -> black image
 
     // Held until the frame buffer is returned: /api/v1/diag?camera=deinit|init waits for it
     CameraLockGuard lock;
@@ -2097,8 +2121,6 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
         return ESP_FAIL; // no picture (flowCaptureOk cleared above)
     }
 
-    stbi_uc *p_target;
-    stbi_uc *p_source;
     const int channels = 3; // LoadFromMemory() decodes to RGB (STBI_rgb); _Image is RGB (captureTargetFits())
     if (_zwImage->rgb_image == NULL)
     {
@@ -2108,22 +2130,41 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
         return ESP_FAIL;
     }
     // The decoded picture must have the target's size: a picture of another size (the camera's resolution changed
-    // since the target was allocated, without a reboot) is not copied, so no mixed or cut picture is read;
-    // the round is skipped. One warning until a picture of the right size comes again.
+    // since the target was allocated, without a reboot; in demo mode a demo JPEG whose size is not ImageSize's) is
+    // not copied, so no mixed or cut picture is read; the round is skipped. A lasting state (every round until a
+    // reboot, or in demo mode until ImageSize or the demo pictures change), so one ERROR line (visible at the default
+    // LogLevel 1) until a picture of the right size comes again.
     static std::atomic<bool> sizeMismatchLogged{false};
     if ((_zwImage->width != _Image->width) || (_zwImage->height != _Image->height))
     {
         if (!sizeMismatchLogged.exchange(true))
         {
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CaptureToBasisImage: picture size " +
-                                                       std::to_string(_zwImage->width) + "x" +
-                                                       std::to_string(_zwImage->height) + " (camera set to " +
-                                                       std::to_string(camWidth) + "x" + std::to_string(camHeight) +
-                                                       ") differs from the raw image's " +
-                                                       std::to_string(_Image->width) + "x" +
-                                                       std::to_string(_Image->height) +
-                                                       ": no picture, rounds skipped (logged once until the sizes "
-                                                       "match again; the raw image is allocated at start: reboot)");
+            if (CCstatus.DemoMode)
+            {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: demo picture size " +
+                                                            std::to_string(_zwImage->width) + "x" +
+                                                            std::to_string(_zwImage->height) +
+                                                            " differs from the raw image's " +
+                                                            std::to_string(_Image->width) + "x" +
+                                                            std::to_string(_Image->height) +
+                                                            " (ImageSize): no picture, every round skipped. Demo mode "
+                                                            "needs demo pictures of ImageSize's size (the bundled "
+                                                            "ones are 640x480: ImageSize VGA) (logged once until the "
+                                                            "sizes match)");
+            }
+            else
+            {
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: picture size " +
+                                                            std::to_string(_zwImage->width) + "x" +
+                                                            std::to_string(_zwImage->height) + " (camera set to " +
+                                                            std::to_string(camWidth) + "x" + std::to_string(camHeight) +
+                                                            ") differs from the raw image's " +
+                                                            std::to_string(_Image->width) + "x" +
+                                                            std::to_string(_Image->height) +
+                                                            ": no picture, rounds skipped until a reboot (the raw "
+                                                            "image is allocated at start; logged once until the "
+                                                            "sizes match again)");
+            }
         }
         delete _zwImage;
         flowCaptureOk = false; // no picture
@@ -2139,19 +2180,18 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, _zw);
 #endif
 
-    for (int x = 0; x < width; ++x)
+    // Same size and both RGB with a buffer of at least width x height x 3 bytes (captureTargetFits(); _zwImage was
+    // decoded to exactly that): one copy of the whole picture
+    uint8_t *target = _Image->RGBImageLock();
+    if (target == NULL)
     {
-        for (int y = 0; y < height; ++y)
-        {
-            p_target = _Image->rgb_image + (channels * (y * width + x));
-            p_source = _zwImage->rgb_image + (channels * (y * width + x));
-
-            for (int c = 0; c < channels; c++)
-            {
-                p_target[c] = p_source[c];
-            }
-        }
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: raw image locked: no picture");
+        delete _zwImage;
+        flowCaptureOk = false; // no picture
+        return ESP_FAIL;
     }
+    memcpy(target, _zwImage->rgb_image, (size_t)width * (size_t)height * (size_t)channels);
+    _Image->RGBImageRelease();
 
     delete _zwImage;
 
@@ -2165,6 +2205,8 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 esp_err_t CCamera::CaptureToFile(std::string nm, int delay)
 {
     string ftype;
+
+    delay = ClampCaptureDelay(delay, "CaptureToFile"); // waited with the camera lock held
 
     CameraLockGuard lock; // held until the frame buffer is returned
     if (!lock.locked())
@@ -2282,6 +2324,8 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
     esp_err_t res = ESP_OK;
     size_t fb_len = 0;
     int64_t fr_start = esp_timer_get_time();
+
+    delay = ClampCaptureDelay(delay, "CaptureToHTTP"); // waited with the camera lock held
 
     CameraLockGuard lock; // held until the frame buffer is returned (before the HTTP send, see below)
     if (!lock.locked())

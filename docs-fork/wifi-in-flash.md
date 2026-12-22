@@ -259,9 +259,8 @@ respected) before the bytes are used:
   released too, then the copy is sent over HTTP, so the camera is off during the network transfer
   (at 20 MHz with the camera awake for the send the bench got truncated pictures, above).
   CaptureToHTTP() owns the flash LED: /capture_with_flashlight passes its `delay` (default 2500 ms;
-  `delay=0` becomes 1 ms, i.e. flash on with no wait of its own; at most 10000 ms, a larger value
-  is capped to 10000 ms with a warning in the log, because the wait runs with the camera lock held
-  and a flow round, a stream or a settings change waits for it) and CaptureToHTTP() switches the
+  `delay=0` becomes 1 ms, i.e. flash on with no wait of its own; at most 10000 ms,
+  CAPTURE_FLASH_DELAY_MAX_MS: see "Flash wait cap" below) and CaptureToHTTP() switches the
   flash on under the camera lock after the wake, waits the delay before the grab (it counts towards
   the settle wait) and switches it off right after the grab, before anything is sent, also when the
   grab fails. Before, the handler switched the flash on before taking the camera lock (before the
@@ -276,17 +275,42 @@ respected) before the bytes are used:
   via diag or not initialised, camera lock busy, no raw image buffer, or a decoded picture whose
   size differs from the raw image's, e.g. after the camera resolution was changed without a reboot:
   the raw image is allocated at start, so the new size needs a reboot) skips the rest of the round
-  and does not count as a round with an image for the wake reboot guard. Size and buffer problems
-  are logged once until they clear (the flow's "rest of this round skipped" line still comes every
-  round); no partial or mixed picture is copied.
+  and does not count as a round with an image for the wake reboot guard. No partial or mixed
+  picture is copied (a picture of the raw image's size is copied whole with one memcpy). Lasting
+  "no picture" states are visible at the default LogLevel 1 (errors only): the size and buffer
+  problems are logged once at ERROR until they clear (picture size differs from the raw image, the
+  camera's size differs from the one allocated at start, raw image buffer too small); and every
+  skipped round ends with the status `No camera image (round skipped)` (status page /statusflow
+  and MQTT `<main topic>/status`) in place of `Flow finished` (both count as "round ended" for the
+  status checks: first-round wait on /value?full, alignment mark update in /editflow). The flow
+  logs one WARN at the first skipped round of a streak and one WARN "Camera image again after N
+  skipped round(s)" when an image comes again (before, one WARN every skipped round). The raw image
+  is no longer blanked before every capture (a picture overwrites all of it); after a skipped
+  round it is blanked, so /img_tmp/alg.jpg shows a black image as stock did, not the last round's
+  aligned (possibly flipped) image.
 - No PSRAM for the copy (one warning with the free memory): the old way, the bytes are sent or
   decoded from the frame buffer with the camera awake and the lock held.
 - CaptureToFile() (/save) writes the frame buffer to the card with the camera awake (no network).
+
+Flash wait cap: every capture that waits with the flash LED on before the grab does so with the
+camera lock held, so the wait is capped at CAPTURE_FLASH_DELAY_MAX_MS (10000 ms,
+ClassControllCamera.h) inside CCamera itself: CaptureToHTTP() (/capture_with_flashlight `delay`),
+CaptureToFile() (/save `delay`, before uncapped) and CaptureToBasisImage() (the flow's
+WaitBeforeTakingPicture in seconds x 1000, so a mistyped value such as 600 cannot hold the camera
+for 10 minutes; a setting above 10 s now waits 10 s). A larger value is capped with one WARN per
+call (the /capture_with_flashlight and /save handlers cap the query value the same way, one WARN
+per request, before passing it on).
 - /stream keeps the camera awake for the whole stream (frames sent straight from the frame buffer).
 
 Demo mode: the demo image now only stands in for the frame while it is used; the frame buffer's
 own pointer and length are put back before it is returned (esp_camera_deinit(), i.e. every full
 power-down, frees that pointer: before, it would have freed the demo image buffer).
+Demo mode needs demo pictures of the configured ImageSize's size: the raw image is allocated at
+ImageSize, and a decoded picture of another size is not copied (see above), so every round is
+skipped, with one ERROR line naming the demo picture's size and the raw image's. The bundled demo
+pictures (sd-card/demo) are 640x480, so demo mode needs ImageSize VGA (the default). Before, a
+picture of another size was cropped to the smaller of the two (or copied into the top-left corner
+of a larger raw image, the rest black) with one WARN; such a picture was never read correctly.
 
 Failures (these cameras run unattended for years): a flow capture whose wake fails (all tries) or
 that gets no frame right after its wake skips the round (one log line with the free DMA memory and
@@ -325,7 +349,10 @@ during the upload stays visible. Its restart at the end is marked planned. The r
 (firmware not confirmed in time) is marked planned before it arms its backstop watchdog. After 288
 flow rounds with an image or 24 h, whichever comes first, the configured setting comes back at
 runtime (probation; the count is kept, so the next guard reboot goes straight back to fallback);
-after the same period again the count is cleared. An ordinary reboot (config save, OTA, /reboot:
+after the same period again the count is cleared. The period only advances in rounds with an
+image: rounds and elapsed time are checked only at the end of a round whose capture gave a picture,
+so while every round is skipped (no camera image) fallback or probation does not end, even after
+more than 24 h. An ordinary reboot (config save, OTA, /reboot:
 planned, no flag) in fallback or probation does not restart the fallback: the next boot resumes
 probation (one WARN), and the probation period (288 rounds / 24 h) starts again at that boot. So
 frequent ordinary reboots can keep the board in probation (idle power-down on, count kept) for

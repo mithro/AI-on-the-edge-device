@@ -29,6 +29,7 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
     if (rawImage == NULL)
     {
         captureSkipped = true;
+        Camera.FlowCaptureFailed(); // not a round with an image (FlowRoundDone())
         return;
     }
 
@@ -36,18 +37,20 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
     // buffer was allocated with (ReadParameter()). Not to CCstatus: the camera's resolution may have changed since
     // (without a reboot) and a larger size would overflow the buffer. A new size is not reallocated here either: the
     // alignment's tmpImage (shared PSRAM region) and the other images are sized at start. The capture then gets a
-    // picture of another size and gives no picture (round skipped) until the next reboot.
+    // picture of another size and gives no picture (round skipped) until the next reboot. A lasting "no picture"
+    // state: one ERROR line (visible at the default LogLevel 1) until the sizes match again.
     if ((CCstatus.ImageWidth != rawImageWidth) || (CCstatus.ImageHeight != rawImageHeight))
     {
         if (!rawSizeChangeLogged)
         {
             rawSizeChangeLogged = true;
-            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Camera picture size " + std::to_string(CCstatus.ImageWidth) + "x" +
-                                                       std::to_string(CCstatus.ImageHeight) +
-                                                       " differs from the raw image allocated at start (" +
-                                                       std::to_string(rawImageWidth) + "x" +
-                                                       std::to_string(rawImageHeight) +
-                                                       "): the new size takes effect after a reboot (logged once)");
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Camera picture size " + std::to_string(CCstatus.ImageWidth) + "x" +
+                                                        std::to_string(CCstatus.ImageHeight) +
+                                                        " differs from the raw image allocated at start (" +
+                                                        std::to_string(rawImageWidth) + "x" +
+                                                        std::to_string(rawImageHeight) +
+                                                        "): no camera image (rounds skipped) until a reboot, which "
+                                                        "takes the new size (logged once)");
         }
     }
     else
@@ -63,6 +66,18 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
     // no buffer, ...): the rest of the round is skipped (ClassFlowControll::doFlow(), CaptureSkipped())
     const esp_err_t result = Camera.CaptureToBasisImage(rawImage, flash_duration);
     captureSkipped = (result != ESP_OK);
+    if (captureSkipped)
+    {
+        // rawImage is the alignment's ImageBasis (served as /img_tmp/alg.jpg): after a skipped round it would still
+        // hold the last round's aligned (possibly flipped) image under the unflipped size set above, so it is blanked
+        // (as stock did before every capture). A round with a picture overwrites all of it (no blanking needed).
+        // Only a buffer that holds the size (no buffer: nothing to blank)
+        if ((rawImage->rgb_image != NULL) &&
+            ((int64_t)rawImage->width * rawImage->height * rawImage->channels <= (int64_t)rawImage->getMemsize()))
+        {
+            rawImage->EmptyImage();
+        }
+    }
 
     time(&TimeImageTaken);
     localtime(&TimeImageTaken);
