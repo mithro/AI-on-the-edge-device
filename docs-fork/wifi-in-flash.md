@@ -813,6 +813,15 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   image after a resolution change), the copy answers 507 as above, the
   previous reference.jpg and config.ini are kept and the page says that the
   settings partition has no room.
+- File server delete (POST /delete/<path>, server_file.cpp delete_post_handler)
+  of a file that does not exist answers 404 "File does not exist" (it used to
+  answer 200 "File successfully deleted" while logging "File does not exist").
+  The pages' FileDeleteOnServer() (readconfigcommon.js) counts 200 and 404 as
+  done, so the deletes before and after a save (config.ini.new in
+  SaveConfigTextToServer, the /img/tmp staging file in edit_reference.html
+  SaveCanvasToImage) never break a save; no caller uses its result anyway. The
+  file server list's Delete button shows the 404 text for a file that is
+  already gone.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also

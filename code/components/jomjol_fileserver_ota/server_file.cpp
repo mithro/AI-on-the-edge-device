@@ -850,8 +850,12 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
         }
 
         if (stat(filepath, &file_stat) == -1) { // File does not exist
-            /* This is ok, we would delete it anyway */
+            /* Nothing to delete: say so (404) instead of "File successfully deleted". The pages'
+             * FileDeleteOnServer() (readconfigcommon.js) treats 404 as fine, e.g. the delete of a
+             * leftover config.ini.new or /img/tmp staging file before a save. */
             LogFile.WriteToFile(ESP_LOG_INFO, TAG, "File does not exist: " + string(filename));
+            httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "File does not exist");
+            return ESP_OK;
         }
 
         /* Delete file */
