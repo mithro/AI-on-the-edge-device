@@ -38,7 +38,12 @@ bool server_path_in_img_tmp(const char *vfs_path);
 // roots (/sdcard, /sdcard/ro, /sdcard/img) and the preallocated slot folders (/sdcard/log/**,
 // /sdcard/img/** except tmp) are protected already. Same matching rules (case-insensitive,
 // separators collapsed, trailing dots / spaces ignored, ambiguous names refused).
+// Case-insensitive also on case-sensitive LittleFS, so a user folder such as /sdcard/config/Certs is refused too (deliberately safe).
 bool server_path_rmdir_refused(const char *vfs_path);
+// True if a listing entry's name may go into the file server's Delete form action unencoded: not
+// NULL or empty, and none of # ? % " & < > ' or a space (these would change or break the URL or
+// the HTML attribute). The listing shows no Delete button for other names.
+bool server_path_name_safe_for_form(const char *name);
 
 // ---- Paths the web must not read or list (GET /fileserver/...) ----
 // True if vfs_path must never be served or listed:

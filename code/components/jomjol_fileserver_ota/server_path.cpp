@@ -98,11 +98,9 @@ bool server_path_in_img_tmp(const char *vfs_path)
     return !server_path_protected(vfs_path) && path_components(vfs_path, comps) && is_img_tmp_file(comps);
 }
 
-bool server_path_rmdir_refused(const char *vfs_path)
+// The folders server_path_rmdir_refused() keeps, normalised once (first call)
+static const std::vector<std::string> &rmdir_keep_paths(void)
 {
-    if (server_path_protected(vfs_path)) {
-        return true;   // also NULL and ambiguous paths
-    }
     // Folders the firmware needs that server_path_protected() leaves writable (refused with 403
     // even when empty: removing one breaks a feature until the next boot). The mount roots
     // /sdcard, /sdcard/ro and /sdcard/img are protected already; they are listed again here so
@@ -119,16 +117,42 @@ bool server_path_rmdir_refused(const char *vfs_path)
                                               //                       SDCardCheckFolderFilePresence)
         STORAGE_SETTINGS_MOUNT "/certs",      // /sdcard/config/certs  MQTT certificates
     };
+    static const std::vector<std::string> keep = [] {
+        std::vector<std::string> v;
+        v.reserve(sizeof(kKeep) / sizeof(kKeep[0]));
+        for (const char *k : kKeep) {
+            v.push_back(normalised_path(k));
+        }
+        return v;
+    }();
+    return keep;
+}
+
+bool server_path_rmdir_refused(const char *vfs_path)
+{
+    if (server_path_protected(vfs_path)) {
+        return true;   // also NULL and ambiguous paths
+    }
     const std::string path = normalised_path(vfs_path);
     if (path.empty()) {
         return true;
     }
-    for (const char *keep : kKeep) {
-        if (path == normalised_path(keep)) {
+    for (const std::string &keep : rmdir_keep_paths()) {
+        if (path == keep) {
             return true;
         }
     }
     return false;
+}
+
+// True if name (one file or folder name of a listing) can be put into a form action / URL path
+// as is: no '#', '?', '%', '"', '&', '<', '>', '\'' or space, and not NULL or empty.
+bool server_path_name_safe_for_form(const char *name)
+{
+    if (name == NULL || name[0] == '\0') {
+        return false;
+    }
+    return strpbrk(name, "#?%\"&<>' ") == NULL;
 }
 
 // /sdcard/<a>/<b>/... (comps already normalised: lower case)

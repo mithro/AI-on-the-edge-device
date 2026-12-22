@@ -355,6 +355,30 @@ static void test_rmdir_rules(void)
     CHECK(!server_path_rmdir_refused("/sdcard/configx"));
 }
 
+// Names the listing may put into the Delete form action unencoded (server_path_name_safe_for_form)
+static void test_name_safe_for_form(void)
+{
+    CHECK(server_path_name_safe_for_form("config.ini"));
+    CHECK(server_path_name_safe_for_form("ref0_org.jpg"));
+    CHECK(server_path_name_safe_for_form("backup"));
+    CHECK(server_path_name_safe_for_form("a-b_c.d~1+x=y,z;(1)!@$"));
+    CHECK(server_path_name_safe_for_form("x"));
+    CHECK(!server_path_name_safe_for_form(nullptr));
+    CHECK(!server_path_name_safe_for_form(""));
+    CHECK(!server_path_name_safe_for_form("a#b"));
+    CHECK(!server_path_name_safe_for_form("a?b"));
+    CHECK(!server_path_name_safe_for_form("a%2Fb"));
+    CHECK(!server_path_name_safe_for_form("a\"b"));
+    CHECK(!server_path_name_safe_for_form("a&b"));
+    CHECK(!server_path_name_safe_for_form("<b>"));
+    CHECK(!server_path_name_safe_for_form("a>b"));
+    CHECK(!server_path_name_safe_for_form("it's"));
+    CHECK(!server_path_name_safe_for_form("my file.txt"));
+    CHECK(!server_path_name_safe_for_form(" "));
+    CHECK(!server_path_name_safe_for_form("#"));
+    CHECK(!server_path_name_safe_for_form("end?"));
+}
+
 int main()
 {
     test_wlan_secret_names();
@@ -364,6 +388,8 @@ int main()
     test_read_rules();
     test_editflow_rules();
     test_rmdir_rules();
+    test_rmdir_rules();   // again: the kept folders are normalised once, on the first call
+    test_name_safe_for_form();
     printf("server path tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

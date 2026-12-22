@@ -179,7 +179,9 @@ static void send_dir_row(httpd_req_t *req, const char *uripath, const char *name
     httpd_resp_sendstr_chunk(req, entrytype);
     httpd_resp_sendstr_chunk(req, "</td><td>");
     httpd_resp_sendstr_chunk(req, entrysize);
-    if (deletable) {
+    /* The name goes into the form action unencoded: no Delete button for a name that would change
+     * or break that URL or attribute (# ? % " & < > ' or a space); delete those another way. */
+    if (deletable && server_path_name_safe_for_form(name)) {
         httpd_resp_sendstr_chunk(req, "</td><td>");
         httpd_resp_sendstr_chunk(req, "<form method=\"post\" action=\"/delete");
         httpd_resp_sendstr_chunk(req, uripath);
@@ -855,7 +857,9 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
 
         if (stat(filepath, &file_stat) == -1) {
             int err = errno;
-            if (err != ENOENT) {
+            /* ENOTDIR (a path component is a file) and EINVAL (a name the file system refuses):
+             * no such file either */
+            if (err != ENOENT && err != ENOTDIR && err != EINVAL) {
                 LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete file (stat errno " +
                                     std::to_string(err) + "): " + string(filename));
                 httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete file");
@@ -886,12 +890,19 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
                     httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "File does not exist");
                     return ESP_OK;
                 }
-                /* Not empty: FatFs answers FR_DENIED -> EACCES (also a read-only or open folder),
-                 * LittleFS LFS_ERR_NOTEMPTY -> ENOTEMPTY; EEXIST is the POSIX alternative */
-                if (err == ENOTEMPTY || err == EEXIST || err == EACCES) {
+                /* Not empty: LittleFS LFS_ERR_NOTEMPTY -> ENOTEMPTY; EEXIST is the POSIX alternative */
+                if (err == ENOTEMPTY || err == EEXIST) {
                     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Folder is not empty (errno " + std::to_string(err) +
                                         "): " + string(filename));
                     httpd_resp_send_custom_err(req, "409 Conflict", "Folder is not empty");
+                    return ESP_FAIL;
+                }
+                /* FatFs maps FR_DENIED (not empty), FR_WRITE_PROTECTED and FR_LOCKED (open) all to
+                 * EACCES: it cannot tell which */
+                if (err == EACCES) {
+                    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Folder is not empty, in use or read only (errno " +
+                                        std::to_string(err) + "): " + string(filename));
+                    httpd_resp_send_custom_err(req, "409 Conflict", "Folder is not empty, in use or read only");
                     return ESP_FAIL;
                 }
                 LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete folder (errno " +
