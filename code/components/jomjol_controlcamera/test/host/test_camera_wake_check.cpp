@@ -1,9 +1,10 @@
-// Host tests of camera_wake_check.cpp (light wake check verdicts, reboot-loop guard recovery period, guard-reboot
-// flag and boot mode)
+// Host tests of camera_wake_check.cpp (idle mode / camera clock settings and defaults, settle time, light wake check
+// verdicts, reboot-loop guard recovery period, guard-reboot flag and boot mode)
 #include "camera_wake_check.h"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 static int failures = 0;
 
@@ -16,6 +17,90 @@ static int failures = 0;
             failures++;                                                                                              \
         }                                                                                                            \
     } while (0)
+
+static void testIdleModeSetting(void)
+{
+    // Defaults (bench 22 Dec 2026: light wakes lost the OV2640 registers every time)
+    EXPECT(CAMERA_IDLE_DEFAULT == CAMERA_IDLE_FULL);
+    EXPECT(cameraIdleModeFromString("off") == CAMERA_IDLE_OFF);
+    EXPECT(cameraIdleModeFromString("light") == CAMERA_IDLE_LIGHT);
+    EXPECT(cameraIdleModeFromString("full") == CAMERA_IDLE_FULL);
+    // Older config.ini values: true / on = full (the recommended power-down), false = off
+    EXPECT(cameraIdleModeFromString("true") == CAMERA_IDLE_FULL);
+    EXPECT(cameraIdleModeFromString("on") == CAMERA_IDLE_FULL);
+    EXPECT(cameraIdleModeFromString("false") == CAMERA_IDLE_OFF);
+    // Case and surrounding spaces
+    EXPECT(cameraIdleModeFromString("  Full\t") == CAMERA_IDLE_FULL);
+    EXPECT(cameraIdleModeFromString("LIGHT") == CAMERA_IDLE_LIGHT);
+    EXPECT(cameraIdleModeFromString(" TRUE ") == CAMERA_IDLE_FULL);
+    EXPECT(cameraIdleModeFromString("Off\r\n") == CAMERA_IDLE_OFF);
+    // Unknown
+    EXPECT(cameraIdleModeFromString("") == -1);
+    EXPECT(cameraIdleModeFromString("   ") == -1);
+    EXPECT(cameraIdleModeFromString("fullx") == -1);
+    EXPECT(cameraIdleModeFromString("f ull") == -1);
+    EXPECT(cameraIdleModeFromString("1") == -1);
+    EXPECT(cameraIdleModeFromString("a-very-long-value") == -1);
+    EXPECT(cameraIdleModeFromString(NULL) == -1);
+    // Names (anything unknown reads as the default)
+    EXPECT(std::strcmp(cameraIdleModeName(CAMERA_IDLE_OFF), "off") == 0);
+    EXPECT(std::strcmp(cameraIdleModeName(CAMERA_IDLE_LIGHT), "light") == 0);
+    EXPECT(std::strcmp(cameraIdleModeName(CAMERA_IDLE_FULL), "full") == 0);
+    EXPECT(std::strcmp(cameraIdleModeName(-1), "full") == 0);
+    // Round trip
+    for (int m = CAMERA_IDLE_OFF; m <= CAMERA_IDLE_FULL; m++)
+    {
+        EXPECT(cameraIdleModeFromString(cameraIdleModeName(m)) == m);
+    }
+    // In force: diag override wins, else off in the guard's fallback, else configured
+    EXPECT(cameraIdleModeInForce(-1, false, CAMERA_IDLE_FULL) == CAMERA_IDLE_FULL);
+    EXPECT(cameraIdleModeInForce(-1, false, CAMERA_IDLE_LIGHT) == CAMERA_IDLE_LIGHT);
+    EXPECT(cameraIdleModeInForce(-1, true, CAMERA_IDLE_FULL) == CAMERA_IDLE_OFF);
+    EXPECT(cameraIdleModeInForce(CAMERA_IDLE_LIGHT, true, CAMERA_IDLE_FULL) == CAMERA_IDLE_LIGHT);
+    EXPECT(cameraIdleModeInForce(CAMERA_IDLE_OFF, false, CAMERA_IDLE_FULL) == CAMERA_IDLE_OFF);
+}
+
+static void testXclkSetting(void)
+{
+    // Default and fallback 10 MHz (bench: always on at 20 MHz lost 66.5 % of the pings, 10 and 8 MHz none)
+    EXPECT(CAMERA_XCLK_MHZ_DEFAULT == 10);
+    EXPECT(CAMERA_XCLK_MHZ_FALLBACK == 10);
+    EXPECT(cameraXclkMhzValid(CAMERA_XCLK_MHZ_DEFAULT));
+    EXPECT(cameraXclkMhzValid(CAMERA_XCLK_MHZ_FALLBACK));
+    EXPECT(cameraXclkMhzValid(8));
+    EXPECT(cameraXclkMhzValid(10));
+    EXPECT(cameraXclkMhzValid(20));
+    EXPECT(!cameraXclkMhzValid(16));
+    EXPECT(!cameraXclkMhzValid(0));
+    EXPECT(!cameraXclkMhzValid(-10));
+    EXPECT(!cameraXclkMhzValid(24));
+    // In force: diag override wins, else the fallback clock in fallback, else configured
+    EXPECT(cameraXclkMhzInForce(-1, false, 20) == 20);
+    EXPECT(cameraXclkMhzInForce(-1, false, 8) == 8);
+    EXPECT(cameraXclkMhzInForce(-1, true, 20) == CAMERA_XCLK_MHZ_FALLBACK);
+    EXPECT(cameraXclkMhzInForce(-1, true, 8) == CAMERA_XCLK_MHZ_FALLBACK);
+    EXPECT(cameraXclkMhzInForce(20, true, 8) == 20);
+    EXPECT(cameraXclkMhzInForce(8, false, 10) == 8);
+}
+
+static void testSettleTime(void)
+{
+    // Automatic: 1000 ms at 20 MHz, scaled by the frame rate (20 / XCLK MHz)
+    EXPECT(cameraWakeSettleMs(20, -1) == 1000);
+    EXPECT(cameraWakeSettleMs(10, -1) == 2000);
+    EXPECT(cameraWakeSettleMs(8, -1) == 2500);
+    EXPECT(cameraWakeSettleMs(CAMERA_XCLK_MHZ_DEFAULT, -1) == 2000);
+    EXPECT(cameraWakeSettleMs(0, -1) == 1000);  // clock not known: the reference clock
+    EXPECT(cameraWakeSettleMs(-5, -1) == 1000);
+    // Lower clock, never shorter
+    EXPECT(cameraWakeSettleMs(8, -1) >= cameraWakeSettleMs(10, -1));
+    EXPECT(cameraWakeSettleMs(10, -1) >= cameraWakeSettleMs(20, -1));
+    // Diag override wins, clamped
+    EXPECT(cameraWakeSettleMs(10, 0) == 0);
+    EXPECT(cameraWakeSettleMs(10, 500) == 500);
+    EXPECT(cameraWakeSettleMs(20, 10000) == 10000);
+    EXPECT(cameraWakeSettleMs(20, 20000) == CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS);
+}
 
 static void testOv2640(void)
 {
@@ -427,6 +512,9 @@ static void testWakeCrashSequence(void)
 
 int main(void)
 {
+    testIdleModeSetting();
+    testXclkSetting();
+    testSettleTime();
     testOv2640();
     testOv16();
     testGuardPeriod();

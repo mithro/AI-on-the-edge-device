@@ -502,7 +502,7 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
 
         else if ((toUpper(splitted[0]) == "CAMERAPOWERDOWNIDLE") && (splitted.size() > 1))
         {
-            const int mode = cameraIdleModeParse(splitted[1]); // off|light|full; true = light, false = off (older files)
+            const int mode = cameraIdleModeParse(splitted[1]); // off|light|full; true / on = full, false = off (older files)
             if (mode >= 0)
             {
                 cameraPowerDownIdle = mode;

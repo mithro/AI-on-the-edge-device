@@ -1,5 +1,94 @@
 #include "camera_wake_check.h"
 
+#include <ctype.h>
+#include <string.h>
+
+int cameraIdleModeFromString(const char *value)
+{
+    if (value == NULL)
+    {
+        return -1;
+    }
+    while (isspace((unsigned char)*value))
+    {
+        value++;
+    }
+    size_t len = strlen(value);
+    while ((len > 0) && isspace((unsigned char)value[len - 1]))
+    {
+        len--;
+    }
+    char v[8];
+    if ((len == 0) || (len >= sizeof(v)))
+    {
+        return -1;
+    }
+    for (size_t i = 0; i < len; i++)
+    {
+        v[i] = (char)tolower((unsigned char)value[i]);
+    }
+    v[len] = '\0';
+    if ((strcmp(v, "off") == 0) || (strcmp(v, "false") == 0))
+    {
+        return CAMERA_IDLE_OFF;
+    }
+    if (strcmp(v, "light") == 0)
+    {
+        return CAMERA_IDLE_LIGHT;
+    }
+    if ((strcmp(v, "full") == 0) || (strcmp(v, "true") == 0) || (strcmp(v, "on") == 0))
+    {
+        return CAMERA_IDLE_FULL;
+    }
+    return -1;
+}
+
+const char *cameraIdleModeName(int mode)
+{
+    switch (mode)
+    {
+    case CAMERA_IDLE_OFF:
+        return "off";
+    case CAMERA_IDLE_LIGHT:
+        return "light";
+    default:
+        return "full";
+    }
+}
+
+bool cameraXclkMhzValid(long mhz)
+{
+    return (mhz == 8) || (mhz == 10) || (mhz == 20);
+}
+
+int cameraIdleModeInForce(int overrideMode, bool fallback, int configured)
+{
+    if (overrideMode >= 0)
+    {
+        return overrideMode;
+    }
+    return fallback ? CAMERA_IDLE_OFF : configured;
+}
+
+int cameraXclkMhzInForce(int overrideMhz, bool fallback, int configured)
+{
+    if (overrideMhz > 0)
+    {
+        return overrideMhz;
+    }
+    return fallback ? CAMERA_XCLK_MHZ_FALLBACK : configured;
+}
+
+int cameraWakeSettleMs(int xclkMhz, int overrideMs)
+{
+    if (overrideMs >= 0)
+    {
+        return (overrideMs > CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS) ? CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS : overrideMs;
+    }
+    const int mhz = (xclkMhz > 0) ? xclkMhz : CAMERA_WAKE_SETTLE_REF_MHZ;
+    return CAMERA_WAKE_SETTLE_MS * CAMERA_WAKE_SETTLE_REF_MHZ / mhz;
+}
+
 camera_wake_check_t ov2640LightWakeVerdict(int pid, int ver, int imageMode, uint16_t expectedPid, uint8_t expectedVer,
                                            bool jpeg)
 {

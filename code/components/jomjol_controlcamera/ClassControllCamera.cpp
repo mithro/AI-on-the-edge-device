@@ -69,12 +69,12 @@ static const char *_STREAM_PART = "Content-Type: image/jpeg\r\nContent-Length: %
 uint8_t *demoImage = NULL;    // Buffer holding the demo image in bytes
 #define DEMO_IMAGE_SIZE 30000 // Max size of demo image in bytes
 
-// Camera module bus communications frequency.
-// Originally: config.xclk_freq_mhz = 20000000, but this lead to visual artifacts on many modules.
-// See https://github.com/espressif/esp32-camera/issues/150#issuecomment-726473652 et al.
+// Camera module bus communications frequency (until config.ini CamXclkFreq is read).
+// Stock: 20 MHz; this fork: CAMERA_XCLK_MHZ_DEFAULT (10 MHz: no WiFi loss with the camera running on the bench, where
+// 20 MHz lost 66.5 % of the pings; also fewer artefacts, see
+// https://github.com/espressif/esp32-camera/issues/150#issuecomment-726473652 et al.)
 #if !defined(XCLK_FREQ_MHZ)
-// int xclk = 8;
-int xclk = 20; // Orginal value
+int xclk = CAMERA_XCLK_MHZ_DEFAULT;
 #else
 int xclk = XCLK_FREQ_MHZ;
 #endif
@@ -119,8 +119,8 @@ static volatile int maxWakeMs = 0;
 // Reboot-loop guard (CheckWakeRebootGuard()): flow captures whose wake failed reboot only on the second one in a row
 // (the first skips the round); such a reboot (a guard reboot) raises the count and sets the guard-reboot flag just
 // before it. After CAMERA_WAKE_GUARD_REBOOTS guard reboots in a row the next boot runs the camera always on at
-// 20 MHz (fallback). Count and flag survive esp_restart() and panic / watchdog resets (RTC_NOINIT); a power-on clears
-// both. The flag is read and cleared once at every boot (ReadWakeGuardBootState(), first thing in app_main), so only
+// CAMERA_XCLK_MHZ_FALLBACK (10 MHz: no WiFi loss with the camera running on the bench; fallback). Count and flag
+// survive esp_restart() and panic / watchdog resets (RTC_NOINIT); a power-on clears both. The flag is read and cleared once at every boot (ReadWakeGuardBootState(), first thing in app_main), so only
 // the boot right after a guard reboot sees it.
 // In fallback the count is kept. After CAMERA_WAKE_GUARD_RECOVER_ROUNDS flow rounds with an image or
 // CAMERA_WAKE_GUARD_RECOVER_US (camera_wake_check.h), whichever comes first, FlowRoundDone() turns the configured
@@ -177,7 +177,7 @@ static_assert((int)ESP_RST_INT_WDT == CAMERA_WAKE_RST_INT_WDT, "esp_reset_reason
 static_assert((int)ESP_RST_TASK_WDT == CAMERA_WAKE_RST_TASK_WDT, "esp_reset_reason_t changed");
 static_assert((int)ESP_RST_WDT == CAMERA_WAKE_RST_WDT, "esp_reset_reason_t changed");
 static_assert((int)ESP_RST_BROWNOUT == CAMERA_WAKE_RST_BROWNOUT, "esp_reset_reason_t changed");
-static bool wakeFallback = false;           // this boot: camera always on at 20 MHz (guard tripped)
+static bool wakeFallback = false;           // this boot: camera always on at CAMERA_XCLK_MHZ_FALLBACK (guard tripped)
 static uint32_t guardRebootsAtBoot = 0;
 static int flowWakeFailsInRow = 0;          // flow captures in a row whose wake failed (this boot)
 static bool flowCaptureOk = false;          // the last flow capture got a frame
@@ -295,40 +295,9 @@ void __wrap_gpio_uninstall_isr_service(void)
     __real_gpio_uninstall_isr_service();
 }
 
-const char *cameraIdleModeName(int mode)
-{
-    switch (mode)
-    {
-    case CAMERA_IDLE_OFF:
-        return "off";
-    case CAMERA_IDLE_FULL:
-        return "full";
-    default:
-        return "light";
-    }
-}
-
 int cameraIdleModeParse(const std::string &value)
 {
-    const std::string v = toLower(trim(value));
-    if ((v == "off") || (v == "false"))
-    {
-        return CAMERA_IDLE_OFF;
-    }
-    if ((v == "light") || (v == "true") || (v == "on"))
-    {
-        return CAMERA_IDLE_LIGHT;
-    }
-    if (v == "full")
-    {
-        return CAMERA_IDLE_FULL;
-    }
-    return -1;
-}
-
-bool cameraXclkMhzValid(long mhz)
-{
-    return (mhz == 8) || (mhz == 10) || (mhz == 20);
+    return cameraIdleModeFromString(value.c_str());
 }
 
 // With the camera lock held: true (and one log line) if the camera is switched off on purpose (DeinitCam()) or not
@@ -418,18 +387,13 @@ static int64_t msSince(int64_t startUs)
 // The idle power-down mode in force: diag override, else the reboot-loop guard (off), else config.ini
 static int idleMode(void)
 {
-    const int ov = idleOverride;
-    if (ov >= 0)
-    {
-        return ov;
-    }
-    return wakeFallback ? CAMERA_IDLE_OFF : idleConfigured;
+    return cameraIdleModeInForce(idleOverride, wakeFallback, idleConfigured);
 }
 
-// The XCLK in force: diag override, else the reboot-loop guard (20 MHz), else config.ini
+// The XCLK in force: diag override, else the reboot-loop guard (CAMERA_XCLK_MHZ_FALLBACK), else config.ini
 static void updateXclkSetting(void)
 {
-    xclkMhzSetting = (xclkMhzOverride > 0) ? xclkMhzOverride : (wakeFallback ? CAMERA_XCLK_MHZ_DEFAULT : xclkMhzConfig);
+    xclkMhzSetting = cameraXclkMhzInForce(xclkMhzOverride, wakeFallback, xclkMhzConfig);
 }
 
 // With the camera lock held: (re)starts the driver (esp_camera_init(), the boot path) at the XCLK setting.
@@ -817,13 +781,8 @@ static bool wakeLocked(const char *who)
 // Wait from the end of a wake (or re-init) to the first frame: auto exposure, gain and white balance settle
 static int settleMs(void)
 {
-    const int ov = settleOverrideMs;
-    if (ov >= 0)
-    {
-        return ov;
-    }
     const int mhz = (camera_config.xclk_freq_hz >= 1000000) ? (camera_config.xclk_freq_hz / 1000000) : xclkMhzSetting;
-    return CAMERA_WAKE_SETTLE_MS * CAMERA_XCLK_MHZ_DEFAULT / ((mhz > 0) ? mhz : CAMERA_XCLK_MHZ_DEFAULT);
+    return cameraWakeSettleMs(mhz, settleOverrideMs); // 20 MHz: 1000 ms, 10 MHz: 2000 ms, 8 MHz: 2500 ms
 }
 
 // With the camera lock held, before the frame grab: waits until the settle time after the last wake has passed
@@ -1091,8 +1050,8 @@ void CCamera::CheckWakeRebootGuard(void)
                   " and this boot follows an unplanned crash reset outside a camera wake (reset reason " +
                   std::to_string(resetReasonAtBoot) + "), treated as a failed camera wake";
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, cause + ": the camera stays on at " +
-                                               std::to_string(CAMERA_XCLK_MHZ_DEFAULT) +
-                                               " MHz (idle power-down off; WiFi may lose packets) for " +
+                                               std::to_string(xclkMhzSetting) +
+                                               " MHz (idle power-down off) for " +
                                                std::to_string(CAMERA_WAKE_GUARD_RECOVER_ROUNDS) +
                                                " flow rounds with an image or 24 h, whichever comes first, then the "
                                                "configured setting is tried again");
@@ -1234,7 +1193,8 @@ esp_err_t CCamera::SetXclkMHz(int mhz, bool diagOverride, bool *appliedNow)
 
 void CCamera::SetWakeSettleOverride(int ms)
 {
-    settleOverrideMs = (ms < 0) ? -1 : ((ms > 10000) ? 10000 : ms);
+    settleOverrideMs = (ms < 0) ? -1
+                                : ((ms > CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS) ? CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS : ms);
 }
 
 void CCamera::GetIdleStatus(camera_idle_status_t *st)
@@ -1866,6 +1826,30 @@ static size_t jpg_encode_stream(void *arg, size_t index, const void *data, size_
     return len;
 }
 
+// With the camera lock held and a frame from grabFrameLocked() in hand: a PSRAM copy of the picture's JPEG bytes
+// (buf / len: the frame's, or the demo image's), so that the frame buffer can be returned and the camera powered down
+// (sleepLocked()) before the bytes are used: decoded (flow) or sent over HTTP (/capture, /img_tmp/raw.jpg). A running
+// camera disturbs WiFi (at 20 MHz /capture sent truncated pictures while the camera stayed awake for the transfer).
+// NULL if there is nothing to copy or no PSRAM for it (one warning): the caller then uses the frame buffer with the
+// camera awake, as before. Free with heap_caps_free().
+static uint8_t *copyPictureLocked(const uint8_t *buf, size_t len, const char *who)
+{
+    if ((buf == NULL) || (len == 0))
+    {
+        return NULL;
+    }
+    uint8_t *copy = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (copy == NULL)
+    {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": no PSRAM for a " + std::to_string(len) +
+                                                   " byte copy of the picture (" + memInfo() +
+                                                   "): the camera stays on until the picture is used");
+        return NULL;
+    }
+    memcpy(copy, buf, len);
+    return copy;
+}
+
 // Flow capture (CaptureToBasisImage(), lock held by the caller) whose wake failed or gave no frame: the first time
 // the round is skipped (ESP_ERR_NOT_FINISHED, ClassFlowControll ends the round without an image); the second time in
 // a row the wake-failure reboot count (RTC memory) is raised and the device reboots. After
@@ -1959,6 +1943,10 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     flowWakeFailsInRow = 0;
     flowCaptureOk = true;
 
+    // The driver's own frame buffer: put back before esp_camera_fb_return() (the demo image takes its place below,
+    // and esp_camera_deinit(), i.e. every full power-down, frees the frame's buffer pointer)
+    uint8_t *const camBuf = fb->buf;
+    const size_t camLen = fb->len;
     if (CCstatus.DemoMode)
     {
         // Use images stored on SD-Card instead of camera image
@@ -1966,18 +1954,48 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
         loadNextDemoImage(fb);
     }
 
+    // The JPEG copied out, the frame buffer returned and the camera powered down (idle setting) right after the frame
+    // is taken: the decode below, the rest of the round (alignment, digits, MQTT / InfluxDB / webhook publishing)
+    // and any other task's network traffic run with the camera off. No PSRAM for the copy: decoded from the frame
+    // buffer with the camera awake, as before.
+    const size_t picLen = fb->len;
+    uint8_t *pic = copyPictureLocked(fb->buf, picLen, "CaptureToBasisImage");
+    if (pic)
+    {
+        fb->buf = camBuf;
+        fb->len = camLen;
+        esp_camera_fb_return(fb);
+        fb = NULL;
+        LEDOnOff(false); // Status-LED off
+        if (delay > 0)
+        {
+            LightOnOff(false); // Flash-LED off
+        }
+        sleepLocked(); // idle power-down until the next capture
+        lock.unlock(); // the camera is not used below
+    }
+
     CImageBasis *_zwImage = new CImageBasis("zwImage");
 
     if (_zwImage)
     {
-        // No reboot inside LoadFromMemory(): the camera lock is still held here (see below)
-        if (!_zwImage->LoadFromMemory(fb->buf, fb->len, false))
+        // No reboot inside LoadFromMemory(): the camera lock may still be held here (see below)
+        if (!_zwImage->LoadFromMemory(pic ? pic : fb->buf, (int)picLen, false))
         {
-            esp_camera_fb_return(fb);
-            LEDOnOff(false); // Status-LED off
-            if (delay > 0)
+            if (pic)
             {
-                LightOnOff(false); // Flash-LED off
+                heap_caps_free(pic);
+            }
+            else
+            {
+                fb->buf = camBuf;
+                fb->len = camLen;
+                esp_camera_fb_return(fb);
+                LEDOnOff(false); // Status-LED off
+                if (delay > 0)
+                {
+                    LightOnOff(false); // Flash-LED off
+                }
             }
             delete _zwImage;
             lock.unlock(); // task_reboot deletes this (flow) task: it must not own the camera lock then
@@ -1990,20 +2008,30 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: Can't allocate _zwImage");
     }
 
-    esp_camera_fb_return(fb);
+    if (pic)
+    {
+        heap_caps_free(pic);
+    }
+    else
+    {
+        fb->buf = camBuf;
+        fb->len = camLen;
+        esp_camera_fb_return(fb);
 
 #ifdef DEBUG_DETAIL_ON
-    LogFile.WriteHeapInfo("CaptureToBasisImage - After fb_get");
+        LogFile.WriteHeapInfo("CaptureToBasisImage - After fb_get");
 #endif
 
-    LEDOnOff(false); // Status-LED off
+        LEDOnOff(false); // Status-LED off
 
-    if (delay > 0)
-    {
-        LightOnOff(false); // Flash-LED off
+        if (delay > 0)
+        {
+            LightOnOff(false); // Flash-LED off
+        }
+
+        sleepLocked(); // idle power-down until the next capture
+        lock.unlock();
     }
-
-    sleepLocked(); // idle power-down until the next capture
 
     //    TickType_t xDelay = 1000 / portTICK_PERIOD_MS;
     //    vTaskDelay( xDelay );  // wait for power to recover
@@ -2173,7 +2201,7 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
     size_t fb_len = 0;
     int64_t fr_start = esp_timer_get_time();
 
-    CameraLockGuard lock; // held until the frame buffer is returned (after the HTTP send)
+    CameraLockGuard lock; // held until the frame buffer is returned (before the HTTP send, see below)
     if (!lock.locked())
     {
         lockTimeout("CaptureToHTTP");
@@ -2216,6 +2244,45 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
     }
 
     LEDOnOff(false); // Status-LED off
+
+    // The driver's own frame buffer: put back before esp_camera_fb_return() (the demo image takes its place below,
+    // and esp_camera_deinit(), i.e. every full power-down, frees the frame's buffer pointer)
+    uint8_t *const camBuf = fb->buf;
+    const size_t camLen = fb->len;
+    const bool demo = CCstatus.DemoMode;
+    if (demo)
+    {
+        // Use images stored on SD-Card instead of camera image
+        LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Using Demo image!");
+        /* Replace Framebuffer with image from SD-Card */
+        loadNextDemoImage(fb);
+    }
+
+    // The JPEG copied to PSRAM, the frame buffer returned, the camera powered down (idle setting) and the camera lock
+    // released before the bytes go out: the camera is off during the network transfer (bench, 20 MHz with the camera
+    // awake for the send: 5,645 of about 12,600 bytes in 11.8 s, then httpd send error 11). No PSRAM for the copy (or
+    // no JPEG): sent from the frame buffer with the camera awake and the lock held, as before.
+    uint8_t *pic = NULL;
+    size_t picLen = 0;
+    if (demo || (fb->format == PIXFORMAT_JPEG))
+    {
+        picLen = fb->len;
+        pic = copyPictureLocked(fb->buf, picLen, "CaptureToHTTP");
+    }
+    if (pic)
+    {
+        fb->buf = camBuf;
+        fb->len = camLen;
+        esp_camera_fb_return(fb);
+        fb = NULL;
+        if (delay > 0)
+        {
+            LightOnOff(false); // Flash-LED off
+        }
+        sleepLocked(); // idle power-down until the next capture
+        lock.unlock(); // not held during the network transfer
+    }
+
     res = httpd_resp_set_type(req, "image/jpeg");
 
     if (res == ESP_OK)
@@ -2225,43 +2292,43 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
 
     if (res == ESP_OK)
     {
-        if (CCstatus.DemoMode)
+        if (pic)
         {
-            // Use images stored on SD-Card instead of camera image
-            LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Using Demo image!");
-            /* Replace Framebuffer with image from SD-Card */
-            loadNextDemoImage(fb);
-
+            fb_len = picLen;
+            res = httpd_resp_send(req, (const char *)pic, picLen);
+        }
+        else if (demo || (fb->format == PIXFORMAT_JPEG))
+        {
+            fb_len = fb->len;
             res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
         }
         else
         {
-            if (fb->format == PIXFORMAT_JPEG)
-            {
-                fb_len = fb->len;
-                res = httpd_resp_send(req, (const char *)fb->buf, fb->len);
-            }
-            else
-            {
-                jpg_chunking_t jchunk = {req, 0};
-                res = frame2jpg_cb(fb, 80, jpg_encode_stream, &jchunk) ? ESP_OK : ESP_FAIL;
-                httpd_resp_send_chunk(req, NULL, 0);
-                fb_len = jchunk.len;
-            }
+            jpg_chunking_t jchunk = {req, 0};
+            res = frame2jpg_cb(fb, 80, jpg_encode_stream, &jchunk) ? ESP_OK : ESP_FAIL;
+            httpd_resp_send_chunk(req, NULL, 0);
+            fb_len = jchunk.len;
         }
     }
 
-    esp_camera_fb_return(fb);
+    if (pic)
+    {
+        heap_caps_free(pic);
+    }
+    else
+    {
+        fb->buf = camBuf;
+        fb->len = camLen;
+        esp_camera_fb_return(fb);
+        if (delay > 0)
+        {
+            LightOnOff(false); // Flash-LED off
+        }
+        sleepLocked(); // idle power-down until the next capture
+    }
     int64_t fr_end = esp_timer_get_time();
 
     ESP_LOGI(TAG, "JPG: %dKB %dms", (int)(fb_len / 1024), (int)((fr_end - fr_start) / 1000));
-
-    if (delay > 0)
-    {
-        LightOnOff(false); // Flash-LED off
-    }
-
-    sleepLocked(); // idle power-down until the next capture
 
     return res;
 }

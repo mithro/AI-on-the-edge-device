@@ -328,12 +328,14 @@ static esp_err_t tasks_api_handler(httpd_req_t *req)
  *                  powered-down one uses it at the next wake ("next_wake")
  *   camera_idle=   idle power-down mode between captures until reboot (wins over config.ini CameraPowerDownIdle and
  *                  the reboot-loop guard); a sleeping camera is woken first, then:
- *                  light: capture stopped, PWDN high, XCLK stopped (GPIO0 low, LEDC timer paused); driver, buffers,
- *                  task and SCCB kept; powered down now unless a stream runs.
- *                  full: as light, but the driver deinitialised (esp_camera_init() at each wake): bench comparison.
- *                  off: the camera stays running (as stock v16.1.0). on: light (older bench scripts)
- *   wake_settle_ms= wait from a wake to the first frame of a capture: 0..10000 ms, or auto (CAMERA_WAKE_SETTLE_MS
- *                  1000 ms scaled by 20 / XCLK MHz), until reboot
+ *                  full (config.ini default): PWDN high, driver deinitialised (XCLK stopped, GPIO0 low, LEDC timer
+ *                  paused; esp_camera_init() at each wake); powered down now unless a stream runs.
+ *                  light: capture stopped, PWDN high, XCLK stopped; driver, buffers, task and SCCB kept. On the
+ *                  OV2640 tested every light wake found the registers lost and fell back to a full re-init (slower).
+ *                  off: the camera stays running (as stock v16.1.0). on: light (older bench scripts; config.ini
+ *                  reads true / on as full)
+ *   wake_settle_ms= wait from a wake to the first frame of a capture: 0..10000 ms, or auto (cameraWakeSettleMs():
+ *                  1000 ms at 20 MHz scaled by 20 / XCLK MHz: 2000 ms at 10 MHz), until reboot
  *   burst=N        N (1..30) frames back to back under the camera lock (wakes the camera first, no settle wait,
  *                  flash LED not switched on, powered down after if idle power-down is on): wake_ms, total_ms and
  *                  per frame the esp_camera_fb_get() time and JPEG size (the first frame may be one queued
@@ -531,10 +533,10 @@ static void diag_status(std::string &out)
             idle.settleOverrideMs, (unsigned long)idle.wakes, (unsigned long)idle.lightWakes,
             (unsigned long)idle.lightWakeFallbacks, (unsigned long)idle.lightWakeRegsLost,
             (unsigned long)idle.wakeFailures, (unsigned long)idle.sleeps, idle.lastWakeMs, idle.maxWakeMs);
-    appendf(out, "\"preview_pending\":%s,\"reboot_guard\":{\"fallback_camera_on\":%s,\"probation\":%s,"
+    appendf(out, "\"preview_pending\":%s,\"reboot_guard\":{\"fallback_camera_on\":%s,\"fallback_xclk_mhz\":%d,\"probation\":%s,"
             "\"wake_reboots_at_boot\":%lu,\"guard_reboot_at_boot\":%s,\"crash_reset_at_boot\":%s,"
             "\"wake_crash_at_boot\":%s,\"reset_reason_at_boot\":%d,\"flow_wake_fails_in_row\":%d}}},",
-            idle.previewPending ? "true" : "false", idle.fallback ? "true" : "false",
+            idle.previewPending ? "true" : "false", idle.fallback ? "true" : "false", CAMERA_XCLK_MHZ_FALLBACK,
             idle.probation ? "true" : "false", (unsigned long)idle.guardRebootsAtBoot,
             idle.guardRebootAtBoot ? "true" : "false", idle.crashResetAtBoot ? "true" : "false",
             idle.wakeCrashAtBoot ? "true" : "false", idle.resetReasonAtBoot, idle.flowWakeFailsInRow);

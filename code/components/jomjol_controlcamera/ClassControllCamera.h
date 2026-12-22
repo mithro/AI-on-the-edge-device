@@ -73,32 +73,24 @@ extern camera_controll_config_temp_t CCstatus;
 // Idle power-down (config.ini [TakeImage] CameraPowerDownIdle = off|light|full, /api/v1/diag?camera_idle=): the running
 // camera (XCLK and the sensor's PCLK / data bus) costs WiFi 25-75 % packet loss on the bench
 // (docs-fork/wifi-in-flash.md "Camera idle power-down"), so between captures:
-// - light (default): the driver, its DMA / frame buffers, task and SCCB stay allocated (no heap churn over years of
-//   captures). Capture stopped (I2S / DMA stopped, VSYNC interrupt off: cam_stop()), sensor in hardware power-down
+// - full (default): the driver is deinitialised (I2S DMA, frame buffers, task, SCCB freed; XCLK stopped, timer
+//   paused, PWDN high); the wake is esp_camera_init() (the boot path). Bench: about 340 ms per wake, 0 of 1,600 pings
+//   lost.
+// - light (not recommended: on the OV2640 tested the sensor loses its registers in PWDN, so every light wake falls
+//   back to a full re-init and is slower, about 470 ms): the driver, its DMA / frame buffers, task and SCCB stay
+//   allocated. Capture stopped (I2S / DMA stopped, VSYNC interrupt off: cam_stop()), sensor in hardware power-down
 //   (PWDN high), XCLK LEDC channel stopped with GPIO0 held low and the XCLK LEDC timer paused. Wake: timer resumed,
 //   XCLK channel started again, PWDN low, the sensor checked over SCCB (ID; OV2640: JPEG mode register still set,
-//   i.e. the registers survived the power-down), the sensor settings applied again through the setters (cheap; also
-//   covers a sensor that lost them), capture started (cam_start()). A failed check falls back to a full re-init.
-// - full: the driver is deinitialised (I2S DMA, frame buffers, task, SCCB freed; XCLK stopped, timer paused, PWDN
-//   high); the wake is esp_camera_init() (the boot path). Kept for bench comparisons.
+//   i.e. the registers survived the power-down), the sensor settings applied again through the setters, capture
+//   started (cam_start()). A failed check falls back to a full re-init.
 // - off: the camera runs between captures (as stock v16.1.0).
-// After a wake the first frame is taken only after the settle time (auto exposure / gain / white balance).
-#define CAMERA_WAKE_SETTLE_MS 1000   // at 20 MHz XCLK; scaled by 20 / XCLK MHz (8 MHz: 2500 ms)
-#define CAMERA_XCLK_MHZ_DEFAULT 20   // config.ini [TakeImage] CamXclkFreq (8, 10, 20)
+// After a wake the first frame is taken only after the settle time (auto exposure / gain / white balance):
+// cameraWakeSettleMs() (camera_wake_check.h). Defaults, the fallback clock and the pure rules: camera_wake_check.h.
+#include "camera_wake_check.h"
 
-#define CAMERA_IDLE_OFF 0
-#define CAMERA_IDLE_LIGHT 1
-#define CAMERA_IDLE_FULL 2
-#define CAMERA_IDLE_DEFAULT CAMERA_IDLE_LIGHT
-
-// "off", "light", "full"
-const char *cameraIdleModeName(int mode);
-// config.ini / diag value to a mode (case-insensitive): off|light|full, and for older config.ini true (light) and
-// false (off). -1 if unknown.
+// config.ini / diag value to a mode: cameraIdleModeFromString() (off|light|full; older config.ini true / on = full,
+// false = off). -1 if unknown.
 int cameraIdleModeParse(const std::string &value);
-// XCLK values the camera accepts (MHz): 8, 10, 20 (the 1-bit LEDC timer divides 80 MHz APB by 5, 4, 2). 16 MHz is
-// not offered: 80 / (2 x 16) = 2.5 needs a fractional LEDC divider (clock jitter).
-bool cameraXclkMhzValid(long mhz);
 
 // Bench state of the idle power-down and the camera clock (/api/v1/diag)
 typedef struct
@@ -114,7 +106,7 @@ typedef struct
     int xclkMhzOverride;   // /api/v1/diag?xclk_mhz=, -1 none
     int xclkMhzRunning;    // XCLK of the running driver, 0 if stopped or asleep
     int settleMs;          // wait from the end of a wake to the first frame
-    int settleOverrideMs;  // /api/v1/diag?wake_settle_ms=, -1: automatic
+    int settleOverrideMs;  // /api/v1/diag?wake_settle_ms=, -1: automatic (cameraWakeSettleMs())
     uint32_t wakes;
     uint32_t lightWakes;          // wakes done the light way (else esp_camera_init())
     uint32_t lightWakeFallbacks;  // light wakes that fell back to esp_camera_init() (check failed)
@@ -124,7 +116,7 @@ typedef struct
     int lastWakeMs;        // wake incl. sensor settings
     int maxWakeMs;
     bool previewPending;   // the setup page preview settings (CFstatus) are what a wake applies
-    bool fallback;         // reboot-loop guard: camera always on at 20 MHz for this boot
+    bool fallback;         // reboot-loop guard: camera always on at CAMERA_XCLK_MHZ_FALLBACK for this boot
     bool probation;        // reboot-loop guard: configured idle mode back, wake-failure reboot count kept for now
     bool guardRebootAtBoot; // this boot followed a reboot caused by a failed camera wake (guard-reboot flag)
     bool crashResetAtBoot;  // this boot followed an unplanned panic / watchdog / brownout reset (matters only with
@@ -207,8 +199,8 @@ public:
     // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value) and this boot
     // is one of them (guard-reboot flag, or a crash during a wake, which raised the count) or follows another
     // unplanned crash reset (panic, watchdog, brownout: backstop for a wake crash not seen, so an unrelated crash with
-    // that count gives fallback too), it runs the camera always on at 20 MHz (idle power-down off, unless
-    // /api/v1/diag says otherwise) and logs one warning. With that count but an ordinary reboot (config save, OTA,
+    // that count gives fallback too), it runs the camera always on at CAMERA_XCLK_MHZ_FALLBACK (10 MHz; idle
+    // power-down off, unless /api/v1/diag says otherwise) and logs one warning. With that count but an ordinary reboot (config save, OTA,
     // /reboot: planned) it resumes probation: configured idle mode, count kept (one warning). A boot after a crash
     // during a wake logs one more warning, in any mode.
     void CheckWakeRebootGuard(void);
@@ -225,7 +217,7 @@ public:
     // force changes and the camera runs, it is re-initialised now at that clock (settings applied again,
     // *appliedNow true); powered down (light or full): used at the next wake (a light sleep then wakes the full way).
     esp_err_t SetXclkMHz(int mhz, bool diagOverride, bool *appliedNow = NULL);
-    // /api/v1/diag?wake_settle_ms=: -1 automatic (CAMERA_WAKE_SETTLE_MS scaled by XCLK), else 0..10000 ms
+    // /api/v1/diag?wake_settle_ms=: -1 automatic (cameraWakeSettleMs(): scaled by XCLK), else 0..10000 ms
     void SetWakeSettleOverride(int ms);
     void GetIdleStatus(camera_idle_status_t *st);
     // The sensor with the camera lock held by the caller: wakes a powered-down camera first. NULL if the camera is
@@ -250,7 +242,12 @@ public:
     void SetCamSpecialEffect(sensor_t *s, int specialEffect);
     void SetCamContrastBrightness(sensor_t *s, int _contrast, int _brightness);
 
+    // One picture as image/jpeg. The JPEG is copied out of the frame buffer into PSRAM, the frame buffer returned,
+    // the camera powered down (idle setting) and the camera lock released before the bytes go out over HTTP, so the
+    // camera is off during the transfer (at 20 MHz a running camera truncated it). No PSRAM for the copy: sent from
+    // the frame buffer with the camera awake and the lock held (as before; one warning).
     esp_err_t CaptureToHTTP(httpd_req_t *req, int delay = 0);
+    // Live stream: keeps the camera awake (no idle power-down) until it ends, frames sent from the frame buffer
     esp_err_t CaptureToStream(httpd_req_t *req, bool FlashlightOn);
 
     void SetQualityZoomSize(int qual, framesize_t resol, bool zoomEnabled, int zoomOffsetX, int zoomOffsetY, int imageSize, int imageVflip);
@@ -269,9 +266,9 @@ public:
 
 extern CCamera Camera;
 
-// How long camera users wait for the camera lock (longest holder: a capture with an idle wake (light: about 0.2 s;
-// full: about 0.5 s, twice plus a PWDN reset if the first try fails), the flash wait / wake settle time, two 4 s
-// esp_camera_fb_get() timeouts and the HTTP send of the frame). A light wake whose frame does not come adds a full
+// How long camera users wait for the camera lock (longest holder: a capture with an idle wake (full: about 0.35 s,
+// twice plus a PWDN reset if the first try fails; light: about 0.5 s with its fallback), the flash wait / wake settle
+// time, two 4 s esp_camera_fb_get() timeouts and, only without PSRAM for the copy, the HTTP send of the frame). A light wake whose frame does not come adds a full
 // re-init and two more timeouts: that rare failure path can outlast this wait, other users then skip with a log line)
 #define CAMERA_LOCK_WAIT_MS 20000
 

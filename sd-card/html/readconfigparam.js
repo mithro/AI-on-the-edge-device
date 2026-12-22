@@ -386,7 +386,7 @@ function ParseConfig() {
     }
 
     // fork: camera clock and idle power-down, firmware defaults if missing (old config.ini)
-    var takeImageDefaults = {"CamXclkFreq": "20", "CameraPowerDownIdle": "light"};
+    var takeImageDefaults = {"CamXclkFreq": "10", "CameraPowerDownIdle": "full"};
     for (var takeImageName in takeImageDefaults) {
         if (param["TakeImage"][takeImageName]["found"] == false) {
             param["TakeImage"][takeImageName]["found"] = true;
@@ -394,20 +394,21 @@ function ParseConfig() {
             param["TakeImage"][takeImageName]["value1"] = takeImageDefaults[takeImageName];
         }
     }
-    // Older values, read as the firmware reads them: CameraPowerDownIdle true = light, false = off, unknown = light;
-    // CamXclkFreq 16 (no longer offered: fractional clock divider) or unknown = the firmware default 20
+    // Older values, read as the firmware reads them: CameraPowerDownIdle true / on = full, false = off,
+    // unknown = the firmware default full; CamXclkFreq 16 (no longer offered: fractional clock divider) or
+    // unknown = the firmware default 10
     var idleValue = String(param["TakeImage"]["CameraPowerDownIdle"]["value1"]).trim().toLowerCase();
     if ((idleValue == "true") || (idleValue == "on")) {
-        idleValue = "light";
+        idleValue = "full";
     } else if (idleValue == "false") {
         idleValue = "off";
     } else if ((idleValue != "off") && (idleValue != "light") && (idleValue != "full")) {
-        idleValue = "light";
+        idleValue = "full";
     }
     param["TakeImage"]["CameraPowerDownIdle"]["value1"] = idleValue;
     var xclkValue = String(param["TakeImage"]["CamXclkFreq"]["value1"]).trim();
     if ((xclkValue != "8") && (xclkValue != "10") && (xclkValue != "20")) {
-        param["TakeImage"]["CamXclkFreq"]["value1"] = "20";
+        param["TakeImage"]["CamXclkFreq"]["value1"] = "10";
     }
 
     // Downward compatibility: Create RSSIThreshold if not available

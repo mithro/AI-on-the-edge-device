@@ -1,6 +1,7 @@
 #!/bin/bash
-# Build and run the jomjol_controlcamera host unit tests (ASan + UBSan): camera_wake_check.cpp (light wake check
-# verdicts with the OV2640 register map, reboot-loop guard recovery period; pure, no ESP-IDF).
+# Build and run the jomjol_controlcamera host unit tests (ASan + UBSan): camera_wake_check.cpp (idle mode and camera
+# clock settings and defaults, settle time, light wake check verdicts with the OV2640 register map, reboot-loop guard;
+# pure, no ESP-IDF).
 # Usage: code/components/jomjol_controlcamera/test/host/build.sh [output-dir]
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)

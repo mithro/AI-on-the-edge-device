@@ -543,7 +543,7 @@ extern "C" void app_main(void)
                     // Init camera
                     // ********************************************
                     // Camera wake reboot-loop guard (RTC memory): after repeated reboots caused by failed camera
-                    // wakes the camera stays on at 20 MHz for this boot (one warning)
+                    // wakes the camera stays on at 10 MHz (CAMERA_XCLK_MHZ_FALLBACK) for this boot (one warning)
                     Camera.CheckWakeRebootGuard();
 
                     PowerResetCamera();

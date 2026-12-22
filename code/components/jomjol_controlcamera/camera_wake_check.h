@@ -2,10 +2,49 @@
 #define CAMERA_WAKE_CHECK_H
 
 // Pure decisions of the camera idle power-down (no ESP-IDF; host tests in test/host):
+// - the idle mode and camera clock settings: config.ini values, defaults, what is in force (diag override, fallback)
+// - the settle time after a wake (scaled by the camera clock)
 // - the light wake check: does the sensor still answer with its ID and keep its registers?
 // - the reboot-loop guard: when does a boot in fallback (camera always on) turn the idle mode back on?
 
 #include <stdint.h>
+
+// Idle power-down modes (config.ini [TakeImage] CameraPowerDownIdle, /api/v1/diag?camera_idle=; see
+// ClassControllCamera.h). Default full: on the bench (OV2640, ESP32-CAM, 22 Dec 2026) every light wake found the
+// sensor registers lost after PWDN (70 of 70 fell back to a full re-init) and was slower than a full wake.
+#define CAMERA_IDLE_OFF 0
+#define CAMERA_IDLE_LIGHT 1
+#define CAMERA_IDLE_FULL 2
+#define CAMERA_IDLE_DEFAULT CAMERA_IDLE_FULL
+
+// Camera clock (XCLK, MHz). Default 10: on the bench a camera running always on lost 66.5 % of the pings at 20 MHz
+// and none at 10 or 8 MHz, and /capture at 20 MHz sent truncated pictures. The reboot-loop guard's fallback (camera
+// always on) runs at CAMERA_XCLK_MHZ_FALLBACK for the same reason.
+#define CAMERA_XCLK_MHZ_DEFAULT 10   // config.ini [TakeImage] CamXclkFreq (8, 10, 20)
+#define CAMERA_XCLK_MHZ_FALLBACK 10  // reboot-loop guard fallback: camera always on at this clock
+
+// Wait from the end of a wake to the first frame (auto exposure / gain / white balance settle): CAMERA_WAKE_SETTLE_MS
+// at CAMERA_WAKE_SETTLE_REF_MHZ, scaled by the frame rate, i.e. by REF / XCLK MHz (10 MHz: 2000 ms, 8 MHz: 2500 ms)
+#define CAMERA_WAKE_SETTLE_MS 1000
+#define CAMERA_WAKE_SETTLE_REF_MHZ 20
+#define CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS 10000
+
+// config.ini / diag text to a mode, case-insensitive, spaces around ignored: off, light, full; older config.ini
+// values: true / on = full (the recommended power-down), false = off. -1 if unknown (also NULL).
+int cameraIdleModeFromString(const char *value);
+// "off", "light", "full" (anything else: "full", the default)
+const char *cameraIdleModeName(int mode);
+// XCLK values the camera accepts (MHz): 8, 10, 20 (the 1-bit LEDC timer divides 80 MHz APB by 5, 4, 2). 16 MHz is
+// not offered: 80 / (2 x 16) = 2.5 needs a fractional LEDC divider (clock jitter).
+bool cameraXclkMhzValid(long mhz);
+// The idle mode in force: the diag override (>= 0), else off in the guard's fallback, else the configured mode
+int cameraIdleModeInForce(int overrideMode, bool fallback, int configured);
+// The XCLK in force (MHz): the diag override (> 0), else CAMERA_XCLK_MHZ_FALLBACK in the guard's fallback, else the
+// configured clock
+int cameraXclkMhzInForce(int overrideMhz, bool fallback, int configured);
+// Settle wait (ms) at xclkMhz (<= 0: CAMERA_WAKE_SETTLE_REF_MHZ); overrideMs >= 0 (diag, clamped to
+// CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS) wins
+int cameraWakeSettleMs(int xclkMhz, int overrideMs);
 
 // OV2640 register map used by the light wake check (esp32-camera sensors/ov2640.c ov2640_detect(),
 // sensors/private_include/ov2640_regs.h). Register 0xFF (BANK_SEL) selects the bank every other address refers to:
@@ -82,7 +121,7 @@ bool cameraWakeGuardRebootFlagValid(uint32_t magic, uint32_t check);
 typedef enum
 {
     CAMERA_WAKE_GUARD_BOOT_NORMAL = 0, // configured idle mode; a flow round with an image clears the count
-    CAMERA_WAKE_GUARD_BOOT_FALLBACK,   // camera always on at 20 MHz, then probation (FlowRoundDone())
+    CAMERA_WAKE_GUARD_BOOT_FALLBACK,   // camera always on at CAMERA_XCLK_MHZ_FALLBACK, then probation
     CAMERA_WAKE_GUARD_BOOT_PROBATION,  // configured idle mode, count kept until a recovery period without failures
 } camera_wake_guard_boot_t;
 

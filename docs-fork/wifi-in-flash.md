@@ -139,9 +139,10 @@ context switch, see code/sdkconfig.defaults) has two more endpoints, code/main/s
   - `camera_idle=off|light|full`: idle power-down mode until reboot (wins over config.ini
     CameraPowerDownIdle and the reboot guard). A sleeping camera is woken first; `light` / `full`
     then power it down at once in that mode (unless a stream runs); `off` leaves it running, as in
-    stock v16.1.0, for A/B tests. `on` (older scripts) means `light`.
+    stock v16.1.0, for A/B tests. `on` (older bench scripts) means `light` here (in config.ini `on` and
+    `true` mean `full`).
   - `wake_settle_ms=auto|0..10000`: wait from a wake to the first frame, until reboot (auto: 1000 ms
-    at 20 MHz, scaled by 20 / XCLK MHz).
+    at 20 MHz, scaled by 20 / XCLK MHz: 2000 ms at the default 10 MHz, 2500 ms at 8 MHz).
   - `burst=1..30`: N frames back to back under the camera lock (wakes the camera first, no settle
     wait, no flash LED, powered down afterwards if the idle power-down is on): `wake_ms`,
     `total_ms` and per frame the esp_camera_fb_get() time and JPEG size; for pinging during
@@ -164,14 +165,43 @@ initialised and idle (XCLK 20 MHz on GPIO0, one frame buffer, nothing reading fr
 25-75 % of pings (RTT 1.3-1.6 s); after `camera=deinit` 0-1 %. CPU load and the SD card made no
 difference. Stock v16.1.0 initialises the camera once at boot and leaves it running the same way.
 
-So between captures the camera is powered down (config.ini [TakeImage] `CameraPowerDownIdle` =
-`off`, `light` or `full`, default `light`; older files: `true` = light, `false` = off). Every capture
+### Bench results with the power-down (build 4bed242, 22 Dec 2026)
+
+Same board and AP, 200 pings per run:
+
+| Camera between captures | XCLK | Pings lost |
+|---|---|---|
+| `full` or `light` power-down, idle and during capture bursts | 20 MHz | 0 of 1,600 |
+| always on (`off`) | 20 MHz | 66.5 % |
+| always on (`off`) | 10 MHz | 0 %, 0 % (two runs) |
+| always on (`off`) | 8 MHz | 0 %, 0 % (two runs) |
+
+- `light` never worked on this OV2640: 70 of 70 light wakes fell back to a full re-init
+  (`light_wake_regs_lost` 70). Serial: `PID 0x26 VER 0x42 IMAGE_MODE 0x00`, then `camera light wake
+  failed (0x103, sensor registers lost)`: the sensor answers after PWDN but its registers are back
+  at their reset values. With the fallback a light wake took about 466 ms, a `full` wake about
+  337 ms.
+- `/capture` at 20 MHz, camera awake while the JPEG was sent over HTTP: both pictures truncated
+  (5,645 bytes received of about 12.6 KB, 11.8 s, httpd send error 11). At 10 and 8 MHz complete in
+  2.6-3.1 s.
+
+So the defaults are `CameraPowerDownIdle = full` and `CamXclkFreq = 10` (stock: 20 MHz, camera
+always on), the reboot guard's fallback runs the camera always on at 10 MHz, and /capture powers
+the camera down before it sends the picture (below).
+
+### Behaviour
+
+Between captures the camera is powered down (config.ini [TakeImage] `CameraPowerDownIdle` =
+`off`, `light` or `full`, default `full`; older files: `true` and `on` = full, `false` = off;
+anything else: a warning and full; the setup page reads old values the same way). Every capture
 (flow round, /capture, /img_tmp/raw.jpg, /save, reference image pages, burst, /stream) and every
 sensor setting wakes it under the camera lock. The flow task powers it down after the capture, after
 config.ini is read and after the boot check; /stream keeps it awake until it ends.
 
-`light` (default; keeps the driver, its I2S DMA buffer (32 KB internal DMA memory), PSRAM frame
-buffer, task and SCCB allocated, so years of captures do not fragment the heap):
+`light` (not recommended on the OV2640: see the bench results above; it would keep the driver, its
+I2S DMA buffer (32 KB internal DMA memory), PSRAM frame buffer, task and SCCB allocated, so years of
+captures do not fragment the heap, if the sensor kept its registers in power-down; kept for other
+sensors and bench comparisons):
 - power-down: cam_stop() (VSYNC interrupt off, I2S receive and DMA stopped; done twice 20 ms apart,
   as the driver's task may start one more frame from a VSYNC event queued just before), PWDN (GPIO32)
   high, XCLK LEDC channel stopped with GPIO0 held low (camera_disable_out_clock()), XCLK LEDC timer
@@ -180,17 +210,20 @@ buffer, task and SCCB allocated, so years of captures do not fragment the heap):
   force), PWDN low, 20 ms; then a check over SCCB: the sensor ID (OV2640: PIDH 0x26) and, for the
   OV2640 in JPEG mode, the DSP register IMAGE_MODE (0xDA) still has JPEG_EN set as esp_camera_init()
   left it, i.e. the registers survived the power-down (the OV2640 datasheet says a hardware
-  power-down keeps them; `light_wake_regs_lost` counts the times it did not). The sensor settings
+  power-down keeps them; `light_wake_regs_lost` counts the times it did not: on the bench board
+  every time, see above). The sensor settings
   are then applied again through the setters anyway (cheap: about 100 ms), then cam_start(). A
   failed check (or another XCLK in force) falls back to the full wake below. If no frame comes after
   a light wake, the capture re-initialises the driver (full wake) once and tries again.
-- estimated wake about 0.15 s; the first frame comes after the settle time as below.
+- measured wake (always with the fallback to a full re-init) about 466 ms; the first frame comes
+  after the settle time as below.
 
-`full` (kept for bench comparisons): esp_camera_deinit() (I2S DMA, frame buffers, task, SCCB driver
-freed, XCLK channel stopped with GPIO0 low), timer paused, PWDN high. Wake: PWDN low, esp_camera_init()
-(the boot path: XCLK, SCCB probe with a PWDN pulse, sensor reset and register table, frame buffer),
-then the settings. Estimated wake about 0.5 s. A failed full wake is tried once more after a PWDN
-reset (100 ms high).
+`full` (default): esp_camera_deinit() (I2S DMA, frame buffers, task, SCCB driver freed, XCLK channel
+stopped with GPIO0 low), timer paused, PWDN high. Wake: PWDN low, esp_camera_init() (the boot path:
+XCLK, SCCB probe with a PWDN pulse, sensor reset and register table, frame buffer), then the
+settings. Measured wake about 337 ms. A failed full wake is tried once more after a PWDN reset
+(100 ms high). The 32 KB internal DMA buffer is allocated again at every wake (`heap_dma_largest`
+in /api/v1/diag shows the largest free block).
 
 esp32-camera is a submodule, so two of its target/esp32/ll_cam.c habits are corrected at link time
 (`-Wl,--wrap`, jomjol_controlcamera/CMakeLists.txt, wrappers in ClassControllCamera.cpp):
@@ -209,12 +242,36 @@ applies the preview settings (CFstatus) and powers the camera down; the browser'
 pending. The saved settings come back at the next flow round, /capture or /stream (they apply
 CCstatus when `changedCameraSettings` is set, as stock), which also ends the pending preview.
 
-The frame is taken only `settle_ms` after the wake (1000 ms at 20 MHz, scaled by 20 / XCLK MHz), so
-exposure, gain and white balance have settled; the flash LED wait (WaitBeforeTakingPicture, at least
-1 s in the flow) counts towards it, so flow rounds pay only the wake. /stream waits the settle time
+The frame is taken only `settle_ms` after the wake (1000 ms at 20 MHz, scaled by 20 / XCLK MHz, so
+2000 ms at the default 10 MHz and 2500 ms at 8 MHz: the frame rate follows the clock, so auto
+exposure needs the same number of frames), so exposure, gain and white balance have settled; the
+flash LED wait (WaitBeforeTakingPicture, at least 1 s in the flow) counts towards it, so flow rounds
+pay the wake and the rest of the settle time beyond the flash wait. /stream waits the settle time
 before its first frame after a wake. The first frame of each capture is dropped as before
 (fb_get / fb_return / fb_get): after a light wake it can be one queued before the power-down.
 Measured values are in /api/v1/diag (`last_wake_ms`, `max_wake_ms`).
+
+Camera off before the picture is used: the capture paths that hand the picture on copy the JPEG
+out of the camera's frame buffer into a PSRAM buffer, return the frame buffer and power the camera
+down (as after any capture: idle mode, a running stream and a camera switched off via diag are
+respected) before the bytes are used:
+- /capture, /capture_with_flashlight and /img_tmp/raw.jpg (CaptureToHTTP()): the camera lock is
+  released too, then the copy is sent over HTTP, so the camera is off during the network transfer
+  (at 20 MHz with the camera awake for the send the bench got truncated pictures, above).
+- flow rounds (CaptureToBasisImage()): the camera is off before the JPEG is decoded. The flow's
+  own network I/O (MQTT, InfluxDB, webhook publishing; the MQTT status line for each step is
+  published before the step starts) all comes in later steps, after this one has returned, so it
+  never ran with the camera awake; what did run with it awake was the JPEG decode and the traffic
+  of other tasks meanwhile (web server, the MQTT client's own task: e.g. the broker's PUBACK for the
+  "Take Image" status published just before the capture). The flash LED goes off with the camera.
+- No PSRAM for the copy (one warning with the free memory): the old way, the bytes are sent or
+  decoded from the frame buffer with the camera awake and the lock held.
+- CaptureToFile() (/save) writes the frame buffer to the card with the camera awake (no network).
+- /stream keeps the camera awake for the whole stream (frames sent straight from the frame buffer).
+
+Demo mode: the demo image now only stands in for the frame while it is used; the frame buffer's
+own pointer and length are put back before it is returned (esp_camera_deinit(), i.e. every full
+power-down, frees that pointer: before, it would have freed the demo image buffer).
 
 Failures (these cameras run unattended for years): a flow capture whose wake fails (all tries) or
 that gets no frame right after its wake skips the round (one log line with the free DMA memory and
@@ -238,8 +295,10 @@ marker's scope too, so a crash in such a write counts as a crash in a wake. A cr
 interrupt / task / other watchdog, brownout) that was not a planned reboot, with that marker set,
 raises the count by one at the next boot (one WARN at boot, in any mode) and counts as a guard
 reboot for that boot. The count stops rising at 100. After 2 guard reboots or crashes in a wake in
-a row (any mix of the two) the next boot runs the camera always on at 20 MHz (fallback: idle
-power-down off, one WARN at boot; /api/v1/diag overrides still apply). A crash outside a wake does
+a row (any mix of the two) the next boot runs the camera always on at 10 MHz (fallback: idle
+power-down off, one WARN at boot; /api/v1/diag overrides still apply). 10 MHz is the fallback clock
+because a camera always on at 10 MHz lost no pings on the bench (20 MHz: 66.5 %); /api/v1/diag
+`reboot_guard` shows it as `fallback_xclk_mhz`. A crash outside a wake does
 not raise the count; with the count at 2 or more it boots into fallback instead of probation (a
 backstop for a wake crash the marker missed, so an unrelated crash with that count also gives a
 fallback boot). OTA: an OTA reboot (doRebootOTA(), which always restarts) is marked planned first,
@@ -260,7 +319,7 @@ fallback early (the next boot is probation): a capture that gets no frame from a
 running (with the idle power-down off, as in fallback, this reboots at once as in stock) and a
 failed CImageBasis::LoadFromMemory(). Outside fallback and probation a flow round with an image
 resets the count. /api/v1/diag `reboot_guard` shows `fallback_camera_on` (this boot is in
-fallback), `probation` (probation now), `wake_reboots_at_boot` (the count at boot, after a wake
+fallback), `fallback_xclk_mhz` (the fallback's camera clock, 10), `probation` (probation now), `wake_reboots_at_boot` (the count at boot, after a wake
 crash's raise), `guard_reboot_at_boot` (the flag was set: this boot follows a guard reboot),
 `crash_reset_at_boot` (this boot follows an unplanned crash reset; it affects the boot only when
 the count is 2 or more: fallback instead of probation), `wake_crash_at_boot` (that crash came
@@ -276,11 +335,13 @@ supply that far down is never counted and the board does not reach the fallback 
 during the boot-time camera init (before the first flow round) is not counted either: that init
 runs without the wake marker (stock behaviour; the first frame grab after it is marked).
 
-Camera clock: config.ini [TakeImage] `CamXclkFreq` (8, 10, 20 MHz, default 20 as stock). 16 MHz is
-not offered: the 1-bit LEDC timer from 80 MHz APB would need the divider 80 / (2 x 16) = 2.5, a
+Camera clock: config.ini [TakeImage] `CamXclkFreq` (8, 10, 20 MHz, default 10; stock: 20). 16 MHz
+is not offered: the 1-bit LEDC timer from 80 MHz APB would need the divider 80 / (2 x 16) = 2.5, a
 fractional divider, i.e. a jittery clock (8, 10, 20 MHz divide evenly: 5, 4, 2). Some harmonic of
-each of these clocks falls inside every 2.4 GHz channel, so the clock alone is no cure; it is there
-for A/B tests and for modules with image artefacts at 20 MHz.
+each of these clocks falls inside every 2.4 GHz channel, but on the bench a camera always on at 10
+or 8 MHz lost no pings where 20 MHz lost 66.5 % (see above), so 10 MHz is the default and the
+fallback clock; with the idle power-down the clock runs only during captures anyway. 20 MHz stays
+selectable (shorter settle time: 1 s instead of 2 s).
 
 Note: PowerResetCamera() (server_camera.cpp, also stock) does nothing: `#if CAM_PIN_PWDN ==
 GPIO_NUM_NC` compares enum constants in the preprocessor, where both read as 0, so it always takes
