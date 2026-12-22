@@ -212,14 +212,15 @@ bool ClassFlowControll::StartMQTTService()
     return false;
 }
 
-void ClassFlowControll::publishNoCameraImageError(void)
+void ClassFlowControll::publishNoCameraImageError(const std::string &text)
 {
     // The round ended before the MQTT step, which publishes each number's error text (ClassFlowMQTT::doFlow()): the
-    // same topics get "No camera image (round skipped)" instead (as MQTTWithoutFlow does), and the next round with
-    // an image publishes the post-processing's text over it ("no error" or the reading's error)
+    // same topics get the round's status instead, "No camera image (round skipped)" or a reason (e.g. "No camera image
+    // (shared PSRAM in use for ...)"; as MQTTWithoutFlow does), and the next round with an image publishes the
+    // post-processing's text over it ("no error" or the reading's error)
     for (int i = 0; i < FlowControll.size(); ++i) {
         if (FlowControll[i]->name().compare("ClassFlowMQTT") == 0) {
-            ((ClassFlowMQTT*) (FlowControll[i]))->PublishRoundError(FLOW_STATUS_NO_CAMERA_IMAGE);
+            ((ClassFlowMQTT*) (FlowControll[i]))->PublishRoundError(text);
             return;
         }
     }
@@ -413,7 +414,10 @@ void ClassFlowControll::setActStatus(std::string _aktstatus)
 
 bool ClassFlowControll::isIdleStatus(const std::string &status)
 {
-    return (status == FLOW_STATUS_FINISHED) || (status == FLOW_STATUS_NO_CAMERA_IMAGE);
+    // FLOW_STATUS_NO_CAMERA_IMAGE or a skipped round's reason (ClassFlowTakeImage::CaptureSkippedStatus()), which
+    // all start with FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX; no step's status does (TranslateAktstatus())
+    return (status == FLOW_STATUS_FINISHED) ||
+           (status.compare(0, sizeof(FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX) - 1, FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX) == 0);
 }
 
 bool ClassFlowControll::isFlowIdle(void) const
@@ -446,6 +450,7 @@ bool ClassFlowControll::doFlow(string time)
     int repeat = 0;
     int qos = 1;
     bool captureSkipped = false; // this round's capture gave no picture: rest of the round skipped
+    bool alignmentSkipped = false; // ... or the alignment's file image did not fit (ClassFlowAlignment::RoundSkipped())
 
     #ifdef DEBUG_DETAIL_ON 
         LogFile.WriteHeapInfo("ClassFlowControll::doFlow - Start");
@@ -513,6 +518,14 @@ bool ClassFlowControll::doFlow(string time)
                 skippedRoundsInRow = 0;
             }
         }
+        // No TakeImage step (the alignment's image from a file) and that image does not fit the shared PSRAM region:
+        // the round ends as one without an image (logged by the alignment), not as a failed step (no repeat, no reboot)
+        if ((FlowControll[i] == flowalignment) && (flowalignment != NULL) && flowalignment->RoundSkipped()) {
+            captureSkipped = true;
+            alignmentSkipped = true;
+            result = false;
+            break;
+        }
     }
 
     zw_time = getCurrentTimeString("%H:%M:%S");
@@ -521,14 +534,30 @@ bool ClassFlowControll::doFlow(string time)
     if (!captureSkipped) {
         roundWithImageDone.store(true); // before the status: /value?full sees "Flow finished" only with this set
     }
-    const std::string status = captureSkipped ? FLOW_STATUS_NO_CAMERA_IMAGE : FLOW_STATUS_FINISHED;
+    // A skipped round's status: the generic one, or the reason the TakeImage step gave (no shared PSRAM region)
+    std::string status = FLOW_STATUS_FINISHED;
+    if (captureSkipped) {
+        status = FLOW_STATUS_NO_CAMERA_IMAGE;
+        if (alignmentSkipped) {
+            status = FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX "image too large for the shared PSRAM)";
+        }
+        else if ((flowtakeimage != NULL) && !flowtakeimage->CaptureSkippedStatus().empty()) {
+            status = flowtakeimage->CaptureSkippedStatus();
+        }
+    }
     setStatus(status, status + " (" + zw_time + ")");
     #ifdef ENABLE_MQTT
         MQTTPublish(mqttServer_getMainTopic() + "/" + "status", status, qos, false);
         if (captureSkipped) {
-            publishNoCameraImageError(); // the error topics (Home Assistant "Problem" sensors), every skipped round
+            publishNoCameraImageError(status); // the error topics (Home Assistant "Problem" sensors), every skipped round
         }
     #endif //ENABLE_MQTT
+
+    // The shared PSRAM region has been in use for an hour of rounds in a row (logged by the TakeImage step): a planned
+    // reboot, after this round's status went out
+    if (captureSkipped && !alignmentSkipped && (flowtakeimage != NULL) && flowtakeimage->SharedRegionRebootDue()) {
+        doReboot();
+    }
 
     return result;
 }

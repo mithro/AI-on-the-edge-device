@@ -52,6 +52,7 @@ ClassFlowAlignment::ClassFlowAlignment(std::vector<ClassFlow *> *lfc)
     if (!ImageBasis)  {
         ESP_LOGD(TAG, "CImageBasis had to be created");
         ImageBasis = new CImageBasis("ImageBasis", namerawimage);
+        imageBasisFromFile = true;
     }
 }
 
@@ -171,6 +172,32 @@ string ClassFlowAlignment::getHTMLSingleStep(string host)
 
 bool ClassFlowAlignment::doFlow(string time)
 {
+    roundSkipped = false;
+    // An image from a file (no TakeImage step, whose doFlow() checks the size before its capture): the same check for
+    // the tmpImage (w * h * 3 bytes at the start of the shared PSRAM region). Too large (or no image, or no region):
+    // the round ends without an image (RoundSkipped()) instead of failing this step, which ClassFlowControll would
+    // repeat and reboot after 5 tries (the file is the same each time). Logged once until it fits again
+    if (imageBasisFromFile) {
+        const uint64_t needBytes = ImageBasis->ImageOkay()
+                                       ? (uint64_t)ImageBasis->width * (uint64_t)ImageBasis->height *
+                                             (uint64_t)ImageBasis->channels
+                                       : 0;
+        const size_t regionBytes = psram_shared_region_size();
+        if ((needBytes == 0) || (needBytes > (uint64_t)regionBytes)) {
+            if (!fileImageTooLargeLogged) {
+                fileImageTooLargeLogged = true;
+                LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Image from " + namerawimage + " (" +
+                                                            std::to_string(needBytes) + " bytes as RGB, 0: not loaded) "
+                                                            "does not fit the shared PSRAM region (" +
+                                                            std::to_string(regionBytes) + " bytes) as the alignment's "
+                                                            "tmpImage: rounds skipped (logged once until it fits)");
+            }
+            roundSkipped = true;
+            return true;
+        }
+        fileImageTooLargeLogged = false;
+    }
+
 #ifdef ALGROI_LOAD_FROM_MEM_AS_JPG
     // AlgROI needs to be allocated before ImageTMP to avoid heap fragmentation
     if (!AlgROI)  {

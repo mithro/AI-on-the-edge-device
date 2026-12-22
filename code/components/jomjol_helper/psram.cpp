@@ -19,17 +19,36 @@ static uint32_t allocatedBytesForSTBI = 0; // handed out to STBI since the last 
 // Size of the shared region (reserve_psram_shared_region())
 static const size_t SHARED_REGION_SIZE = (size_t)(TENSOR_ARENA_SIZE) + (size_t)(MAX_MODEL_SIZE);
 
-// Who uses the shared region now ("" = nobody) and the task that claimed it. Read and written by the flow task and by
-// httpd handlers (/editflow?task=cutref), so every access goes through shared_in_use_mutex: a std::string is not safe
-// to read while another task assigns it. Never log while holding the mutex (the log may take its own locks).
+// Who uses the shared region now ("" = nobody), the task that claimed it and a detail on the claim ("" = none; e.g.
+// "cutref" for a "TakeImage" claim made by the /editflow handler, so that a skipped round can name it). Read and
+// written by the flow task and by httpd handlers (/editflow?task=cutref, test_take, test_align), so every access goes
+// through shared_in_use_mutex: a std::string is not safe to read while another task assigns it. Never log while
+// holding the mutex (the log may take its own locks).
 static std::string sharedMemoryInUseFor = "";
+static std::string sharedMemoryHolderDetail = "";
 static TaskHandle_t sharedMemoryOwnerTask = NULL;
+// The region is held for a setup page's alignment test (psram_claim_shared_region_for_setup_alignment()): an
+// "Aligning" claim kept across the whole step, inside which the step's own tmpImage claim (made by the same task) is
+// taken (sharedSetupTmpImageOut) and given back without giving back the hold
+static bool sharedSetupHold = false;
+static bool sharedSetupTmpImageOut = false;
 static std::mutex shared_in_use_mutex;
 
-// Claims the shared region for new_user if it is free, or if its current user is also_allowed_from (may be NULL / "")
-// and the claim was made by this task (the tensor arena and the model of one CTfLiteClass). Returns true if claimed;
-// otherwise false and *in_use_for (if not NULL) gets the current user.
-static bool shared_claim(const char *new_user, const char *also_allowed_from, std::string *in_use_for)
+// The current holder as reported to a caller whose claim failed: "<user>" or "<user> (<detail>)". Mutex held.
+static std::string shared_holder_locked(void)
+{
+    if (sharedMemoryHolderDetail.empty()) {
+        return sharedMemoryInUseFor;
+    }
+    return sharedMemoryInUseFor + " (" + sharedMemoryHolderDetail + ")";
+}
+
+// Claims the shared region for new_user (with detail, may be NULL) if it is free, or if its current user is
+// also_allowed_from (may be NULL / "") and the claim was made by this task (the tensor arena and the model of one
+// CTfLiteClass). Returns true if claimed; otherwise false and *in_use_for (if not NULL) gets the current holder
+// (shared_holder_locked()).
+static bool shared_claim(const char *new_user, const char *also_allowed_from, std::string *in_use_for,
+                         const char *detail = NULL)
 {
     const TaskHandle_t me = xTaskGetCurrentTaskHandle();
     std::lock_guard<std::mutex> lock(shared_in_use_mutex);
@@ -37,27 +56,30 @@ static bool shared_claim(const char *new_user, const char *also_allowed_from, st
         ((also_allowed_from != NULL) && (also_allowed_from[0] != '\0') && (sharedMemoryInUseFor == also_allowed_from) &&
          (sharedMemoryOwnerTask == me))) {
         sharedMemoryInUseFor = new_user;
+        sharedMemoryHolderDetail = (detail != NULL) ? detail : "";
         sharedMemoryOwnerTask = me;
         return true;
     }
     if (in_use_for != NULL) {
-        *in_use_for = sharedMemoryInUseFor;
+        *in_use_for = shared_holder_locked();
     }
     return false;
 }
 
-// Gives the region back if it is claimed for user (or also_user, may be NULL); anything else (free, or someone else's
-// claim) is left as it is: false, and *in_use_for gets the current user ("" = free)
+// Gives the region back if it is claimed for user (or also_user, may be NULL) and not held for a setup page's
+// alignment test (that hold is given back only by psram_release_shared_region_for_setup_alignment()); anything else
+// (free, or someone else's claim) is left as it is: false, and *in_use_for gets the current holder ("" = free)
 static bool shared_release(const char *user, const char *also_user, std::string *in_use_for)
 {
     std::lock_guard<std::mutex> lock(shared_in_use_mutex);
-    if ((!sharedMemoryInUseFor.empty()) &&
+    if ((!sharedMemoryInUseFor.empty()) && !sharedSetupHold &&
         ((sharedMemoryInUseFor == user) || ((also_user != NULL) && (sharedMemoryInUseFor == also_user)))) {
         sharedMemoryInUseFor.clear();
+        sharedMemoryHolderDetail.clear();
         sharedMemoryOwnerTask = NULL;
         return true;
     }
-    *in_use_for = sharedMemoryInUseFor;
+    *in_use_for = shared_holder_locked();
     return false;
 }
 
@@ -94,11 +116,39 @@ size_t psram_shared_region_size(void) {
 }
 
 
+static const uint64_t PSRAM_TAKE_IMAGE_SLACK_BYTES = 256;
+
+uint64_t psram_take_image_region_bytes(int width, int height) {
+    if ((width <= 0) || (height <= 0)) {
+        return 0;
+    }
+    const uint64_t w = (uint64_t)width;
+    const uint64_t h = (uint64_t)height;
+    // stb_image's baseline JPEG decode (stbi__process_frame_header(), stbi__load_jpeg_image()), all three buffers of
+    // 100000 bytes or more and so in the region, one after the other (a free there gives nothing back):
+    // - per component the coefficient plane, raw_data = w2 * h2 + 15 (stbi__malloc_mad2(w2, h2, 15), aligned to 16),
+    //   w2 / h2 = the MCU count x the component's sampling factor x 8. With sampling factors of 1 or 2 (every camera
+    //   JPEG: 4:4:4, 4:2:2, 4:2:0) no plane is larger than ceil16(w) x ceil16(h): bounded by three such planes
+    //   (4:4:4 has three planes of ceil8(w) x ceil8(h), the subsampled ones less);
+    // - the output, w * h * 3 + 1 (RGB, STBI_rgb; stbi__malloc_mad3(3, w, h, 1)).
+    // Plus a small slack (PSRAM_TAKE_IMAGE_SLACK_BYTES) for another stb version's alignment or padding.
+    // The stbi__jpeg struct and the per-component line buffers (w + 3 bytes) are below 100000 bytes (the PSRAM heap)
+    // for any width the cameras give. Baseline JPEGs (the cameras'); a progressive one (only possible as a demo image
+    // from the card) needs a coefficient buffer of w2 * h2 * 2 per component more and may not fit.
+    const uint64_t w16 = (w + 15) / 16 * 16;
+    const uint64_t h16 = (h + 15) / 16 * 16;
+    const uint64_t decode = 3 * (w16 * h16 + 15) + (w * h * 3 + 1) + PSRAM_TAKE_IMAGE_SLACK_BYTES;
+    // Then the alignment's tmpImage (w * h * 3) at the start of the region: less than the decode
+    const uint64_t tmpImage = w * h * 3;
+    return (decode > tmpImage) ? decode : tmpImage;
+}
+
+
 
 /*******************************************************************
  * Memory used in Take Image (STBI)
  *******************************************************************/
-bool psram_init_shared_memory_for_take_image_step(std::string *in_use_for) {
+bool psram_init_shared_memory_for_take_image_step(std::string *in_use_for, const char *holder_detail) {
     std::string user;
     if (shared_region == NULL) { // not reserved at boot: nothing to claim
         if (in_use_for != NULL) {
@@ -109,7 +159,7 @@ bool psram_init_shared_memory_for_take_image_step(std::string *in_use_for) {
         }
         return false;
     }
-    if (!shared_claim("TakeImage", NULL, &user)) {
+    if (!shared_claim("TakeImage", NULL, &user, holder_detail)) {
         if (in_use_for != NULL) {
             *in_use_for = user; // the caller reports it (e.g. rate-limited)
         }
@@ -143,7 +193,7 @@ void *psram_reserve_shared_stbi_memory(size_t size) {
     /* Only large buffers should be placed in the shared PSRAM 
      * If we also place all smaller STBI buffers here, we get artefacts for some reasons. */
     if (size >= 100000) {
-        // Only while this task holds the "TakeImage" claim (the picture of a round, test_take, cutref): the region is
+        // Only while this task holds the "TakeImage" claim (the picture of a round, a /editflow cutref): the region is
         // then free for STBI. Any other time (the alignment's marker templates while "Aligning" holds the region for
         // the tmpImage, an image loaded with the region free or claimed by another task) the heap below is used: the
         // region would otherwise be handed out on top of its current user (e.g. over the tmpImage at its start).
@@ -241,7 +291,18 @@ void *psram_reserve_shared_tmp_image_memory(size_t size) {
     tooLargeLogged.store(false);
 
     std::string user;
-    if (!shared_claim("Aligning", NULL, &user)) {
+    bool inSetupHold = false;
+    {
+        // Inside a setup page's alignment test (this task holds the region for it): the step's tmpImage is the
+        // hold's one user (one at a time)
+        const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+        std::lock_guard<std::mutex> lock(shared_in_use_mutex);
+        if (sharedSetupHold && (sharedMemoryOwnerTask == me) && !sharedSetupTmpImageOut) {
+            sharedSetupTmpImageOut = true;
+            inSetupHold = true;
+        }
+    }
+    if (!inSetupHold && !shared_claim("Aligning", NULL, &user)) {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Shared memory in PSRAM already in use for " + user + "!");
         return NULL;
     }
@@ -252,6 +313,15 @@ void *psram_reserve_shared_tmp_image_memory(size_t size) {
 
 
 void psram_free_shared_temp_image_memory(void) {
+    {
+        // The tmpImage of a setup page's alignment test: given back to the hold, which stays
+        const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+        std::lock_guard<std::mutex> lock(shared_in_use_mutex);
+        if (sharedSetupHold && (sharedMemoryOwnerTask == me) && sharedSetupTmpImageOut) {
+            sharedSetupTmpImageOut = false;
+            return;
+        }
+    }
     std::string user;
     if (!shared_release("Aligning", NULL, &user)) {
         log_release_refused("Aligning (tmpImage)", user);
@@ -262,12 +332,74 @@ void psram_free_shared_temp_image_memory(void) {
 
 
 
+bool psram_claim_shared_region_for_setup_alignment(std::string *in_use_for) {
+    if (shared_region == NULL) { // not reserved at boot: nothing to claim (the caller reports it)
+        in_use_for->clear();
+        return false;
+    }
+    std::string user;
+    // Reported to others as PSRAM_SETUP_ALIGNMENT_HOLDER (psram.h)
+    if (!shared_claim("Aligning", NULL, &user, "test_align")) {
+        *in_use_for = user;
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(shared_in_use_mutex);
+        sharedSetupHold = true; // made under the claim: no other task can release it in between (not its claim)
+        sharedSetupTmpImageOut = false;
+    }
+    LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Shared memory in PSRAM held for a setup page's alignment test");
+    return true;
+}
+
+
+void psram_release_shared_region_for_setup_alignment(void) {
+    bool released = false;
+    std::string user;
+    {
+        const TaskHandle_t me = xTaskGetCurrentTaskHandle();
+        std::lock_guard<std::mutex> lock(shared_in_use_mutex);
+        if (sharedSetupHold && (sharedMemoryOwnerTask == me)) {
+            // A tmpImage still out (not deleted by the step) would be left without its claim: the region is only
+            // reused after this release by a new claim, which never hands out the tmpImage's buffer (the step's
+            // ClassFlowAlignment::doFlow() deletes its tmpImage before it returns)
+            sharedSetupHold = false;
+            sharedSetupTmpImageOut = false;
+            sharedMemoryInUseFor.clear();
+            sharedMemoryHolderDetail.clear();
+            sharedMemoryOwnerTask = NULL;
+            released = true;
+        }
+        else {
+            user = shared_holder_locked();
+        }
+    }
+    if (!released) {
+        log_release_refused("Aligning (test_align)", user);
+    }
+}
+
+
 /*******************************************************************
  * Memory used in Digitization Steps
  * During this step we only use the shared part of the PSRAM for the
  * Tensor Arena and one of the Models.
  * The shared memory is large enough for the largest model and the
  * Tensor Arena. Therefore we do not need to monitor the usage.
+ *
+ * The "also allowed" rule (shared_claim()'s also_allowed_from): the
+ * arena (the region's first TENSOR_ARENA_SIZE bytes) and the model
+ * (the MAX_MODEL_SIZE bytes after it) do not overlap and are used
+ * together by one CTfLiteClass, which claims each once (the arena in
+ * its constructor, then the model in ReadFileToModel()). So the
+ * second of the two may be claimed while the first is held, but only
+ * by the task that holds it; the claim's name then becomes the second
+ * one (no count), and the one free gives both back. Not for anything
+ * else: a "Digitization_*" claim taken over this way by another part
+ * of the same task would hand out the same addresses twice. Two
+ * CTfLiteClass objects are never alive at once (ClassFlowCNNGeneral
+ * deletes each before the next step), and each object's claims are
+ * made once (CTfLiteClass::sharedTensorClaimed / sharedModelClaimed).
  *******************************************************************/
 void *psram_get_shared_tensor_arena_memory(void) {
     if (shared_region == NULL) {

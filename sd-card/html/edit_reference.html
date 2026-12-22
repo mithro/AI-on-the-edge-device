@@ -577,7 +577,7 @@
 					
                     if (durchlaufe > 10) {
 						document.getElementById("overlay").style.display = "none";
-                        firework.launch('Image capture aborted, timeout!', 'danger', 5000);
+                        firework.launch('Image capture aborted: the device stayed busy with a reading round, please try again!', 'danger', 10000);
                         return;
                     }					
 
@@ -585,8 +585,18 @@
                         xhttp.open("GET", url, false);
                         xhttp.send();
                     } catch (error){}				
-            
-                    if (xhttp.responseText != "DeviceIsBusy") {
+
+                    // Busy (a reading round runs): "Device Busy" (older firmware: "DeviceIsBusy"), waited for below
+                    var busy = (xhttp.responseText == "Device Busy") || (xhttp.responseText == "DeviceIsBusy");
+
+                    if (!busy && (xhttp.status != 200)) {
+                        // An error (e.g. 500 "Camera busy (capture or stream running), try again"): no image to load
+                        document.getElementById("overlay").style.display = "none";
+                        firework.launch('Image capture failed: ' + (xhttp.responseText ? xhttp.responseText : 'no answer from the device'), 'danger', 10000);
+                        return;
+                    }
+
+                    if (!busy) {
                         var _url = domainname + "/img_tmp/raw.jpg" + "?session=" + Math.floor((Math.random() * 1000000) + 1);						
                         loadCanvas(_url, true);
                         isActReference = false;
@@ -607,7 +617,7 @@
                         }
                         catch (error){}
 
-                        document.getElementById("overlaytext").innerHTML = "Device is busy, please wait.<br><br>Current step: " + _xhttp.responseText;
+                        document.getElementById("overlaytext").innerHTML = "Device is busy with a reading round, please wait (the image is taken when it ends).<br><br>Current step: " + _xhttp.responseText;
                         console.log("Device is busy, waiting 5s then checking again...");
                         await sleep(2000);
                     }

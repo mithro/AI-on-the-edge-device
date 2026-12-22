@@ -83,16 +83,7 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
     captureSkipped = (result != ESP_OK);
     if (captureSkipped)
     {
-        // rawImage is the alignment's ImageBasis (served as /img_tmp/alg.jpg): after a skipped round it would still
-        // hold the last round's aligned (possibly flipped) image under the unflipped size set above, so it is blanked
-        // (stock blanked it before every capture). A round with a picture overwrites all of it (no blanking needed),
-        // so during a capture /img_tmp/alg.jpg still shows the previous round's image; black only after a skipped one.
-        // Only a buffer that holds the size (no buffer: nothing to blank)
-        if ((rawImage->rgb_image != NULL) &&
-            ((int64_t)rawImage->width * rawImage->height * rawImage->channels <= (int64_t)rawImage->getMemsize()))
-        {
-            rawImage->EmptyImage();
-        }
+        blankRawImage();
     }
 
     time(&TimeImageTaken);
@@ -101,6 +92,26 @@ void ClassFlowTakeImage::takePictureWithFlash(int flash_duration)
     // SaveAllFiles no longer writes raw.jpg to the card: every round here is an automatic one
     // (single steps from the setup pages do not run this step), and /img_tmp/raw.jpg is served
     // from the camera, not from a file (STORAGE_DESIGN.md "img_tmp").
+}
+
+void ClassFlowTakeImage::blankRawImage(void)
+{
+    // rawImage is the alignment's ImageBasis (served as /img_tmp/alg.jpg): after a skipped round it would still hold
+    // the last round's aligned (possibly flipped) image, so it is blanked at the size its buffer was allocated with
+    // (stock blanked it before every capture). A round with a picture overwrites all of it (no blanking needed), so
+    // during a capture /img_tmp/alg.jpg still shows the previous round's image; black only after a skipped one. Only
+    // a buffer that holds the size (no buffer: nothing to blank)
+    if (rawImage == NULL)
+    {
+        return;
+    }
+    rawImage->width = rawImageWidth;
+    rawImage->height = rawImageHeight;
+    if ((rawImage->rgb_image != NULL) &&
+        ((int64_t)rawImage->width * rawImage->height * rawImage->channels <= (int64_t)rawImage->getMemsize()))
+    {
+        rawImage->EmptyImage();
+    }
 }
 
 void ClassFlowTakeImage::SetInitialParameter(void)
@@ -630,11 +641,22 @@ string ClassFlowTakeImage::getHTMLSingleStep(string host)
 
 // A round skipped before its capture for want of the shared PSRAM region (skipRoundWithoutCapture()): logged at the
 // start of a streak of such rounds (or when the reason changes) and then at most once per hour while it lasts (each
-// such round is also counted by ClassFlowControll::doFlow(), whose status says "no camera image"); the rounds in
-// between are counted in the next line
+// such round is also counted by ClassFlowControll::doFlow(), whose status names the reason); the rounds in between
+// are counted in the next line
 static const int64_t SHARED_REGION_SKIP_LOG_INTERVAL_US = 60LL * 60 * 1000 * 1000;
+// The region in use for this many rounds in a row: one ERROR naming the holder (the first skip is a WARN: a /editflow
+// cutref or setup page test overlapping a round is normal; a claim that is never given back is not)
+static const int SHARED_IN_USE_ERROR_ROUNDS = 3;
+// ... and for this long (from the first of those rounds): ERROR and a reboot (doReboot(), after the round's status),
+// the only way to get a claim back that is never given back (e.g. a step that failed between its claim and its
+// release). A planned reboot (MarkPlannedReboot() in task_reboot): not a camera wake failure, so the camera's wake
+// reboot guard (count, fallback) does not count it (CheckWakeRebootGuard(): in fallback or probation it boots into
+// probation, otherwise normally). The other reasons (region not reserved at boot, picture too large) are lasting
+// states that a reboot does not change: no reboot for them.
+static const int64_t SHARED_IN_USE_REBOOT_US = 60LL * 60 * 1000 * 1000;
 
-void ClassFlowTakeImage::skipRoundWithoutCapture(esp_log_level_t level, const std::string &why)
+void ClassFlowTakeImage::skipRoundWithoutCapture(esp_log_level_t level, const std::string &why,
+                                                 const std::string &status, bool blank)
 {
     const int64_t now_us = esp_timer_get_time();
     if ((sharedSkipLastLogUs == 0) || (why != sharedSkipLastWhy) ||
@@ -643,7 +665,16 @@ void ClassFlowTakeImage::skipRoundWithoutCapture(esp_log_level_t level, const st
         std::string msg = "Round skipped before the capture: " + why;
         if (sharedSkipSuppressed > 0)
         {
-            msg += " (" + std::to_string(sharedSkipSuppressed) + " more rounds skipped so since the last such message)";
+            if (why != sharedSkipLastWhy)
+            {
+                // The rounds counted since the last line were skipped for the previous reason: named with the count
+                msg += " (before it, " + std::to_string(sharedSkipSuppressed) + " more rounds skipped since the last "
+                       "such message: " + sharedSkipLastWhy + ")";
+            }
+            else
+            {
+                msg += " (" + std::to_string(sharedSkipSuppressed) + " more rounds skipped since the last such message)";
+            }
         }
         msg += "; logged at most once per hour while it lasts";
         LogFile.WriteToFile(level, TAG, msg);
@@ -655,13 +686,30 @@ void ClassFlowTakeImage::skipRoundWithoutCapture(esp_log_level_t level, const st
     {
         sharedSkipSuppressed++;
     }
+    if (blank)
+    {
+        blankRawImage(); // as after a capture without a picture (takePictureWithFlash())
+    }
+    skippedStatus = status;
     captureSkipped = true;
-    Camera.FlowCaptureFailed(); // not a round with an image (FlowRoundDone())
+    Camera.FlowCaptureFailed(); // not a round with an image (FlowRoundDone()); flow task only, as doFlow()
 }
 
-// wird bei jeder Auswertrunde aufgerufen
+void ClassFlowTakeImage::endSharedInUseStreak(void)
+{
+    sharedInUseRounds = 0;
+    sharedInUseSinceUs = 0;
+    sharedInUseErrorLogged = false;
+}
+
+// wird bei jeder Auswertrunde aufgerufen. Flow task only (ClassFlowControll::doFlow()): the setup pages' single step
+// "[TakeImage]" (test_take) does not run it (ClassFlowControll::doSingleStep()), so the members it writes (the skip
+// state, captureSkipped, Camera.FlowCaptureFailed()) are never touched from an httpd handler
 bool ClassFlowTakeImage::doFlow(string zwtime)
 {
+    skippedStatus.clear();
+    sharedInUseRebootDue = false;
+
     // The picture is decoded into the shared PSRAM region, claimed for this step. Without the claim (in use, e.g. by a
     // /editflow cutref, or not reserved at boot) the round is skipped (no capture): decoding into the PSRAM heap
     // instead would need about as much again, and a failed decode reboots (CaptureToBasisImage())
@@ -670,28 +718,63 @@ bool ClassFlowTakeImage::doFlow(string zwtime)
     {
         if (sharedUser.empty())
         {
-            skipRoundWithoutCapture(ESP_LOG_ERROR, "the shared PSRAM region was not reserved at boot");
+            endSharedInUseStreak();
+            skipRoundWithoutCapture(ESP_LOG_ERROR, "the shared PSRAM region was not reserved at boot",
+                                    FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX "shared PSRAM not reserved)", true);
+            return true; // CaptureSkipped(): ClassFlowControll::doFlow() ends the round
         }
-        else
-        {
-            skipRoundWithoutCapture(ESP_LOG_WARN, "the shared PSRAM region is in use for '" + sharedUser + "'");
-        }
-        return true; // CaptureSkipped(): ClassFlowControll::doFlow() ends the round
-    }
 
-    // The alignment's working copy of this picture (tmpImage) goes into the shared region too: a picture larger than
-    // the region (an ImageSize above what it holds) could not be aligned, so the round is skipped here, before the
-    // capture, rather than failing in the alignment (a failed step is repeated and reboots after 5 tries)
-    const uint64_t tmpImageBytes = (uint64_t)rawImageWidth * (uint64_t)rawImageHeight * 3;
-    if (tmpImageBytes > (uint64_t)psram_shared_region_size())
+        // In use (sharedUser names the holder, e.g. "TakeImage (cutref)" or "Aligning (test_align)": internal names,
+        // no paths). A setup page's alignment test works on rawImage itself (its ImageBasis) while it holds the
+        // region: rawImage is left alone then (blanking it under the test would spoil the test's result); any other
+        // holder does not use rawImage (a test or cutref only runs while the flow is idle, so none starts during this
+        // round either)
+        const int64_t now_us = esp_timer_get_time();
+        if (sharedInUseRounds++ == 0)
+        {
+            sharedInUseSinceUs = (now_us != 0) ? now_us : 1;
+        }
+        if ((sharedInUseRounds > SHARED_IN_USE_ERROR_ROUNDS) && !sharedInUseErrorLogged)
+        {
+            sharedInUseErrorLogged = true;
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "No camera image for " + std::to_string(sharedInUseRounds) +
+                                                        " rounds in a row: the shared PSRAM region is in use for '" +
+                                                        sharedUser + "' (a claim not given back?); the device "
+                                                        "reboots if it lasts one hour (logged once per streak)");
+        }
+        skipRoundWithoutCapture(ESP_LOG_WARN, "the shared PSRAM region is in use for '" + sharedUser + "'",
+                                FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX "shared PSRAM in use for " + sharedUser + ")",
+                                sharedUser != PSRAM_SETUP_ALIGNMENT_HOLDER);
+        if ((now_us - sharedInUseSinceUs) >= SHARED_IN_USE_REBOOT_US)
+        {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "The shared PSRAM region has been in use for '" + sharedUser +
+                                                        "' for one hour (" + std::to_string(sharedInUseRounds) +
+                                                        " rounds in a row without a camera image): reboot");
+            sharedInUseRebootDue = true; // ClassFlowControll::doFlow() reboots after this round's status
+        }
+        return true;
+    }
+    endSharedInUseStreak();
+
+    // The region holds this round's picture twice, one after the other: its JPEG decode by stb (under this claim:
+    // coefficient planes and the RGB output, about w * h * 6 bytes) and then the alignment's working copy (tmpImage,
+    // w * h * 3). A picture whose decode does not fit (an ImageSize of SVGA and up; VGA needs 1843502 of the region's
+    // 2182348 bytes) is skipped here, before the capture: its decode would fail, and a failed decode reboots
+    // (CaptureToBasisImage(); a reboot loop, the size is the same after it). The size checked is the one rawImage
+    // was allocated with: a picture of another size (the camera's size changed without a reboot) is refused after
+    // its decode anyway (CaptureToBasisImage()), and if that decode does not fit, the reboot takes the new size
+    const uint64_t needBytes = psram_take_image_region_bytes(rawImageWidth, rawImageHeight);
+    const size_t regionBytes = psram_shared_region_size();
+    if (needBytes > (uint64_t)regionBytes)
     {
+        blankRawImage(); // under the claim: no setup page test can hold rawImage meanwhile
         psram_deinit_shared_memory_for_take_image_step();
         skipRoundWithoutCapture(ESP_LOG_ERROR, "the picture (" + std::to_string(rawImageWidth) + "x" +
-                                                   std::to_string(rawImageHeight) + ", " +
-                                                   std::to_string(tmpImageBytes) + " bytes as RGB) does not fit "
-                                                   "the shared PSRAM region (" +
-                                                   std::to_string(psram_shared_region_size()) +
-                                                   " bytes) for its alignment; choose a smaller ImageSize");
+                                                   std::to_string(rawImageHeight) + ") needs " +
+                                                   std::to_string(needBytes) + " bytes of the shared PSRAM region "
+                                                   "for its decode, which holds " + std::to_string(regionBytes) +
+                                                   " bytes; choose a smaller ImageSize (VGA and below fit)",
+                                FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX "picture too large for the shared PSRAM)", false);
         return true;
     }
     sharedSkipLastLogUs = 0; // the region is usable again: a new streak is logged at once

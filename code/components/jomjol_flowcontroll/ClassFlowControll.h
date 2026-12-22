@@ -25,7 +25,9 @@
 #include "ClassFlowCNNGeneral.h"
 
 // aktstatus (and MQTT .../status) after a round whose capture gave no picture (rest of the round skipped), in place
-// of "Flow finished": the round ended as well (isFlowIdle()), but nothing was read or published
+// of "Flow finished": the round ended as well (isFlowIdle()), but nothing was read or published. The TakeImage step
+// may give a reason instead (FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX, ClassFlowTakeImage.h), e.g. "No camera image (shared
+// PSRAM in use for TakeImage (cutref))"
 #define FLOW_STATUS_FINISHED "Flow finished"
 #define FLOW_STATUS_NO_CAMERA_IMAGE "No camera image (round skipped)"
 
@@ -57,7 +59,7 @@ protected:
 	int skippedRoundsInRow = 0;	// rounds in a row without a camera image (doFlow(): one line at the start and end of a streak)
 	std::atomic<bool> roundWithImageDone{false};	// a round with a camera image has ended since boot (/value?full)
 	#ifdef ENABLE_MQTT
-	void publishNoCameraImageError(void);	// skipped round: "No camera image" on the MQTT error topics
+	void publishNoCameraImageError(const std::string &text);	// skipped round: its status on the MQTT error topics
 	#endif //ENABLE_MQTT
 
 public:
@@ -95,8 +97,8 @@ public:
 	std::string getActStatusWithTime() const;
 	std::string getActStatus() const;
 	void setActStatus(std::string _aktstatus);
-	// true between rounds: the last round ended ("Flow finished", or FLOW_STATUS_NO_CAMERA_IMAGE when its capture
-	// gave no picture and the rest of the round was skipped)
+	// true between rounds: the last round ended ("Flow finished", or FLOW_STATUS_NO_CAMERA_IMAGE / a reason starting
+	// with FLOW_STATUS_NO_CAMERA_IMAGE_PREFIX when its capture gave no picture and the rest of the round was skipped)
 	bool isFlowIdle(void) const;
 	// The same test on a status copy (getActStatus()), so one copy answers both
 	static bool isIdleStatus(const std::string &status);

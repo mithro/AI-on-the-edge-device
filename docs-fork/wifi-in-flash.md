@@ -655,24 +655,37 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
     each a file in /img/tmp/ only (never into /config/: the page copies the
     markers there afterwards with the copy task, which replaces them safely).
   - Each task answers exactly once and returns (copy and cutref no longer fall
-    through to the "DeviceIsBusy" answer of the flow steps); an unknown or
-    missing task= answers 400 instead of no answer.
-  - Refused copy / cutref requests (and cutref while a round runs or while
-    the shared PSRAM is in use) log one WARN per minute per kind at most (four
-    kinds: refused copy, refused cutref, cutref while busy, cutref while the
-    shared PSRAM is in use), and a copy that does not fit the settings
+    through to the busy answer of the flow steps); an unknown or missing task=
+    answers 400 instead of no answer. The busy answer is now "Device Busy" for
+    every task (it was "DeviceIsBusy" for test_take / test_align / cam_settings;
+    edit_reference.html's preview accepts both, shows that the device is busy
+    with a reading round while it retries, and shows an error answer, e.g. 500
+    "Camera busy ...", as a failure instead of loading it as the image).
+  - Refused copy / cutref requests (and cutref, test_take or test_align while
+    a round runs or while the shared PSRAM is in use) log one WARN per minute
+    per kind at most (five kinds: refused copy, refused cutref, and cutref,
+    test_take, test_align each while busy or while the shared PSRAM is in
+    use), and a copy that does not fit the settings
     partition (507) and a failed cutref (500) one ERROR per minute per kind at
     most, in the log file on the card, without the requested paths (those go
     to the serial console only, ESP_LOGI, never the card log), so repeated
     requests cannot wear the card; the lines in between are counted in the
     next line of that kind.
-  - cutref answers "Device Busy" (200) while a round runs, and also when the
-    shared PSRAM region is in use by another step (e.g. a test_take or another
-    cutref still running; logged as "shared PSRAM in use for <step>"). The
+  - cutref, test_take and test_align run only while no round runs (setup mode,
+    or the flow idle between rounds) and answer "Device Busy" (200) otherwise,
+    and also when the shared PSRAM region is in use by another step (e.g.
+    another cutref still running; logged as "shared PSRAM in use for <step>").
+    Each checks idle -> claims the region -> checks idle again (a round that
+    started in between: the claim is given back unused), so a round that starts
+    during one of them finds the region in use and skips its capture (below).
+    cutref and test_take claim it as "TakeImage" with their task as the holder's
+    detail ("TakeImage (cutref)", "TakeImage (test_take)": test_take only while
+    the preview settings go to the camera; its preview decodes nothing, so it
+    also works without the region), test_align holds it as "Aligning
+    (test_align)" for the whole alignment step, which runs in the web server's
+    task on the flow's images (its own tmpImage is taken inside that hold). The
     region is reserved at boot, so this is never a lack of memory (not reserved:
-    500 "Out of memory"). cutref claims the region first and then checks the
-    flow (busy: the claim is given back unused), so a round that starts during
-    a cutref finds the region in use and skips its capture (below). Every step
+    500 "Out of memory" for cutref and test_align). Every step
     is checked: cutting the marker out of in= (corner inside the image),
     loading the "_org.jpg" and writing out= (every write and the close; a
     partial file is removed); a failure answers 500 "CutImage failed: ..."
@@ -686,12 +699,34 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
     whether their claim succeeded, and each release gives back only its own
     step's claim (any other is left as it is, with an ERROR). A round whose
     TakeImage step cannot claim the region (in use, or not reserved at boot)
-    or whose picture would not fit it as the alignment's tmpImage (an ImageSize
-    whose RGB size is above the region's 2182348 bytes, e.g. XGA 1024x768 and
-    up) is skipped before the capture like a round without a camera image
-    (status "No camera image"), with one line at the start of such a streak and at most one per hour while it lasts, instead of
-    decoding into the heap (a failed decode reboots) or writing the tmpImage
-    past the region's end. STBI gets region memory (buffers of 100000 bytes or
+    or whose picture would not fit it is skipped before the capture like a
+    round without a camera image, instead of decoding into the heap (a failed
+    decode reboots) or failing in the alignment (a failed step is repeated and
+    reboots after 5 tries). The region holds the picture's JPEG decode by stb
+    (three coefficient planes of up to ceil16(w) x ceil16(h) bytes each, the
+    worst case for the cameras' sampling factors (4:4:4), plus the RGB output
+    w x h x 3 + 1, plus 256 bytes of slack: about w x h x 6, psram_take_image_region_bytes(); baseline JPEGs, as the cameras give) and after it
+    the alignment's tmpImage (w x h x 3). VGA 640x480 needs 1843502 of the
+    region's 2182348 bytes; SVGA 800x600 (2899502) and up do not fit: such an
+    ImageSize skips every round with an ERROR naming the size and the region
+    (no reboot loop; choose VGA or smaller). The status of such a round names
+    the reason: "No camera image (shared PSRAM in use for <holder>)", e.g.
+    "TakeImage (cutref)", "No camera image (shared PSRAM not reserved)" or "No
+    camera image (picture too large for the shared PSRAM)" (also on MQTT
+    .../status and the error topics; all count as "round ended" like "No camera
+    image (round skipped)"). One line at the start of such a streak (in use: a
+    WARN, as a cutref or setup test overlapping a round is normal; the others an
+    ERROR) and when the reason changes (with the count of rounds skipped for the
+    previous one), then at most one per hour while it lasts. After more than 3
+    rounds in a row with the region in use, one ERROR naming the holder; after
+    one hour of such rounds an ERROR and a reboot (doReboot(), a planned reboot:
+    the camera wake reboot guard does not count it), the only way to get back a
+    claim that is never given back. A skipped round blanks the raw image (the
+    alignment's ImageBasis, /img_tmp/alg.jpg) as a round without a picture
+    does, except while test_align holds the region (it works on that image).
+    Without a TakeImage step (the alignment's image from a file, a test setup)
+    the alignment checks the same for its tmpImage and ends the round without an
+    image instead of failing the step. STBI gets region memory (buffers of 100000 bytes or
     more) only while the calling task holds the "TakeImage" claim; any other
     large decode (e.g. a marker template while the alignment holds the region
     for the tmpImage at its start) comes from the PSRAM heap. Host tests of the

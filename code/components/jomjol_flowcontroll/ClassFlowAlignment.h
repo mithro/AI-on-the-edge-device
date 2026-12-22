@@ -25,6 +25,11 @@ protected:
     CAlignAndCutImage *AlignAndCutImage;
     std::string FileStoreRefAlignment;
     float SAD_criteria;
+    // ImageBasis was loaded from a file in the constructor (no TakeImage step: a test setup) and is this object's
+    bool imageBasisFromFile = false;
+    // This round's doFlow() skipped the step (see RoundSkipped()); a too large file image logged once
+    bool roundSkipped = false;
+    bool fileImageTooLargeLogged = false;
 
     void SetInitialParameter(void);
     bool LoadReferenceAlignmentValues(void);
@@ -44,6 +49,11 @@ public:
 
     bool ReadParameter(FILE *pfile, string &aktparamgraph);
     bool doFlow(string time);
+    // true: this round's doFlow() did nothing because the image from a file (no TakeImage step) does not fit the shared
+    // PSRAM region as the tmpImage; ClassFlowControll::doFlow() ends the round as one without an image (not a failed
+    // step: no repeat, no reboot after 5). A round with the TakeImage step checks the size before its capture
+    // (ClassFlowTakeImage::doFlow()). Flow task only
+    bool RoundSkipped(void) const { return roundSkipped; }
     string getHTMLSingleStep(string host);
     string name() { return "ClassFlowAlignment"; };
 };

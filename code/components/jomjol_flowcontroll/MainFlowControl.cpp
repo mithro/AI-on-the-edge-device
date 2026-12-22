@@ -150,6 +150,92 @@ static void log_editflow_refusal(int64_t &last_warn_us, int &suppressed, const c
     log_editflow_limited(ESP_LOG_WARN, last_warn_us, suppressed, what, detail);
 }
 
+// /editflow tasks that use the shared PSRAM region or the flow's images (cutref, test_take, test_align): run only
+// while no round runs (setup mode, or the flow idle between rounds), checked as idle -> claim -> idle again. A round
+// that starts after the claim finds the region in use and skips its capture (ClassFlowTakeImage::doFlow(), status
+// "No camera image (shared PSRAM in use for <holder>)"); one that started before it is seen by the second check (and
+// the first check keeps a request during a round from claiming the region at all).
+enum editflow_claim_t
+{
+    EDITFLOW_CLAIMED,         // claimed and idle: give it back with editflow_release_shared()
+    EDITFLOW_IDLE_NO_REGION,  // idle, but the region was not reserved at boot (only with region_optional): no claim
+    EDITFLOW_ANSWERED         // busy (or out of memory): answered, nothing claimed
+};
+
+static bool editflow_flow_idle(void)
+{
+    return flowctrl.SetupModeActive || flowctrl.isFlowIdle();
+}
+
+static void editflow_release_shared(const char *task)
+{
+    if (strcmp(task, "test_align") == 0) {
+        psram_release_shared_region_for_setup_alignment();
+    }
+    else {
+        psram_deinit_shared_memory_for_take_image_step();
+    }
+}
+
+// The setup pages wait and retry on "Device Busy" (edit_reference.html test_take, edit_alignment.html cutref). The
+// caller has set the Access-Control-Allow-Origin header (once: a second one would be a second value)
+static void editflow_send_busy(httpd_req_t *req)
+{
+    httpd_resp_send(req, "Device Busy", HTTPD_RESP_USE_STRLEN);
+}
+
+// task: "cutref", "test_take" (a "TakeImage" claim, named after the task) or "test_align" (the alignment test's hold,
+// psram_claim_shared_region_for_setup_alignment()). region_optional: the task can run without the region (test_take
+// decodes nothing; the claim only keeps a round from capturing while the preview settings go to the camera).
+// last_warn_us / suppressed: the caller's refusal rate limit (log_editflow_refusal()). The caller sets the
+// Access-Control-Allow-Origin header first (every answer here and its own)
+static editflow_claim_t editflow_claim_shared_when_idle(httpd_req_t *req, const char *task, bool region_optional,
+                                                        int64_t &last_warn_us, int &suppressed)
+{
+    const std::string busy_what = std::string("editflow ") + task + " not possible while the device is busy with a round";
+    if (!editflow_flow_idle()) {
+        log_editflow_refusal(last_warn_us, suppressed, busy_what.c_str(),
+                             "current state: '" + flowctrl.getActStatus() + "'");
+        editflow_send_busy(req);
+        return EDITFLOW_ANSWERED;
+    }
+
+    std::string shared_user;
+    const bool claimed = (strcmp(task, "test_align") == 0)
+                             ? psram_claim_shared_region_for_setup_alignment(&shared_user)
+                             : psram_init_shared_memory_for_take_image_step(&shared_user, task);
+    if (!claimed) {
+        if (shared_user.empty()) {
+            if (region_optional) {
+                return EDITFLOW_IDLE_NO_REGION;
+            }
+            const std::string what = std::string("editflow ") + task + " not possible: the shared PSRAM region was "
+                                     "not reserved at boot";
+            log_editflow_refusal(last_warn_us, suppressed, what.c_str(), "state: '" + flowctrl.getActStatus() + "'");
+            httpd_resp_set_status(req, "500 Internal Server Error");
+            httpd_resp_set_type(req, "text/plain");
+            httpd_resp_send(req, "Out of memory", HTTPD_RESP_USE_STRLEN);
+            return EDITFLOW_ANSWERED;
+        }
+        // In use by another step (a round, another /editflow task still running). shared_user is an internal step
+        // name (no path from the request), so it may go to the card log
+        const std::string what = std::string("editflow ") + task + " not possible: shared PSRAM in use for '" +
+                                 shared_user + "'";
+        log_editflow_refusal(last_warn_us, suppressed, what.c_str(), "state: '" + flowctrl.getActStatus() + "'");
+        editflow_send_busy(req);
+        return EDITFLOW_ANSWERED;
+    }
+
+    if (!editflow_flow_idle()) { // a round started between the first check and the claim
+        editflow_release_shared(task); // given back unused
+        log_editflow_refusal(last_warn_us, suppressed, busy_what.c_str(),
+                             "current state: '" + flowctrl.getActStatus() + "'");
+        editflow_send_busy(req);
+        return EDITFLOW_ANSWERED;
+    }
+    return EDITFLOW_CLAIMED;
+}
+
 // Path below /sdcard named by a setup page for editflow copy / cutref. The work folder moved
 // from /img_tmp to /img/tmp (card partition 3, STORAGE_IMG_TMP_DIR); an old page's "/img_tmp/..."
 // is mapped there too. The folder is created when a file is written into it.
@@ -1309,48 +1395,19 @@ esp_err_t handler_editflow(httpd_req_t *req)
         out = editflow_sdcard_path(outchar, true); // makes /img/tmp if out is in it
 
         httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-        // The shared PSRAM region is claimed first, then the flow is checked: a round that starts after the claim
-        // finds the region in use and skips its capture (ClassFlowTakeImage::doFlow()), and one that is already
-        // running is seen below. (Checked the other way round, a round could start between the check and the claim.)
-        std::string shared_user;
-        if (!psram_init_shared_memory_for_take_image_step(&shared_user))
+        // Idle -> claim the shared PSRAM region -> idle again (editflow_claim_shared_when_idle()): a round that starts
+        // after the claim finds the region in use and skips its capture (ClassFlowTakeImage::doFlow()), and one that
+        // started before it is seen by the second check. Not reserved at boot: 500 "Out of memory" (the device is short
+        // of memory, in an error state then, no rounds run)
         {
-            // The shared PSRAM region is in use by another step (a round, a /editflow test_take or another cutref
-            // still running): busy. Not reserved at boot ("" user): the device is short of memory (it is in an error
-            // state then, no rounds run)
             static int64_t last_warn_us = 0;
             static int suppressed = 0;
-            // shared_user is an internal step name (no path from the request), so it may go to the card log
-            const std::string what = shared_user.empty()
-                                         ? std::string("Cutting the alignment marks not possible: the shared PSRAM "
-                                                       "region was not reserved at boot")
-                                         : "Cutting the alignment marks not possible: shared PSRAM in use for '" +
-                                               shared_user + "'";
-            log_editflow_refusal(last_warn_us, suppressed, what.c_str(), "state: '" + flowctrl.getActStatus() + "'");
-            if (shared_user.empty())
+            const editflow_claim_t claim = editflow_claim_shared_when_idle(req, "cutref", false, last_warn_us,
+                                                                           suppressed);
+            if (claim != EDITFLOW_CLAIMED)
             {
-                zw = "Out of memory";
-                httpd_resp_set_status(req, "500 Internal Server Error");
-                httpd_resp_set_type(req, "text/plain");
+                return ESP_OK; // answered ("Device Busy" or "Out of memory"): not on to the busy check below
             }
-            else
-            {
-                zw = "Device Busy";
-            }
-            httpd_resp_send(req, zw.c_str(), zw.length());
-            return ESP_OK;
-        }
-        if (!(flowctrl.SetupModeActive || flowctrl.isFlowIdle()))
-        {
-            psram_deinit_shared_memory_for_take_image_step(); // claimed above: given back unused
-            static int64_t last_warn_us = 0;
-            static int suppressed = 0;
-            log_editflow_refusal(last_warn_us, suppressed,
-                                 "Cutting the alignment marks not possible while the device is busy with a round",
-                                 "current state: '" + flowctrl.getActStatus() + "'");
-            zw = "Device Busy";
-            httpd_resp_send(req, zw.c_str(), zw.length());
-            return ESP_OK; // answered: not on to the busy check below (a second response)
         }
 
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Taking image for Alignment Mark Update...");
@@ -1851,10 +1908,34 @@ esp_err_t handler_editflow(httpd_req_t *req)
                 // the preview settings again while the preview is pending (Camera.SetPreviewPending()), so the
                 // preview shows them. The saved settings (CCstatus) come back at the next flow round, /capture or
                 // /stream (changedCameraSettings, as stock), which also ends the pending preview.
+                // Only while no round runs (idle -> claim -> idle again, editflow_claim_shared_when_idle()): the
+                // preview settings must not reach the camera between a round's settings check and its capture. The
+                // "TakeImage (test_take)" claim keeps a round that starts meanwhile from capturing (it skips its
+                // capture, status "No camera image (shared PSRAM in use for TakeImage (test_take))") until the
+                // settings are applied and marked as changed (the next round applies the saved ones again). The
+                // preview itself (/img_tmp/raw.jpg, CaptureToHTTP()) decodes nothing: no claim is needed for it, and
+                // without a region (not reserved at boot) the preview still works.
+                httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*"); // once, for every answer below
+                bool sharedClaimed = false;
+                {
+                    static int64_t last_warn_us = 0;
+                    static int suppressed = 0;
+                    const editflow_claim_t claim = editflow_claim_shared_when_idle(req, "test_take", true,
+                                                                                   last_warn_us, suppressed);
+                    if (claim == EDITFLOW_ANSWERED)
+                    {
+                        return ESP_OK; // "Device Busy"
+                    }
+                    sharedClaimed = (claim == EDITFLOW_CLAIMED);
+                }
                 {
                     CameraLockGuard camLockGuard; // no flow capture between the settings and the power-down
                     if (!camLockGuard.locked())
                     {
+                        if (sharedClaimed)
+                        {
+                            psram_deinit_shared_memory_for_take_image_step();
+                        }
                         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "handler_editflow: camera lock not free after " +
                                                                     std::to_string(CAMERA_LOCK_WAIT_MS) +
                                                                     " ms, preview skipped");
@@ -1873,10 +1954,14 @@ esp_err_t handler_editflow(httpd_req_t *req)
 
                 // Kameraeinstellungen wurden verädert
                 CFstatus.changedCameraSettings = true;
+                if (sharedClaimed)
+                {
+                    psram_deinit_shared_memory_for_take_image_step(); // settings applied and marked: rounds may run
+                }
 
                 ESP_LOGD(TAG, "test_take - vor TakeImage");
+                // Only the step's HTML (the preview's address): "[TakeImage]" does not run the step's doFlow()
                 std::string image_temp = flowctrl.doSingleStep("[TakeImage]", _host);
-                httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
                 httpd_resp_send(req, image_temp.c_str(), image_temp.length());
                 return ESP_OK;
             }
@@ -1891,17 +1976,32 @@ esp_err_t handler_editflow(httpd_req_t *req)
                 _host = std::string(_valuechar);
             }
 
+            // The alignment step runs here, in the web server's task, on the flow's images (its ImageBasis is the
+            // TakeImage step's rawImage, its AlignAndCutImage is replaced): only while no round runs, with the shared
+            // PSRAM region held for the whole step ("Aligning (test_align)"; its tmpImage is taken inside the hold).
+            // A round that starts meanwhile skips its capture and leaves rawImage alone (ClassFlowTakeImage::doFlow())
+            httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*"); // once, for every answer below
+            {
+                static int64_t last_warn_us = 0;
+                static int suppressed = 0;
+                if (editflow_claim_shared_when_idle(req, "test_align", false, last_warn_us, suppressed) !=
+                    EDITFLOW_CLAIMED)
+                {
+                    return ESP_OK; // "Device Busy" or 500 "Out of memory"
+                }
+            }
             std::string zw = flowctrl.doSingleStep("[Alignment]", _host);
-            httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+            editflow_release_shared("test_align");
             httpd_resp_send(req, zw.c_str(), zw.length());
             return ESP_OK;
         }
     }
     else
     {
-        std::string _zw = "DeviceIsBusy";
+        // A round's capture or alignment runs. The setup pages retry on it (edit_reference.html: test_take accepts
+        // the older "DeviceIsBusy" too; cam_settings retries on anything but "CamSettingsSet")
         httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
-        httpd_resp_send(req, _zw.c_str(), _zw.length());
+        editflow_send_busy(req);
     }
 
 #ifdef DEBUG_DETAIL_ON

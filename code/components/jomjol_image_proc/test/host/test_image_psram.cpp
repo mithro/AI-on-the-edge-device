@@ -136,14 +136,15 @@ static void append_bytes(void *context, void *data, int size)
 
 // A w x h RGB JPEG in memory (a busy pattern, so the decoder works on real data). stb's writer allocates with malloc
 // (STBIW_MALLOC), not through the counted heap.
-static std::vector<uint8_t> make_jpeg(int w, int h)
+static std::vector<uint8_t> make_jpeg(int w, int h, int quality = 90)
 {
     std::vector<uint8_t> rgb((size_t)w * h * 3);
     for (size_t i = 0; i < rgb.size(); i++) {
         rgb[i] = (uint8_t)((i * 7) ^ (i >> 5));
     }
     std::vector<uint8_t> jpg;
-    stbi_write_jpg_to_func(append_bytes, &jpg, w, h, 3, rgb.data(), 90);
+    // stb's writer: quality above 90 writes 4:4:4 (no chroma subsampling), 90 and below 4:2:0
+    stbi_write_jpg_to_func(append_bytes, &jpg, w, h, 3, rgb.data(), quality);
     return jpg;
 }
 
@@ -474,6 +475,138 @@ static void test_image_buffers(const std::string &marker_file)
     CHECK(reboots == 0);
 }
 
+// psram_take_image_region_bytes(): what a round's picture needs of the region (its decode, then the tmpImage)
+static void test_take_image_region_bytes(void)
+{
+    const uint64_t region = psram_shared_region_size();
+    CHECK(region == 2182348); // TENSOR_ARENA_SIZE + MAX_MODEL_SIZE
+    // VGA: 3 planes of 640 x 480 (+ 15 each) + the RGB output 921600 (+ 1) + 256 bytes of slack
+    CHECK(psram_take_image_region_bytes(640, 480) == 3 * (640 * 480 + 15) + 640 * 480 * 3 + 1 + 256);
+    CHECK(psram_take_image_region_bytes(640, 480) == 1843502);
+    CHECK(psram_take_image_region_bytes(640, 480) <= region);
+    // Smaller sizes fit, SVGA and up do not
+    CHECK(psram_take_image_region_bytes(320, 240) <= region);
+    CHECK(psram_take_image_region_bytes(400, 296) <= region);
+    CHECK(psram_take_image_region_bytes(800, 600) == 3 * (800 * 608 + 15) + 800 * 600 * 3 + 1 + 256); // 600 -> 608
+    CHECK(psram_take_image_region_bytes(800, 600) == 2899502);
+    CHECK(psram_take_image_region_bytes(800, 600) > region);
+    CHECK(psram_take_image_region_bytes(1024, 768) > region);
+    CHECK(psram_take_image_region_bytes(1600, 1200) > region);
+    // Never below the tmpImage (w * h * 3); nothing for no size
+    CHECK(psram_take_image_region_bytes(17, 1) >= 17 * 1 * 3);
+    CHECK(psram_take_image_region_bytes(0, 480) == 0);
+    CHECK(psram_take_image_region_bytes(640, -1) == 0);
+    // No overflow for the largest int sizes
+    CHECK(psram_take_image_region_bytes(65535, 65535) > region);
+
+    // The real decode under a "TakeImage" claim uses no more of the region than the bound (4:4:4 and 4:2:0, sizes
+    // that are not multiples of 8 or 16). What it used: the next large buffer's offset in the region
+    struct { int w, h, quality; } cases[] = {
+        {640, 480, 95}, {640, 480, 90}, {641, 479, 95}, {633, 471, 50}, {400, 296, 100}, {320, 240, 95},
+    };
+    for (const auto &c : cases) {
+        const std::vector<uint8_t> jpg = make_jpeg(c.w, c.h, c.quality);
+        CHECK(psram_init_shared_memory_for_take_image_step(NULL));
+        CImageBasis *zw = new CImageBasis("zwImage");
+        CHECK(zw->LoadFromMemory((stbi_uc *)jpg.data(), (int)jpg.size(), false));
+        CHECK(zw->width == c.w && zw->height == c.h);
+        CHECK(in_region(zw->rgb_image));
+        void *next = psram_reserve_shared_stbi_memory(100000);
+        CHECK(next != NULL && in_region(next));
+        const uint64_t used = (uint64_t)((uint8_t *)next - region_start);
+        const uint64_t bound = psram_take_image_region_bytes(c.w, c.h);
+        if (used > bound) {
+            fprintf(stderr, "decode %dx%d q%d used %llu bytes of the region, bound %llu\n", c.w, c.h, c.quality,
+                    (unsigned long long)used, (unsigned long long)bound);
+        }
+        CHECK(used <= bound);
+        // 4:4:4 at a multiple of 16 with planes of 100000 bytes or more (smaller ones come from the heap): the bound is
+        // exact but for the slack
+        if ((c.quality > 90) && (c.w % 16 == 0) && (c.h % 16 == 0) && (c.w * c.h >= 100000)) {
+            CHECK(used + 256 == bound);
+        }
+        CHECK(used >= (uint64_t)c.w * c.h * 3); // at least the output
+        psram_free_shared_stbi_memory(next);
+        delete zw;
+        psram_deinit_shared_memory_for_take_image_step();
+        CHECK(region_free());
+    }
+    CHECK(foreign_frees == 0);
+}
+
+// The holder's detail: a claim made by an /editflow task names it to a claim that fails
+static void test_holder_detail(void)
+{
+    CHECK(psram_init_shared_memory_for_take_image_step(NULL, "cutref"));
+    std::string other;
+    CHECK(!psram_init_shared_memory_for_take_image_step(&other));
+    CHECK(other == "TakeImage (cutref)");
+    CHECK(psram_reserve_shared_tmp_image_memory(100) == NULL);
+    psram_deinit_shared_memory_for_take_image_step();
+    CHECK(region_free());
+    // The next claim without a detail reports none
+    CHECK(psram_init_shared_memory_for_take_image_step(NULL));
+    CHECK(!psram_init_shared_memory_for_take_image_step(&other));
+    CHECK(other == "TakeImage");
+    psram_deinit_shared_memory_for_take_image_step();
+    CHECK(region_free());
+}
+
+// A setup page's alignment test: the region held for the whole step, the step's own tmpImage inside the hold
+static void test_setup_alignment_hold(CImageBasis *rawImage)
+{
+    const size_t heap_before = live.size();
+    std::string user;
+    CHECK(psram_claim_shared_region_for_setup_alignment(&user));
+    CHECK(region_user() == PSRAM_SETUP_ALIGNMENT_HOLDER); // a round's TakeImage claim fails and names it
+
+    // Another task's claim of the hold fails, also its tmpImage
+    current_task = &task_b;
+    std::string other;
+    CHECK(!psram_claim_shared_region_for_setup_alignment(&other));
+    CHECK(other == PSRAM_SETUP_ALIGNMENT_HOLDER);
+    CHECK(psram_reserve_shared_tmp_image_memory(100) == NULL);
+    LogFile.lines.clear();
+    psram_release_shared_region_for_setup_alignment(); // not its hold: refused, logged
+    CHECK(!LogFile.lines.empty());
+    current_task = &task_a;
+    CHECK(region_user() == PSRAM_SETUP_ALIGNMENT_HOLDER);
+
+    // The step's tmpImage (same task) inside the hold; a second one meanwhile gets nothing
+    for (int i = 0; i < 2; i++) { // the step may run twice under one hold
+        CImageBasis *tmp = new CImageBasis("tmpImage", rawImage);
+        CHECK(tmp->ImageOkay());
+        CHECK(tmp->rgb_image == region_start);
+        CImageBasis *tmp2 = new CImageBasis("tmpImage", rawImage);
+        CHECK(!tmp2->ImageOkay());
+        delete tmp2;
+        // The tensor / TakeImage releases leave the hold alone
+        psram_deinit_shared_memory_for_take_image_step();
+        psram_free_shared_tensor_arena_and_model_memory();
+        delete tmp; // back to the hold, which stays
+        CHECK(region_user() == PSRAM_SETUP_ALIGNMENT_HOLDER);
+    }
+    // A large STBI buffer meanwhile (a marker template): the heap
+    void *p = psram_reserve_shared_stbi_memory(200000);
+    CHECK(p != NULL && !in_region(p));
+    psram_free_shared_stbi_memory(p);
+
+    psram_release_shared_region_for_setup_alignment();
+    CHECK(region_free());
+    // A release without the hold: refused, logged, nothing changed
+    LogFile.lines.clear();
+    psram_release_shared_region_for_setup_alignment();
+    CHECK(!LogFile.lines.empty());
+    CHECK(region_free());
+    // Outside a hold, the tmpImage claims and gives back the region as before
+    CImageBasis *tmp = new CImageBasis("tmpImage", rawImage);
+    CHECK(tmp->ImageOkay() && region_user() == "Aligning");
+    delete tmp;
+    CHECK(region_free());
+    CHECK(live.size() == heap_before);
+    CHECK(foreign_frees == 0);
+}
+
 int main()
 {
     test_without_region();
@@ -492,6 +625,9 @@ int main()
         test_tensor_and_model();
     }
     test_stbi_only_for_take_image_owner();
+    test_take_image_region_bytes();
+    test_holder_detail();
+    test_setup_alignment_hold(rawImage);
     test_tmp_image_too_large();
     test_image_buffers(marker_file);
 
