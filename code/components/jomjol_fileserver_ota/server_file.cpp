@@ -162,30 +162,43 @@ esp_err_t get_tflite_file_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-/* One row of the file server listing. */
+/* One row of the file server listing. The server does not URL-decode paths (get_path_from_uri() in
+ * server_help.cpp), so a percent-encoded link to a name with other characters would not find the
+ * file: only a name that passes server_path_name_safe_for_form() (an allowlist of ASCII letters,
+ * digits and . _ - + = , ; ( ) ! @ $ ~ :, none of which changes or breaks the URL path or the
+ * quoted attribute) gets a link and a Delete button, with the name as is. Any other name is shown
+ * as HTML-escaped text, with no link and no Delete button; open or delete it another way.
+ * uripath (the folder, as the request gave it) is HTML-escaped in both attributes. */
 static void send_dir_row(httpd_req_t *req, const char *uripath, const char *name, bool is_dir,
                          const char *entrytype, const char *entrysize, bool deletable)
 {
-    httpd_resp_sendstr_chunk(req, "<tr><td><a href=\"");
-    httpd_resp_sendstr_chunk(req, "/fileserver");
-    httpd_resp_sendstr_chunk(req, uripath);
-    httpd_resp_sendstr_chunk(req, name);
-    if (is_dir) {
-        httpd_resp_sendstr_chunk(req, "/");
+    const bool name_safe = server_path_name_safe_for_form(name);
+    const std::string uripath_html = server_path_html_escape(uripath);
+    const std::string name_html = server_path_html_escape(name);
+
+    httpd_resp_sendstr_chunk(req, "<tr><td>");
+    if (name_safe) {
+        httpd_resp_sendstr_chunk(req, "<a href=\"/fileserver");
+        httpd_resp_sendstr_chunk(req, uripath_html.c_str());
+        httpd_resp_sendstr_chunk(req, name_html.c_str());
+        if (is_dir) {
+            httpd_resp_sendstr_chunk(req, "/");
+        }
+        httpd_resp_sendstr_chunk(req, "\">");
+        httpd_resp_sendstr_chunk(req, name_html.c_str());
+        httpd_resp_sendstr_chunk(req, "</a>");
+    } else {
+        httpd_resp_sendstr_chunk(req, name_html.c_str());
     }
-    httpd_resp_sendstr_chunk(req, "\">");
-    httpd_resp_sendstr_chunk(req, name);
-    httpd_resp_sendstr_chunk(req, "</a></td><td>");
+    httpd_resp_sendstr_chunk(req, "</td><td>");
     httpd_resp_sendstr_chunk(req, entrytype);
     httpd_resp_sendstr_chunk(req, "</td><td>");
     httpd_resp_sendstr_chunk(req, entrysize);
-    /* The name goes into the form action unencoded: no Delete button for a name that would change
-     * or break that URL or attribute (# ? % " & < > ' or a space); delete those another way. */
-    if (deletable && server_path_name_safe_for_form(name)) {
+    if (deletable && name_safe) {
         httpd_resp_sendstr_chunk(req, "</td><td>");
         httpd_resp_sendstr_chunk(req, "<form method=\"post\" action=\"/delete");
-        httpd_resp_sendstr_chunk(req, uripath);
-        httpd_resp_sendstr_chunk(req, name);
+        httpd_resp_sendstr_chunk(req, uripath_html.c_str());
+        httpd_resp_sendstr_chunk(req, name_html.c_str());
         httpd_resp_sendstr_chunk(req, "\"><button type=\"submit\">Delete</button></form>");
     }
     httpd_resp_sendstr_chunk(req, "</td></tr>\n");
@@ -371,8 +384,9 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
 
         // No delete button for protected entries (slot files, manifests, ALIGNPAD.SYS, ...) or for
         // folders the firmware needs (server_path_rmdir_refused): the delete handler refuses them anyway.
-        // A folder's button removes it only when it is empty (409 "Folder is not empty" otherwise;
-        // it is emptied with DELETE ALL! inside it).
+        // A folder's button removes it only when it is empty (409 "Folder is not empty" otherwise, or
+        // "Folder is not empty, in use or read only" on FatFs; it is emptied with DELETE ALL! inside it).
+        // send_dir_row() also leaves the button out for a name outside its allowlist.
         const bool is_dir = (entry->d_type == DT_DIR);
         send_dir_row(req, uripath, entry->d_name, is_dir, entrytype, entrysize,
                      !readonly && (is_dir ? !server_path_rmdir_refused(entrypath) : !server_path_protected(entrypath)));
@@ -857,9 +871,10 @@ static esp_err_t delete_post_handler(httpd_req_t *req)
 
         if (stat(filepath, &file_stat) == -1) {
             int err = errno;
-            /* ENOTDIR (a path component is a file) and EINVAL (a name the file system refuses):
-             * no such file either */
-            if (err != ENOENT && err != ENOTDIR && err != EINVAL) {
+            /* ENOTDIR (a path component is a file), EINVAL (a name the file system refuses;
+             * LittleFS also maps errors it does not know to EINVAL) and ENAMETOOLONG (a name too
+             * long for the file system): no such file either */
+            if (err != ENOENT && err != ENOTDIR && err != EINVAL && err != ENAMETOOLONG) {
                 LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Failed to delete file (stat errno " +
                                     std::to_string(err) + "): " + string(filename));
                 httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to delete file");

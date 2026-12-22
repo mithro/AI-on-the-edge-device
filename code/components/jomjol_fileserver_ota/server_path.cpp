@@ -145,14 +145,39 @@ bool server_path_rmdir_refused(const char *vfs_path)
     return false;
 }
 
-// True if name (one file or folder name of a listing) can be put into a form action / URL path
-// as is: no '#', '?', '%', '"', '&', '<', '>', '\'' or space, and not NULL or empty.
+// True if name (one file or folder name of a listing) can be put into a link / form action URL
+// path as is: only ASCII letters, digits and . _ - + = , ; ( ) ! @ $ ~ : (an allowlist, so that
+// nothing new can slip through), and not NULL or empty.
 bool server_path_name_safe_for_form(const char *name)
 {
     if (name == NULL || name[0] == '\0') {
         return false;
     }
-    return strpbrk(name, "#?%\"&<>' ") == NULL;
+    for (const char *p = name; *p != '\0'; p++) {
+        const unsigned char c = (unsigned char)*p;
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (!alnum && strchr("._-+=,;()!@$~:", c) == NULL) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string server_path_html_escape(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (const char c : s) {
+        switch (c) {
+            case '&':  out += "&amp;";  break;
+            case '<':  out += "&lt;";   break;
+            case '>':  out += "&gt;";   break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&#39;";  break;
+            default:   out += c;        break;
+        }
+    }
+    return out;
 }
 
 // /sdcard/<a>/<b>/... (comps already normalised: lower case)

@@ -377,6 +377,40 @@ static void test_name_safe_for_form(void)
     CHECK(!server_path_name_safe_for_form(" "));
     CHECK(!server_path_name_safe_for_form("#"));
     CHECK(!server_path_name_safe_for_form("end?"));
+    // allowlist: every other character is refused too
+    CHECK(server_path_name_safe_for_form("AZaz09._-+=,;()!@$~:"));
+    CHECK(!server_path_name_safe_for_form("a`b"));
+    CHECK(!server_path_name_safe_for_form("a{b"));
+    CHECK(!server_path_name_safe_for_form("a}b"));
+    CHECK(!server_path_name_safe_for_form("a^b"));
+    CHECK(!server_path_name_safe_for_form("a[b"));
+    CHECK(!server_path_name_safe_for_form("a]b"));
+    CHECK(!server_path_name_safe_for_form("a|b"));
+    CHECK(!server_path_name_safe_for_form("a\\b"));
+    CHECK(!server_path_name_safe_for_form("a/b"));
+    CHECK(!server_path_name_safe_for_form("a*b"));
+    CHECK(!server_path_name_safe_for_form("a\tb"));
+    CHECK(!server_path_name_safe_for_form("a\nb"));
+    CHECK(!server_path_name_safe_for_form("a\x7f" "b"));
+    CHECK(!server_path_name_safe_for_form("caf\xc3\xa9.jpg"));   // UTF-8 (non-ASCII)
+    CHECK(!server_path_name_safe_for_form("\xff"));
+}
+
+// HTML escaping of listing names (server_path_html_escape)
+static void test_html_escape(void)
+{
+    CHECK(server_path_html_escape("") == "");
+    CHECK(server_path_html_escape("config.ini") == "config.ini");
+    CHECK(server_path_html_escape("a-b_c.d~1+x=y,z;(1)!@$:") == "a-b_c.d~1+x=y,z;(1)!@$:");
+    CHECK(server_path_html_escape("<script>") == "&lt;script&gt;");
+    CHECK(server_path_html_escape("a&b") == "a&amp;b");
+    CHECK(server_path_html_escape("\"x\"") == "&quot;x&quot;");
+    CHECK(server_path_html_escape("it's") == "it&#39;s");
+    CHECK(server_path_html_escape("&amp;") == "&amp;amp;");
+    CHECK(server_path_html_escape("my file #1?%.txt") == "my file #1?%.txt");
+    CHECK(server_path_html_escape("caf\xc3\xa9") == "caf\xc3\xa9");
+    CHECK(server_path_html_escape("\"><img src=x onerror=alert(1)>") ==
+          "&quot;&gt;&lt;img src=x onerror=alert(1)&gt;");
 }
 
 int main()
@@ -390,6 +424,7 @@ int main()
     test_rmdir_rules();
     test_rmdir_rules();   // again: the kept folders are normalised once, on the first call
     test_name_safe_for_form();
+    test_html_escape();
     printf("server path tests: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

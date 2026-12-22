@@ -821,9 +821,14 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   elsewhere, e.g. no /delete handler, is a failure), so the deletes before and
   after a save (config.ini.new in SaveConfigTextToServer, the /img/tmp staging
   file in edit_reference.html SaveCanvasToImage) never break a save; no caller
-  uses its result anyway. The handler checks unlink(): ENOENT answers 404
-  "File does not exist", any other error 500 "Failed to delete file" with one
-  ERROR log line. Left as is on purpose: the file server list's Delete button
+  uses its result anyway. The handler checks stat() first: ENOENT, ENOTDIR (a
+  path component is a file), EINVAL (a name the file system refuses; LittleFS
+  also maps errors it does not know to EINVAL) and ENAMETOOLONG answer 404
+  "File does not exist", any other stat() error 500 "Failed to delete file"
+  with one ERROR log line.
+  It then checks unlink(): ENOENT answers 404 "File does not exist", any other
+  error 500 "Failed to delete file" with one ERROR log line. Left as is on
+  purpose: the file server list's Delete button
   is a plain form post, so for a file that is already gone (another tab, a
   deleted file still listed) the browser shows the plain 404 text page "File
   does not exist"; Back and a reload show the current list (the same for the
@@ -834,10 +839,12 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   button on folder rows again; a folder with files is emptied first with
   DELETE ALL! inside it. Answers: 303 back to the parent folder's list when
   removed; 404 "File does not exist" if it is already gone; 409 "Folder is not
-  empty" for errno ENOTEMPTY (LittleFS: LFS_ERR_NOTEMPTY), EACCES (FatFs:
-  f_unlink answers FR_DENIED for a folder with entries, also for a read-only
-  or open folder) or EEXIST (the POSIX alternative), with one WARN log line;
-  any other errno 500 "Failed to delete folder" with one ERROR log line.
+  empty" for errno ENOTEMPTY (LittleFS: LFS_ERR_NOTEMPTY) or EEXIST (the POSIX
+  alternative); 409 "Folder is not empty, in use or read only" for EACCES
+  (FatFs maps FR_DENIED for a folder with entries, FR_WRITE_PROTECTED and
+  FR_LOCKED for an open folder all to EACCES, so it cannot tell which), each
+  with one WARN log line; any other errno 500 "Failed to delete folder" with
+  one ERROR log line.
   Never removed, 403 with one ERROR log line and no Delete button in the list
   (server_path_rmdir_refused in server_path.cpp, host-tested): every
   server_path_protected() path (the mount roots /sdcard, /sdcard/ro and
@@ -853,6 +860,15 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   case-insensitive with separators collapsed and trailing dots / spaces
   ignored, like the other path rules. Other empty folders (e.g. one made by
   a ZIP upload, /sdcard/config/<sub>, /sdcard/img/tmp/<sub>) can be removed.
+- File server list: names are HTML-escaped. Only a name made of ASCII letters,
+  digits and . _ - + = , ; ( ) ! @ $ ~ : (an allowlist,
+  server_path_name_safe_for_form in server_path.cpp, host-tested) gets a link
+  and a Delete button, with the name as is in the URL. Any other name (a space,
+  # ? % & " ' < > ` { } [ ] ^ |, a control character or any non-ASCII byte,
+  e.g. UTF-8) is listed as plain text with no link and no Delete button: the
+  server does not URL-decode paths (get_path_from_uri in server_help.cpp), so
+  a percent-encoded link would not find the file. Such a file has to be
+  handled another way (e.g. a card file on a computer).
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also
