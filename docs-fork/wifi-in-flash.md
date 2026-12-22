@@ -605,22 +605,41 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   capture (like /capture), but only when no flow task is starting up (doInit,
   delayed start after a crash), which may use the camera: then it answers 503
   "Flow initialising"; /metrics sends the device metrics (no sequence metrics).
-  Without a usable card (SDCARD_MISSING or SDCARD_CHECK_BAD: the flow task is not
-  started) the endpoints that start, initialise or need the flow reply 503 and never
-  call InitFlow(): /doinit, /json, /value, /flow_start, /setPreValue(.html) and
-  /editflow?task=test_take|test_align|copy|cutref (flow steps, card file copies).
-  The text is "SD card missing: REST API <endpoint> not available" without a card
-  and "SD card failed the card check: REST API <endpoint> not available" with a
-  card that failed it (jomjol_flowcontroll/flow_card_gate.cpp, host tests in
-  jomjol_flowcontroll/test/host). Before, a card that failed the check let /doinit
-  run InitFlow() (and start the flow's MQTT service) and /json, /value answered
-  403 "Flow not (yet) started". /ota with a
+  Without a usable card (SDCARD_MISSING, SDCARD_CHECK_BAD or FOLDER_CHECK_BAD: the
+  flow task is not started) the endpoints that start, initialise or need the flow
+  reply 503 and never call InitFlow(): /doinit, /json, /value, /flow_start,
+  /setPreValue(.html) and /editflow?task=test_take|test_align|copy|cutref (flow
+  steps, card file copies). The text is "SD card missing: REST API <endpoint> not
+  available" without a card, "SD card failed the card check: REST API <endpoint>
+  not available" with a card that failed it, and "SD card failed the folder check
+  (or config.ini missing): REST API <endpoint> not available" when a mandatory
+  folder or file is missing (web pages, models, card folders, or config.ini / the
+  settings partition in flash); /setPreValue.html is named as such. /doinit and
+  /flow_start also reply 503 "Flow not available (critical error at boot): REST
+  API <endpoint> not available" after any other critical boot error (PSRAM_BAD,
+  HEAP_TOO_SMALL, CAM_BAD: first byte of the status flags), with which the flow
+  task is not started either; normal boots, setup mode and the non-critical flags
+  (CAM_FB_BAD) are not refused (jomjol_flowcontroll/flow_card_gate.cpp, host
+  tests in jomjol_flowcontroll/test/host). Before, an unusable card let /doinit
+  run InitFlow(), which must not set up the flow (model, MQTT/InfluxDB/webhook
+  clients) on an unusable card, and /json, /value answered
+  403 "Flow not (yet) started". A missing config.ini sets FOLDER_CHECK_BAD (the
+  folder check includes it), so /doinit is refused then too: upload config.ini
+  to /config/ and reboot, as before. /ota with a
   .zip/.bin replies 503 pointing to /ota_direct (also with a card that failed the
   R/W check); /editflow?task=data|tflite reply
   with an empty list, ?task=namenumbers with an empty string, ?task=cam_settings
   only changes the camera settings in RAM. The error page
   served for "/" without a usable card (missing, or failed the R/W check) only
   offers Reboot and mentions /ota_direct.
+- /editflow?task=copy replaces its target only once the copy is complete
+  (CopyFileReplace in Helper.cpp: copy to "<out>.tmp", then rename over <out>,
+  atomic in the LittleFS settings partition) and answers 500 "Copy failed: ..."
+  with the target kept when the copy fails (it always answered "Copy Done"
+  before). The alignment page (readconfigparam.js UpdateConfigReference(s)) no
+  longer deletes the marker images in /config/ before copying the new ones over
+  them, and does not save config.ini when a copy failed, so a failed copy no
+  longer loses a reference image in flash.
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also

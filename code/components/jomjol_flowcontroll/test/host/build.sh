@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build and run the jomjol_flowcontroll host unit tests (ASan + UBSan): flow_card_gate.cpp (card state of the flow
-# endpoints from the boot card flags, their 503 text, /editflow tasks that need a usable card; pure, no ESP-IDF).
+# endpoints from the boot card flags, their 503 text, the /doinit and /flow_start refusal on any critical boot error,
+# /editflow tasks that need a usable card, request path without query; pure, no ESP-IDF).
 # Usage: code/components/jomjol_flowcontroll/test/host/build.sh [output-dir]
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)

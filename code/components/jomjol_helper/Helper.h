@@ -17,6 +17,9 @@ std::size_t file_size(const std::string& file_name);
 void FindReplace(std::string& line, std::string& oldString, std::string& newString);
 
 bool CopyFile(string input, string output);
+// Copy input over output so that output is never lost or half written: copy to "<output>.tmp", then rename that over
+// output. If any step fails, false is returned and an existing output is kept (one FatFS exception: Helper.cpp).
+bool CopyFileReplace(string input, string output);
 bool DeleteFile(string filename);
 bool RenameFile(string from, string to);
 bool RenameFolder(string from, string to);

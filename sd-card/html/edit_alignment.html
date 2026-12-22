@@ -233,16 +233,25 @@
                 while (true) {
                     WriteConfigININew();
     
+                    var refsCopied = true;
                     if (neueref1 == 1 && neueref2 == 1) {
-                        UpdateConfigReferences(domainname);
+                        refsCopied = UpdateConfigReferences(domainname);
                     }
                     else if (neueref1 == 1) {
                         var anzneueref = 1;
-                        UpdateConfigReference(anzneueref, domainname);
+                        refsCopied = UpdateConfigReference(anzneueref, domainname);
                     }
                     else if (neueref2 == 1) {
                         var anzneueref = 2;
-                        UpdateConfigReference(anzneueref, domainname);
+                        refsCopied = UpdateConfigReference(anzneueref, domainname);
+                    }
+
+                    if (!refsCopied) {
+                        // A marker image was not copied (the device kept the old one): do not save marker
+                        // positions that may not match it
+                        document.getElementById("overlay").style.display = "none";
+                        firework.launch('Saving the alignment marker image failed, config.ini not saved. Please try again.', 'danger', 30000);
+                        return;
                     }
 
                     SaveConfigToServer(domainname);

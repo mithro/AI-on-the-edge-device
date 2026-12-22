@@ -159,14 +159,19 @@ function dataURLtoBlob(dataurl) {
 }	
  
 
+// Copies _source over _target on the device (/editflow?task=copy). The device replaces an existing _target only
+// once the copy is complete, and keeps it if the copy fails. Returns true if the device answered 200 (copied).
 function FileCopyOnServer(_source, _target, _domainname = "") {
-    url = _domainname + "/editflow?task=copy&in=" + _source + "&out=" + _target;
+    var url = _domainname + "/editflow?task=copy&in=" + _source + "&out=" + _target;
     var xhttp = new XMLHttpRequest();  
     
 	try {
         xhttp.open("GET", url, false);
         xhttp.send();
-	} catch (error) {}
+	} catch (error) {
+        return false;
+    }
+    return (xhttp.status == 200);
 }
 
 

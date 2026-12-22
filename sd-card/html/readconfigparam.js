@@ -944,18 +944,15 @@ function GetReferencesInfo(){
     return REFERENCES;
 }
 
+// Copy the new alignment marker(s) from /img/tmp/ over the ones in /config/ (settings partition in flash). No delete
+// first: the device replaces each file only once its copy is complete and keeps the old one if the copy fails
+// (/editflow?task=copy). Returns false if any copy failed.
 function UpdateConfigReferences(_domainname){
+    var ok = true;
     for (var index = 0; index < 2; ++index) {
-        _filenamenach = REFERENCES[index]["name"];
-        _filenamevon = _filenamenach.replace("/config/", "/img/tmp/");
-        FileDeleteOnServer(_filenamenach, _domainname);
-        FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
-     
-        _filenamenach = _filenamenach.replace(".jpg", "_org.jpg");
-        _filenamevon = _filenamevon.replace(".jpg", "_org.jpg");
-        FileDeleteOnServer(_filenamenach, _domainname);
-        FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
+        ok = UpdateConfigReference(index + 1, _domainname) && ok;
     }
+    return ok;
 }
 
 function UpdateConfigReference(_anzneueref, _domainname){
@@ -969,17 +966,16 @@ function UpdateConfigReference(_anzneueref, _domainname){
         index = 1;
     }
 
-    _filenamenach = REFERENCES[index]["name"];
-    _filenamevon = _filenamenach.replace("/config/", "/img/tmp/");
+    var _filenamenach = REFERENCES[index]["name"];
+    var _filenamevon = _filenamenach.replace("/config/", "/img/tmp/");
 
-    FileDeleteOnServer(_filenamenach, _domainname);
-    FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
+    var ok = FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
 
     _filenamenach = _filenamenach.replace(".jpg", "_org.jpg");
     _filenamevon = _filenamevon.replace(".jpg", "_org.jpg");
 
-    FileDeleteOnServer(_filenamenach, _domainname);
-    FileCopyOnServer(_filenamevon, _filenamenach, _domainname);
+    ok = FileCopyOnServer(_filenamevon, _filenamenach, _domainname) && ok;
+    return ok;
 }	
 
 function getNUMBERInfo(){

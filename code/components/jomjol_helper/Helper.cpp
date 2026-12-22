@@ -559,6 +559,54 @@ bool CopyFile(string input, string output)
 	return true;
 }
 
+/* Copy input over output without ever losing output (e.g. a reference image in the settings partition): CopyFile()
+ * opens its target with "wb", which truncates it, and removes the partial copy when a write fails, so a failed
+ * copy straight over output would delete it. Here the copy goes to "<output>.tmp" on the same file system and is
+ * renamed over output only once complete. LittleFS (settings partition) replaces output atomically; FatFS (card)
+ * refuses an existing target, so output is removed there first (a short window without it, on the card only).
+ * False if any step fails; output is then unchanged, except when the FatFS rename fails after output was removed
+ * (the complete copy is then left in "<output>.tmp"). */
+bool CopyFileReplace(string input, string output)
+{
+	input = FormatFileName(input);
+	output = FormatFileName(output);
+
+	if (isWlanSecretFile(input.c_str()) || isWlanSecretFile(output.c_str()))
+	{
+		ESP_LOGW(TAG, "CopyFileReplace: wlan.ini must not be copied");
+		return false;
+	}
+
+	const string tmp = output + ".tmp";
+	unlink(tmp.c_str()); // leftover of an interrupted earlier copy
+	if (!CopyFile(input, tmp)) // removes its partial copy itself
+	{
+		return false;
+	}
+
+	if (rename(tmp.c_str(), output.c_str()) == 0)
+	{
+		return true;
+	}
+
+	int err = errno;
+	struct stat st;
+	if ((err == EEXIST) && (stat(output.c_str(), &st) == 0) && S_ISREG(st.st_mode) && (unlink(output.c_str()) == 0))
+	{
+		if (rename(tmp.c_str(), output.c_str()) == 0)
+		{
+			return true;
+		}
+		// output is gone now: keep the complete copy in <output>.tmp rather than lose both
+		ESP_LOGE(TAG, "CopyFileReplace: %s -> %s failed after removing the target: %s, copy kept in %s", tmp.c_str(),
+				 output.c_str(), strerror(errno), tmp.c_str());
+		return false;
+	}
+	ESP_LOGE(TAG, "CopyFileReplace: %s -> %s failed: %s, target kept", tmp.c_str(), output.c_str(), strerror(err));
+	unlink(tmp.c_str());
+	return false;
+}
+
 string getFileFullFileName(string filename)
 {
 	size_t lastpos = filename.find_last_of('/');
