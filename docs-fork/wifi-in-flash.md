@@ -221,27 +221,35 @@ that gets no frame right after its wake skips the round (one log line with the f
 PSRAM free / largest block; the rest of the round is not run, nothing is read or published from an
 empty image). The next round tries again; a second failure in a row reboots (as stock does for a
 camera that gives no frame) and counts the reboot in RTC memory (magic + check value; random after
-power-on, then 0). Just before that reboot (before its log line) it also sets a guard-reboot flag
-in RTC memory, which every boot reads and clears first thing in app_main. A wake can also fail by
-crashing the board (ESP32-CAMs brown out when the camera powers up; a panic or watchdog in the
-driver), which sets no flag. So a wake-in-progress marker in RTC memory is set while a wake runs
-(light wake, both full-wake tries, the sensor settings; the runtime re-inits: a camera clock change
-at runtime and /api/v1/diag camera=init; and the first frame grab after a wake (any capture path:
-flow, /capture, CaptureToFile, /stream's first frame, the diag burst, the camera test), not the
-settle wait before it) and cleared when it ends. Card log writes made inside a failing wake (its
-warning and error lines) are within the marker's scope too, so a crash in such a write counts as a
-crash in a wake. A crash reset (panic, interrupt / task / other watchdog, brownout) that was not a
-planned reboot, with that marker set, raises the count by one at the next boot (one WARN at boot,
-in any mode) and counts as a guard reboot for that boot. So 2 crashes in wakes in a row reach the
-fallback like 2 guard reboots. The count stops rising at 100. The OTA paths that arm the RTC
-watchdog as a hard-reset backstop (/ota_direct with the flow suspended, the rollback restart) mark
-the reboot as planned first, so a backstop reset is not counted as a crash. After 2 such reboots in a row
-the next boot runs the camera always on at 20 MHz (fallback: idle power-down off, one WARN at
-boot; /api/v1/diag overrides still apply). A crash outside a wake does not raise the count; with
-the count at 2 or more it boots into fallback instead of probation (a backstop for a wake crash
-the marker missed, so an unrelated crash with that count also gives a fallback boot). After 288
-flow rounds with an image or 24 h, whichever comes first, the configured setting comes back at
-runtime (probation; the count is kept, so the next guard reboot goes straight back to fallback);
+power-on, then 0; the record is valid only with its magic, its check value and a count of at most
+100). Just before that reboot (before its log line) it also sets a guard-reboot flag in RTC memory,
+which every boot reads and clears first thing in app_main; such a reboot is a guard reboot. A wake
+can also fail by crashing the board (ESP32-CAMs brown out when the camera powers up; a panic or
+watchdog in the driver), which sets no flag. So a wake-in-progress marker in RTC memory is set
+while a wake runs (light wake, both full-wake tries, the sensor settings; the runtime re-inits: a
+camera clock change at runtime (its driver init and sensor settings, not its log lines) and
+/api/v1/diag camera=init; and the first frame grab after a wake or (re)init, on any capture path:
+flow, /capture, CaptureToFile, /stream's first frame, the diag burst, the camera test; not the
+settle wait before it) and cleared when it ends. The first grab is tracked on its own (set by a
+wake, the camera init and a clock-change re-init; cleared by the next grab on any path, with a
+frame or not), so a camera test or diag burst right after a wake also ends it for the next flow
+capture. Card log writes made inside a failing wake (its warning and error lines) are within the
+marker's scope too, so a crash in such a write counts as a crash in a wake. A crash reset (panic,
+interrupt / task / other watchdog, brownout) that was not a planned reboot, with that marker set,
+raises the count by one at the next boot (one WARN at boot, in any mode) and counts as a guard
+reboot for that boot. The count stops rising at 100. After 2 guard reboots or crashes in a wake in
+a row (any mix of the two) the next boot runs the camera always on at 20 MHz (fallback: idle
+power-down off, one WARN at boot; /api/v1/diag overrides still apply). A crash outside a wake does
+not raise the count; with the count at 2 or more it boots into fallback instead of probation (a
+backstop for a wake crash the marker missed, so an unrelated crash with that count also gives a
+fallback boot). OTA: an OTA reboot (doRebootOTA()) is marked planned first, before its log line and
+the camera de-init. /ota_direct that has to suspend the flow task mid-round clears only the wake
+marker then (the flow may be stopped inside a wake), so a backstop watchdog reset during the upload
+is not counted as a crash in a wake; it is still an unplanned crash reset (with the count at 2 or
+more: fallback instead of probation), so a real crash during the upload stays visible. Its restart
+at the end is marked planned. The rollback restart (firmware not confirmed in time) is marked
+planned before it arms its backstop watchdog. After 288 flow rounds with an image or 24 h,
+whichever comes first, the configured setting comes back at runtime (probation; the count is kept, so the next guard reboot goes straight back to fallback);
 after the same period again the count is cleared. An ordinary reboot (config save, OTA, /reboot:
 planned, no flag) in fallback or probation does not restart the fallback: the next boot resumes
 probation (one WARN), and the probation period (288 rounds / 24 h) starts again at that boot. So

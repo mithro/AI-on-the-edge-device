@@ -1232,13 +1232,15 @@ void doReboot()
 void doRebootOTA()
 {
     ota_before_reboot("OTA reboot"); // A not yet confirmed firmware: confirm now if possible, else the reboot rolls back
+    // An OTA reboot is planned too (upstream never marked it). Marked first (RTC RAM only): a crash or watchdog in the
+    // log write or the camera de-init below is part of the planned reboot, not a crash
+    MarkPlannedReboot();
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Reboot in 5sec");
 
     Camera.LightOnOff(false);
     StatusLEDOff();
     esp_camera_deinit();
 
-    MarkPlannedReboot(); // an OTA reboot is planned too (upstream never marked it)
     vTaskDelay(5000 / portTICK_PERIOD_MS);
     storage_service_flush_all(); // write the text logs' RAM blocks (last lines before the reboot)
     esp_restart();      // Reset type: CPU reset (Reset both CPUs)
@@ -1531,9 +1533,14 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
     if (!StopMainFlowTaskAtSafePoint(OTA_DIRECT_FLOW_STOP_TIMEOUT_MS, &flow_was_running)) {
         ota_direct_flow_suspended = true;
         ota_arm_reset_backstop(OTA_DIRECT_BACKSTOP_UPDATE_MS); // From here on any lock may never be released
-        // Every path from here restarts (ota_direct_restart()), so the reset is planned: also when the backstop
-        // watchdog fires, which must not count as a crash (e.g. a camera wake the suspended flow was in)
-        MarkPlannedReboot(); // RTC RAM only, no lock
+        // The suspended flow may be stopped mid camera wake: its wake-in-progress marker would make a backstop
+        // watchdog reset count as a crash in a wake (camera wake reboot-loop guard). Clear only that marker now
+        // (RTC RAM only, no lock). Not MarkPlannedReboot() yet: the upload can take minutes, and a real crash in
+        // that time must still be seen as one (panic log level; with the wake-failure reboot count at 2 or more the
+        // guard's crash backstop). Trade-off: a backstop reset during the upload is an unplanned watchdog reset, so
+        // with that count it boots into the fallback instead of probation. ota_direct_restart() marks the restart
+        // itself as planned.
+        Camera.AbandonWakeMarker();
         ota_direct_log(ESP_LOG_WARN, "ota_direct: flow round did not finish in time, flow task suspended for the update");
     }
     else {

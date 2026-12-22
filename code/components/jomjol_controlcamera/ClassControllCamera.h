@@ -197,6 +197,12 @@ public:
     // at CAMERA_WAKE_GUARD_COUNT_MAX); the count at boot is kept for /api/v1/diag here, so it shows also on boots that
     // never reach CheckWakeRebootGuard() (PSRAM failure). Once per boot (later calls do nothing).
     void ReadWakeGuardBootState(void);
+    // Reboot-loop guard: clears the wake-in-progress marker (RTC memory write only; no camera lock, no logging, safe
+    // while another task holding the camera lock is suspended for good). For a restart that is certain to follow
+    // with a task stopped mid-wake (/ota_direct with the flow task suspended): that unfinished wake is then not
+    // counted as a crash in a wake if a watchdog ends the restart. Not for any other use: a crash in a wake that
+    // another task runs meanwhile is not counted either.
+    void AbandonWakeMarker(void);
     // Reboot-loop guard, called once at boot before the first InitCam(): if the last two reboots in a row were
     // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value) and this boot
     // is one of them (guard-reboot flag, or a crash during a wake, which raised the count) or follows another
@@ -300,9 +306,10 @@ private:
 
 // Reboot-loop guard: wake-in-progress marker (RTC memory) set for the life of this object, so a crash reset meanwhile
 // (panic, watchdog, brownout; not a planned reboot) raises the wake-failure reboot count at the next boot
-// (ReadWakeGuardBootState()). For camera wakes and runtime re-inits (wakeLocked(), SetXclkMHz(), the first frame grab
-// after a wake, /api/v1/diag camera=init); not the boot-time InitCam(). Nests: only the outermost scope clears the
-// marker. active false: does nothing. Camera lock held by the caller (one task at a time).
+// (ReadWakeGuardBootState()). For camera wakes and runtime re-inits (wakeLocked(), SetXclkMHz(): driver init and
+// sensor settings, /api/v1/diag camera=init) and the first frame grab after a wake or (re)init; not the boot-time
+// InitCam() itself. Nests: only the outermost scope clears the marker. active false: does nothing. The camera lock must
+// be held by the calling task (one task at a time; asserted in debug builds, i.e. without NDEBUG).
 class WakeInProgress
 {
 public:

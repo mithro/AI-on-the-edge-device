@@ -181,7 +181,17 @@ struct GuardRtc
     uint32_t flagCheck;
     uint32_t markerMagic;
     uint32_t markerCheck;
+    uint32_t countMagic; // count record (with reboots): valid only as written by writeCount()
+    uint32_t countCheck;
 };
+
+// wakeGuardWrite() of ClassControllCamera.cpp
+static void writeCount(GuardRtc &rtc, uint32_t reboots)
+{
+    rtc.countMagic = CAMERA_WAKE_GUARD_MAGIC;
+    rtc.reboots = reboots;
+    rtc.countCheck = cameraWakeGuardCheckValue(reboots);
+}
 
 enum BootKind
 {
@@ -193,10 +203,11 @@ enum BootKind
     BOOT_WAKE_PLANNED, // a planned reboot during a wake (marker set; a panic while it shuts down)
 };
 
-// wakeGuardRead() of ClassControllCamera.cpp: a stored count above CAMERA_WAKE_GUARD_COUNT_MAX is not valid (0)
+// wakeGuardRead() of ClassControllCamera.cpp: the same pure rule (record not valid, or a count above
+// CAMERA_WAKE_GUARD_COUNT_MAX: 0)
 static uint32_t storedCount(const GuardRtc &rtc)
 {
-    return (rtc.reboots > CAMERA_WAKE_GUARD_COUNT_MAX) ? 0 : rtc.reboots;
+    return cameraWakeGuardStoredCount(rtc.countMagic, rtc.reboots, rtc.countCheck);
 }
 
 // One boot as ClassControllCamera.cpp does it: the reboot before it (flowWakeFailedLocked() raises the count and sets
@@ -206,7 +217,7 @@ static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
 {
     if (kind == BOOT_GUARD)
     {
-        rtc.reboots = cameraWakeGuardCountRaise(storedCount(rtc));
+        writeCount(rtc, cameraWakeGuardCountRaise(storedCount(rtc)));
         rtc.flagMagic = CAMERA_WAKE_GUARD_REBOOT_MAGIC;
         rtc.flagCheck = CAMERA_WAKE_GUARD_REBOOT_CHECK;
     }
@@ -233,7 +244,7 @@ static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
     const camera_wake_guard_boot_state_t st =
         cameraWakeGuardBoot(storedCount(rtc), cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck),
                             cameraWakeInProgressMarkerValid(rtc.markerMagic, rtc.markerCheck), planned, reason);
-    rtc.reboots = st.count; // wakeGuardWrite()
+    writeCount(rtc, st.count); // wakeGuardWrite()
     rtc.flagMagic = 0;      // consumed at every boot
     rtc.flagCheck = 0;
     rtc.markerMagic = 0;
@@ -271,7 +282,8 @@ static void testGuardBootDecision(void)
     st = cameraWakeGuardBoot(CAMERA_WAKE_GUARD_COUNT_MAX, false, true, false, CAMERA_WAKE_RST_BROWNOUT);
     EXPECT((st.count == CAMERA_WAKE_GUARD_COUNT_MAX) && st.wakeCrash);
     EXPECT(st.mode == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
-    // A count above the limit (not stored by the firmware) is clamped, not wrapped
+    // A count above the limit: the firmware never passes one (cameraWakeGuardStoredCount() reads such a record as 0,
+    // see testGuardStoredCount()); cameraWakeGuardBoot() clamps it all the same (defensive only), never wraps it
     st = cameraWakeGuardBoot(0xFFFFFFFFu, false, true, false, CAMERA_WAKE_RST_PANIC);
     EXPECT(st.count == CAMERA_WAKE_GUARD_COUNT_MAX);
     // Crash outside a wake at the limit: fallback (backstop), count kept
@@ -285,10 +297,35 @@ static void testGuardBootDecision(void)
     EXPECT((st.count == 0) && (st.mode == CAMERA_WAKE_GUARD_BOOT_NORMAL));
 }
 
+// The stored count record (wakeGuardRead()): valid only with the magic, the check value and a count up to the limit
+static void testGuardStoredCount(void)
+{
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, 0, cameraWakeGuardCheckValue(0)) == 0);
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, 1, cameraWakeGuardCheckValue(1)) == 1);
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, CAMERA_WAKE_GUARD_REBOOTS,
+                                      cameraWakeGuardCheckValue(CAMERA_WAKE_GUARD_REBOOTS)) == CAMERA_WAKE_GUARD_REBOOTS);
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, CAMERA_WAKE_GUARD_COUNT_MAX,
+                                      cameraWakeGuardCheckValue(CAMERA_WAKE_GUARD_COUNT_MAX)) ==
+           CAMERA_WAKE_GUARD_COUNT_MAX);
+    // Above the limit (never written by the firmware): not valid, read as 0
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, CAMERA_WAKE_GUARD_COUNT_MAX + 1,
+                                      cameraWakeGuardCheckValue(CAMERA_WAKE_GUARD_COUNT_MAX + 1)) == 0);
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, 0xFFFFFFFFu, cameraWakeGuardCheckValue(0xFFFFFFFFu)) ==
+           0);
+    // Wrong magic or check value (random RTC memory after a power-on, a cleared record)
+    EXPECT(cameraWakeGuardStoredCount(0, 2, cameraWakeGuardCheckValue(2)) == 0);
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, 2, cameraWakeGuardCheckValue(3)) == 0);
+    EXPECT(cameraWakeGuardStoredCount(CAMERA_WAKE_GUARD_MAGIC, 2, 0) == 0);
+    EXPECT(cameraWakeGuardStoredCount(0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu) == 0);
+    EXPECT(cameraWakeGuardStoredCount(0, 0, 0) == 0);
+    // The check value depends on the count
+    EXPECT(cameraWakeGuardCheckValue(1) != cameraWakeGuardCheckValue(2));
+}
+
 // A board that keeps failing wakes stays at the limit (in fallback), it never wraps back to normal
 static void testGuardSaturation(void)
 {
-    GuardRtc rtc = {0, 0, 0, 0, 0};
+    GuardRtc rtc = {0, 0, 0, 0, 0, 0, 0};
     for (uint32_t i = 0; i < CAMERA_WAKE_GUARD_COUNT_MAX + 20; i++)
     {
         const camera_wake_guard_boot_t m = bootWith(rtc, (i % 2) ? BOOT_GUARD : BOOT_WAKE_CRASH);
@@ -302,7 +339,8 @@ static void testGuardSaturation(void)
 
 static void testGuardSequence(void)
 {
-    GuardRtc rtc = {0xDEADBEEFu, CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK, 0, 0}; // random RTC
+    GuardRtc rtc = {0xDEADBEEFu, CAMERA_WAKE_GUARD_REBOOT_MAGIC, CAMERA_WAKE_GUARD_REBOOT_CHECK, 0, 0,
+                    0xDEADBEEFu, 0xDEADBEEFu}; // random RTC
     EXPECT(bootWith(rtc, BOOT_POWER_ON) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // stale flag ignored at power-on
     EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // and cleared then
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1
@@ -312,7 +350,7 @@ static void testGuardSequence(void)
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);    // a wake failure in probation: back
     EXPECT(rtc.reboots == 3);
     EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // flag of the last boot not reused
-    rtc.reboots = 0; // probation period done (FlowRoundDone())
+    writeCount(rtc, 0); // probation period done (FlowRoundDone())
     EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1 again
     EXPECT(bootWith(rtc, BOOT_POWER_ON) == CAMERA_WAKE_GUARD_BOOT_NORMAL);   // power-on clears the count
@@ -323,7 +361,7 @@ static void testGuardSequence(void)
 // probation
 static void testGuardCrashSequence(void)
 {
-    GuardRtc rtc = {0, 0, 0, 0, 0};
+    GuardRtc rtc = {0, 0, 0, 0, 0, 0, 0};
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);    // count 1
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);  // count 2
     EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // config save: probation
@@ -334,16 +372,16 @@ static void testGuardCrashSequence(void)
     }
     EXPECT(rtc.reboots == 2); // a crash does not raise the count
     // Below the count a crash is an ordinary boot
-    rtc.reboots = 0;
+    writeCount(rtc, 0);
     EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
-    rtc.reboots = 1;
+    writeCount(rtc, 1);
     EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
 }
 
 // Wakes that fail by crashing the board raise the count (wake-in-progress marker)
 static void testWakeCrashSequence(void)
 {
-    GuardRtc rtc = {0, 0, 0, 0, 0};
+    GuardRtc rtc = {0, 0, 0, 0, 0, 0, 0};
     EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL); // count 0 -> 1
     EXPECT(rtc.reboots == 1);
     EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_FALLBACK); // count 1 -> 2
@@ -354,33 +392,33 @@ static void testWakeCrashSequence(void)
     EXPECT(rtc.reboots == 3);
 
     // A guard reboot and a wake crash count together
-    rtc = {0, 0, 0, 0, 0};
+    rtc = {0, 0, 0, 0, 0, 0, 0};
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1
     EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_FALLBACK); // count 2
-    rtc = {0, 0, 0, 0, 0};
+    rtc = {0, 0, 0, 0, 0, 0, 0};
     EXPECT(bootWith(rtc, BOOT_WAKE_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL); // count 1
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);    // count 2
 
     // A planned reboot during a wake (even a panic while it shuts down): not counted
-    rtc = {0, 0, 0, 0, 0};
+    rtc = {0, 0, 0, 0, 0, 0, 0};
     for (int i = 0; i < 3; i++)
     {
         EXPECT(bootWith(rtc, BOOT_WAKE_PLANNED) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
     }
     EXPECT(rtc.reboots == 0);
-    rtc.reboots = 1;
+    writeCount(rtc, 1);
     EXPECT(bootWith(rtc, BOOT_WAKE_PLANNED) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
     EXPECT(rtc.reboots == 1);
 
     // A crash outside a wake: not counted
-    rtc = {0, 0, 0, 0, 0};
+    rtc = {0, 0, 0, 0, 0, 0, 0};
     EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
     EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
     EXPECT(rtc.reboots == 0);
 
     // Power-on with random RTC memory that happens to hold a valid marker: ignored, and cleared (a later crash
     // outside a wake does not count)
-    rtc = {0xDEADBEEFu, 0, 0, CAMERA_WAKE_IN_PROGRESS_MAGIC, CAMERA_WAKE_IN_PROGRESS_CHECK};
+    rtc = {0xDEADBEEFu, 0, 0, CAMERA_WAKE_IN_PROGRESS_MAGIC, CAMERA_WAKE_IN_PROGRESS_CHECK, 0xDEADBEEFu, 0xDEADBEEFu};
     EXPECT(bootWith(rtc, BOOT_POWER_ON) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
     EXPECT(rtc.reboots == 0);
     EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
@@ -399,6 +437,7 @@ int main(void)
     testGuardCrashSequence();
     testWakeCrashMarker();
     testWakeCrashSequence();
+    testGuardStoredCount();
     testGuardBootDecision();
     testGuardSaturation();
     if (failures)

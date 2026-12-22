@@ -28,6 +28,21 @@ bool cameraWakeGuardPeriodDone(uint32_t goodRounds, int64_t elapsedUs)
     return (goodRounds >= CAMERA_WAKE_GUARD_RECOVER_ROUNDS) || (elapsedUs >= CAMERA_WAKE_GUARD_RECOVER_US);
 }
 
+uint32_t cameraWakeGuardCheckValue(uint32_t reboots)
+{
+    return CAMERA_WAKE_GUARD_MAGIC ^ (reboots * 0x9E3779B1u) ^ 0x5A17C0DEu;
+}
+
+uint32_t cameraWakeGuardStoredCount(uint32_t magic, uint32_t reboots, uint32_t check)
+{
+    if ((magic != CAMERA_WAKE_GUARD_MAGIC) || (check != cameraWakeGuardCheckValue(reboots)) ||
+        (reboots > CAMERA_WAKE_GUARD_COUNT_MAX))
+    {
+        return 0;
+    }
+    return reboots;
+}
+
 uint32_t cameraWakeGuardCountRaise(uint32_t count)
 {
     return (count >= CAMERA_WAKE_GUARD_COUNT_MAX) ? CAMERA_WAKE_GUARD_COUNT_MAX : (count + 1);
@@ -85,6 +100,7 @@ camera_wake_guard_boot_state_t cameraWakeGuardBoot(uint32_t count, bool flagVali
     {
         return st; // RTC memory not kept over a power-on: start from 0
     }
+    // Defensive only: the firmware passes cameraWakeGuardStoredCount(), which is never above the limit
     st.count = (count > CAMERA_WAKE_GUARD_COUNT_MAX) ? CAMERA_WAKE_GUARD_COUNT_MAX : count;
     st.guardReboot = flagValid;
     st.crashReset = cameraWakeGuardCountsAsGuardReboot(false, planned, resetReason);

@@ -54,9 +54,19 @@ bool cameraWakeGuardPeriodDone(uint32_t goodRounds, int64_t elapsedUs);
 
 // Wake-failure reboots in a row (RTC memory) from which the next guard reboot starts in fallback
 #define CAMERA_WAKE_GUARD_REBOOTS 2u
-// The count stops rising here (cameraWakeGuardCountRaise()); a stored count above it is invalid (read as 0), so a
-// board that keeps failing wakes stays at the limit instead of wrapping back to 0 (normal mode)
+// The count stops rising here (cameraWakeGuardCountRaise()), so a board that keeps failing wakes stays at the limit
+// instead of wrapping back to 0 (normal mode). The firmware never stores a count above it: a stored record with one
+// is not valid (cameraWakeGuardStoredCount() reads it as 0, like random RTC memory)
 #define CAMERA_WAKE_GUARD_COUNT_MAX 100u
+
+// Stored count record (RTC memory, ClassControllCamera.cpp wakeGuardRead() / wakeGuardWrite()): magic, count and a
+// check value derived from the count. Valid only with this magic, the matching check value and a count of at most
+// CAMERA_WAKE_GUARD_COUNT_MAX (RTC memory holds random data after a power-on).
+#define CAMERA_WAKE_GUARD_MAGIC 0x43574B47u // "CWKG"
+// Check value stored with the count
+uint32_t cameraWakeGuardCheckValue(uint32_t reboots);
+// The count of a stored record (magic / reboots / check as read from RTC memory), 0 if the record is not valid
+uint32_t cameraWakeGuardStoredCount(uint32_t magic, uint32_t reboots, uint32_t check);
 
 // count + 1, saturated at CAMERA_WAKE_GUARD_COUNT_MAX (both places that raise the count: the guard reboot, and a
 // crash during a wake counted at the next boot)
@@ -100,9 +110,10 @@ bool cameraWakeGuardResetIsCrash(int resetReason);
 bool cameraWakeGuardCountsAsGuardReboot(bool guardFlag, bool plannedReboot, int resetReason);
 
 // Wake-in-progress marker (RTC memory, ClassControllCamera.cpp): set while a camera wake runs (wakeLocked(): light
-// wake, both full-wake tries, the sensor settings, cam_start(); a runtime re-init: SetXclkMHz(), /api/v1/diag
-// camera=init; and the first frame grab after a wake (any capture path), not its settle wait), cleared when it
-// returns. Read and cleared once at every boot. Valid only as the exact magic / check pair.
+// wake, both full-wake tries, the sensor settings, cam_start(); a runtime re-init: SetXclkMHz() (driver init and
+// sensor settings), /api/v1/diag camera=init; and the first frame grab after a wake or (re)init (any capture path),
+// not its settle wait), cleared when it returns. CCamera::AbandonWakeMarker() clears it early (/ota_direct with the
+// flow task suspended). Read and cleared once at every boot. Valid only as the exact magic / check pair.
 #define CAMERA_WAKE_IN_PROGRESS_MAGIC 0x43574950u // "CWIP"
 #define CAMERA_WAKE_IN_PROGRESS_CHECK (~CAMERA_WAKE_IN_PROGRESS_MAGIC ^ 0x7A3C91E5u)
 bool cameraWakeInProgressMarkerValid(uint32_t magic, uint32_t check);
@@ -132,10 +143,12 @@ typedef struct
     camera_wake_guard_boot_t mode; // cameraWakeGuardBootMode(count, guardReboot || crashReset)
 } camera_wake_guard_boot_state_t;
 
-// count: the stored count (0 if not valid); flagValid / markerValid: guard-reboot flag and wake-in-progress marker
-// valid; planned: planned-reboot marker; resetReason: esp_reset_reason(). A power-on (CAMERA_WAKE_RST_POWERON)
-// ignores count, flag, marker and planned (random RTC memory): count 0, normal mode. Otherwise a crash in a wake
-// raises the count (cameraWakeGuardCountRaise(): saturated).
+// count: the stored count (cameraWakeGuardStoredCount(): 0 if not valid, never above CAMERA_WAKE_GUARD_COUNT_MAX);
+// flagValid / markerValid: guard-reboot flag and wake-in-progress marker valid; planned: planned-reboot marker;
+// resetReason: esp_reset_reason(). A power-on (CAMERA_WAKE_RST_POWERON) ignores count, flag, marker and planned
+// (random RTC memory): count 0, normal mode. Otherwise a crash in a wake raises the count (cameraWakeGuardCountRaise():
+// saturated). A count above CAMERA_WAKE_GUARD_COUNT_MAX (only from a caller that skipped cameraWakeGuardStoredCount())
+// is clamped to it: defensive only, the firmware never passes one.
 camera_wake_guard_boot_state_t cameraWakeGuardBoot(uint32_t count, bool flagValid, bool markerValid, bool planned,
                                                    int resetReason);
 
