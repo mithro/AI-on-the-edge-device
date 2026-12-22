@@ -33,6 +33,26 @@ bool cameraWakeGuardRebootFlagValid(uint32_t magic, uint32_t check)
     return (magic == CAMERA_WAKE_GUARD_REBOOT_MAGIC) && (check == CAMERA_WAKE_GUARD_REBOOT_CHECK);
 }
 
+bool cameraWakeGuardResetIsCrash(int resetReason)
+{
+    switch (resetReason)
+    {
+    case CAMERA_WAKE_RST_PANIC:
+    case CAMERA_WAKE_RST_INT_WDT:
+    case CAMERA_WAKE_RST_TASK_WDT:
+    case CAMERA_WAKE_RST_WDT:
+    case CAMERA_WAKE_RST_BROWNOUT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool cameraWakeGuardCountsAsGuardReboot(bool guardFlag, bool plannedReboot, int resetReason)
+{
+    return guardFlag || (!plannedReboot && cameraWakeGuardResetIsCrash(resetReason));
+}
+
 camera_wake_guard_boot_t cameraWakeGuardBootMode(uint32_t reboots, bool guardReboot)
 {
     if (reboots < CAMERA_WAKE_GUARD_REBOOTS)

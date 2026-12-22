@@ -90,6 +90,54 @@ static void testGuardBootMode(void)
     EXPECT(cameraWakeGuardBootMode(CAMERA_WAKE_GUARD_REBOOTS + 5, false) == CAMERA_WAKE_GUARD_BOOT_PROBATION);
 }
 
+static void testGuardCrashReset(void)
+{
+    // ESP-IDF 5.3 esp_reset_reason_t: 0 UNKNOWN, 1 POWERON, 2 EXT, 3 SW, 4 PANIC, 5 INT_WDT, 6 TASK_WDT, 7 WDT,
+    // 8 DEEPSLEEP, 9 BROWNOUT, 10 SDIO, 11 USB, 12 JTAG, 13 EFUSE, 14 PWR_GLITCH, 15 CPU_LOCKUP
+    EXPECT(cameraWakeGuardResetIsCrash(4));
+    EXPECT(cameraWakeGuardResetIsCrash(5));
+    EXPECT(cameraWakeGuardResetIsCrash(6));
+    EXPECT(cameraWakeGuardResetIsCrash(7));
+    EXPECT(cameraWakeGuardResetIsCrash(9));
+    const int notCrash[] = {0, 1, 2, 3, 8, 10, 11, 12, 13, 14, 15, -1, 100};
+    for (int r : notCrash)
+    {
+        EXPECT(!cameraWakeGuardResetIsCrash(r));
+    }
+
+    // Flag set: always a guard reboot (doReboot() marks it planned too; a crash while it shuts down as well)
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(true, true, 3));
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(true, false, 3));
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(true, true, CAMERA_WAKE_RST_PANIC));
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(true, false, CAMERA_WAKE_RST_BROWNOUT));
+    // No flag, unplanned crash: counts (a wake that fails by crashing the board)
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(false, false, CAMERA_WAKE_RST_PANIC));
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(false, false, CAMERA_WAKE_RST_INT_WDT));
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(false, false, CAMERA_WAKE_RST_TASK_WDT));
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(false, false, CAMERA_WAKE_RST_WDT));
+    EXPECT(cameraWakeGuardCountsAsGuardReboot(false, false, CAMERA_WAKE_RST_BROWNOUT));
+    // No flag, planned (config save, /reboot, OTA; also a watchdog while such a reboot shuts down): ordinary
+    EXPECT(!cameraWakeGuardCountsAsGuardReboot(false, true, CAMERA_WAKE_RST_PANIC));
+    EXPECT(!cameraWakeGuardCountsAsGuardReboot(false, true, CAMERA_WAKE_RST_WDT));
+    EXPECT(!cameraWakeGuardCountsAsGuardReboot(false, true, 3)); // ESP_RST_SW
+    // No flag, not a crash: ordinary
+    EXPECT(!cameraWakeGuardCountsAsGuardReboot(false, false, 3));  // esp_restart() without the marker
+    EXPECT(!cameraWakeGuardCountsAsGuardReboot(false, false, 1));  // power-on (count cleared anyway)
+    EXPECT(!cameraWakeGuardCountsAsGuardReboot(false, false, 8));  // deep sleep
+    EXPECT(!cameraWakeGuardCountsAsGuardReboot(false, false, 0));  // unknown
+
+    // With the count at the limit: an unplanned crash gives fallback (the review finding), a planned reboot probation
+    EXPECT(cameraWakeGuardBootMode(CAMERA_WAKE_GUARD_REBOOTS,
+                                   cameraWakeGuardCountsAsGuardReboot(false, false, CAMERA_WAKE_RST_BROWNOUT)) ==
+           CAMERA_WAKE_GUARD_BOOT_FALLBACK);
+    EXPECT(cameraWakeGuardBootMode(CAMERA_WAKE_GUARD_REBOOTS,
+                                   cameraWakeGuardCountsAsGuardReboot(false, true, CAMERA_WAKE_RST_PANIC)) ==
+           CAMERA_WAKE_GUARD_BOOT_PROBATION);
+    // Below the limit a crash changes nothing
+    EXPECT(cameraWakeGuardBootMode(1, cameraWakeGuardCountsAsGuardReboot(false, false, CAMERA_WAKE_RST_PANIC)) ==
+           CAMERA_WAKE_GUARD_BOOT_NORMAL);
+}
+
 // The RTC state over a sequence of boots, as ClassControllCamera.cpp keeps it: count (cleared at power-on and
 // after a recovery period), flag (set just before a guard reboot, read and cleared at every boot)
 struct GuardRtc
@@ -103,7 +151,8 @@ enum BootKind
 {
     BOOT_POWER_ON,
     BOOT_GUARD,    // the flow's second wake failure in a row: count + 1, flag set, esp_restart()
-    BOOT_ORDINARY, // config save, OTA, /reboot, panic: RTC memory kept, flag not set
+    BOOT_ORDINARY, // config save, OTA, /reboot (planned): RTC memory kept, flag not set
+    BOOT_CRASH,    // unplanned panic / watchdog / brownout (e.g. a wake that crashes the board): flag not set
 };
 
 static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
@@ -122,7 +171,10 @@ static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
     }
     else
     {
-        flag = cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck);
+        const bool planned = (kind == BOOT_ORDINARY) || (kind == BOOT_GUARD); // doReboot() marks it planned
+        const int reason = (kind == BOOT_CRASH) ? CAMERA_WAKE_RST_BROWNOUT : 3; // 3: ESP_RST_SW
+        flag = cameraWakeGuardCountsAsGuardReboot(cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck),
+                                                  planned, reason);
     }
     rtc.flagMagic = 0; // consumed at every boot
     rtc.flagCheck = 0;
@@ -148,6 +200,26 @@ static void testGuardSequence(void)
     EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);      // count 1, not 2
 }
 
+// The review finding: wakes that fail by crashing (brownout at camera power-up) must not loop in probation
+static void testGuardCrashSequence(void)
+{
+    GuardRtc rtc = {0, 0, 0};
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_NORMAL);    // count 1
+    EXPECT(bootWith(rtc, BOOT_GUARD) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);  // count 2
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION); // config save: probation
+    // Probation turns the idle power-down on; the next wake browns the board out: back to fallback, every time
+    for (int i = 0; i < 5; i++)
+    {
+        EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
+    }
+    EXPECT(rtc.reboots == 2); // a crash does not raise the count
+    // Below the count a crash is an ordinary boot
+    rtc.reboots = 0;
+    EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    rtc.reboots = 1;
+    EXPECT(bootWith(rtc, BOOT_CRASH) == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+}
+
 int main(void)
 {
     testOv2640();
@@ -155,7 +227,9 @@ int main(void)
     testGuardPeriod();
     testGuardRebootFlag();
     testGuardBootMode();
+    testGuardCrashReset();
     testGuardSequence();
+    testGuardCrashSequence();
     if (failures)
     {
         std::printf("%d failure(s)\n", failures);

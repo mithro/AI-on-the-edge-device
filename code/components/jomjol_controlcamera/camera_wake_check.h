@@ -69,11 +69,33 @@ typedef enum
     CAMERA_WAKE_GUARD_BOOT_PROBATION,  // configured idle mode, count kept until a recovery period without failures
 } camera_wake_guard_boot_t;
 
+// Reset reasons that count as a crash (esp_reset_reason_t values of ESP-IDF 5.3 esp_system.h, mirrored here so the
+// host tests need no ESP-IDF; ClassControllCamera.cpp static_asserts that they match)
+#define CAMERA_WAKE_RST_PANIC 4     // ESP_RST_PANIC: exception / panic
+#define CAMERA_WAKE_RST_INT_WDT 5   // ESP_RST_INT_WDT: interrupt watchdog
+#define CAMERA_WAKE_RST_TASK_WDT 6  // ESP_RST_TASK_WDT: task watchdog
+#define CAMERA_WAKE_RST_WDT 7       // ESP_RST_WDT: other watchdogs (RTC WDT, ...)
+#define CAMERA_WAKE_RST_BROWNOUT 9  // ESP_RST_BROWNOUT: brownout (e.g. the camera's inrush at power-up)
+
+// resetReason (esp_reset_reason()) is a panic, a watchdog or a brownout
+bool cameraWakeGuardResetIsCrash(int resetReason);
+
+// This boot counts as a guard reboot for cameraWakeGuardBootMode(): the guard-reboot flag was set (the reboot a failed
+// wake caused), or the reset was a crash (cameraWakeGuardResetIsCrash()) that was not a planned reboot
+// (plannedReboot: the planned-reboot marker of MarkPlannedReboot(), set by config save, /reboot, OTA and every
+// doReboot(); a crash or watchdog while such a reboot shuts down keeps it set). A wake that fails by crashing the
+// board (brownout when the camera powers up, a panic or watchdog in the driver) sets no flag, so without this a board
+// in probation would loop: crash, probation (idle power-down on), wake, crash. The price: an unrelated crash while
+// the count is CAMERA_WAKE_GUARD_REBOOTS or more also gives a fallback boot (camera always on for one period).
+bool cameraWakeGuardCountsAsGuardReboot(bool guardFlag, bool plannedReboot, int resetReason);
+
 // What this boot does. reboots: the wake-failure reboot count read at boot (0 after a power-on);
-// guardReboot: the guard-reboot flag was set for this boot (the reboot was the one a failed wake caused).
-// Fallback only for a guard reboot with the count at CAMERA_WAKE_GUARD_REBOOTS or more. An ordinary reboot (config
-// save, OTA, /reboot, crash) with that count, i.e. from fallback or probation, resumes probation: the fallback's
-// 24 h are not started again, and the count is kept, so the next guard reboot brings the fallback back.
+// guardReboot: this boot counts as a guard reboot (cameraWakeGuardCountsAsGuardReboot(): the reboot a failed wake
+// caused, or an unplanned crash reset). Fallback only for a guard reboot with the count at CAMERA_WAKE_GUARD_REBOOTS
+// or more, so an unrelated crash with that count gives fallback too. An ordinary reboot (config save, OTA, /reboot,
+// the two reboots without a wake: no frame from a running camera, LoadFromMemory failure) with that count, i.e. from
+// fallback or probation, resumes probation: the fallback's 24 h are not started again, and the count is kept, so the
+// next guard reboot brings the fallback back.
 camera_wake_guard_boot_t cameraWakeGuardBootMode(uint32_t reboots, bool guardReboot);
 
 #endif // CAMERA_WAKE_CHECK_H
