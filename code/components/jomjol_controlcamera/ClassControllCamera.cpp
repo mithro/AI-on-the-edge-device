@@ -2772,24 +2772,34 @@ framesize_t CCamera::TextToFramesize(const char *_size)
 
 std::vector<std::string> demoFiles;
 
-// Sets CCstatus.DemoMode only when the demo files were read (at least one listed) and the buffer is there; the caller
-// clears it first (ClassFlowTakeImage::ReadParameter()). Runs again on a config reload: the list is read anew and the
-// buffer kept. The list is cleared and refilled under the camera lock, so a capture (which reads it in
-// loadNextDemoImage() with the lock held) never sees it half built.
-#define DEMO_LIST_LINE_MAX 128 // longest line read from files.txt, newline included; longer lines are skipped
+// enable: Demo line in config.ini on. Every write of CCstatus.DemoMode happens here, under the camera lock: it is
+// cleared first and set only when the demo files were read (at least one listed) and the buffer is there.
+// enable = false only clears it (and the list). Runs again on a config reload: the list is read anew and the buffer
+// kept. The list is cleared and refilled under the camera lock, so a capture (which reads it in loadNextDemoImage()
+// with the lock held) never sees it half built.
+#define DEMO_LIST_LINE_MAX 128 // longest name kept from files.txt is DEMO_LIST_LINE_MAX - 2 characters; longer lines are skipped
 
-void CCamera::useDemoMode(void)
+void CCamera::useDemoMode(bool enable)
 {
     CameraLockGuard lock; // recursive: also fine where the caller already holds it
     if (!lock.locked())
     {
-        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can not start Demo mode: camera busy (lock timeout)");
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string("Can not ") + (enable ? "start" : "stop") +
+                                                    " Demo mode: camera busy (lock timeout)");
         return;
     }
 
-    char line[DEMO_LIST_LINE_MAX];
-
+    CCstatus.DemoMode = false;
     demoFiles.clear();
+
+    if (!enable)
+    {
+        return;
+    }
+
+    // One more than the longest line kept with its newline, so a name of DEMO_LIST_LINE_MAX - 2 characters still
+    // fits with CR LF
+    char line[DEMO_LIST_LINE_MAX + 1];
 
     FILE *fd = fopen(DEMO_DIR "/files.txt", "r");
 
@@ -2812,26 +2822,39 @@ void CCamera::useDemoMode(void)
         return;
     }
 
+    const std::string tooLong = "Demo mode: skipped a line in '" DEMO_DIR "/files.txt' longer than " +
+                                std::to_string(DEMO_LIST_LINE_MAX - 2) + " characters";
     bool skipping = false; // inside a line that was too long: drop the rest of it
-    while (fgets(line, sizeof(line), fd) != NULL)
+    for (;;)
     {
-        const size_t len = strlen(line);
-        const bool complete = (len > 0) && (line[len - 1] == '\n');
+        // Zeroed first: a newline found in the buffer is then one fgets() read now (it stops after it), also where
+        // the line holds a NUL byte (strlen() would stop there)
+        memset(line, 0, sizeof(line));
+        if (fgets(line, sizeof(line), fd) == NULL)
+        {
+            break;
+        }
+        const bool complete = (memchr(line, '\n', sizeof(line)) != NULL) || feof(fd); // also a last line without newline
         if (skipping)
         {
             skipping = !complete; // the end of the long line: read normally from the next one
             continue;
         }
-        if (!complete && !feof(fd))
+        if (!complete)
         {
             // No newline in a full buffer: the line is too long (not split into two names)
-            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Demo mode: skipped a line in '" DEMO_DIR "/files.txt' longer than " +
-                                                        std::to_string(DEMO_LIST_LINE_MAX - 2) + " characters");
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, tooLong);
             skipping = true;
             continue;
         }
-        line[strcspn(line, "\r\n")] = '\0'; // also a last line without a newline, and CR LF files
-        if (line[0] == '\0')
+        line[strcspn(line, "\r\n")] = '\0'; // CR LF files too; the limit is on the name without them
+        const size_t len = strlen(line);
+        if (len > DEMO_LIST_LINE_MAX - 2)
+        {
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, tooLong);
+            continue;
+        }
+        if (len == 0)
         {
             continue; // empty line
         }

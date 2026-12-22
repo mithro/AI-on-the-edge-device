@@ -2447,7 +2447,7 @@ function UpdateInput() {
     WriteParameter(param, category, "TakeImage", "RawImagesLocation", true);
     WriteParameter(param, category, "TakeImage", "RawImagesRetention", true);
 
-    clampWaitBeforeTakingPicture(); // the field shows what the firmware uses (0 .. 10 s)
+    clampWaitBeforeTakingPicture(); // a value above 10 s shows as 10, as the firmware uses it
     WriteParameter(param, category, "TakeImage", "WaitBeforeTakingPicture", false);
     WriteParameter(param, category, "TakeImage", "CamGainceiling", false);	
     WriteParameter(param, category, "TakeImage", "CamQuality", false);
@@ -2627,7 +2627,7 @@ function ReadParameterAll() {
     ReadParameter(param, "TakeImage", "RawImagesLocation", true);
     ReadParameter(param, "TakeImage", "RawImagesRetention", true);
     ReadParameter(param, "TakeImage", "WaitBeforeTakingPicture", false);
-    clampWaitBeforeTakingPicture(); // a value typed outside 0 .. 10 is saved as the firmware would use it
+    clampWaitBeforeTakingPicture(); // a value typed above 10 s is saved as 10, as the firmware would use it
     ReadParameter(param, "TakeImage", "CamGainceiling", false);	
     ReadParameter(param, "TakeImage", "CamQuality", false);	
     ReadParameter(param, "TakeImage", "CamBrightness", false);
@@ -3300,20 +3300,19 @@ function EnDisableItem(_status, _param, _category, _cat, _name, _optional, _numb
     }
 }
 
-// fork: WaitBeforeTakingPicture limited to 0 .. 10 s, as the firmware caps it where it reads it (the flash wait holds
-// the camera lock). Text that is no number is left as it is (the firmware reads it as 0, i.e. 2 s).
+// fork: WaitBeforeTakingPicture capped at 10 s, as the firmware caps it where it reads it (the flash wait holds the
+// camera lock). Read as the firmware reads it (strtol: whole seconds, "2.5" is 2). A negative value is left as it is:
+// the firmware raises it to 0 s (no wait), while a saved 0 would mean 2 s. Text that is no number is left as it is
+// too (the firmware reads it as 0, i.e. 2 s).
 function clampWaitBeforeTakingPicture() {
     if ((param["TakeImage"] == undefined) || (param["TakeImage"]["WaitBeforeTakingPicture"] == undefined)) {
         return;
     }
-    var v = parseFloat(param["TakeImage"]["WaitBeforeTakingPicture"].value1);
+    var v = parseInt(param["TakeImage"]["WaitBeforeTakingPicture"].value1, 10);
     if (isNaN(v)) {
         return;
     }
-    if (v < 0) {
-        param["TakeImage"]["WaitBeforeTakingPicture"].value1 = '0';
-    }
-    else if (v > 10) {
+    if (v > 10) {
         param["TakeImage"]["WaitBeforeTakingPicture"].value1 = '10';
     }
 }

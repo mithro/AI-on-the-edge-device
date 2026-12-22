@@ -134,8 +134,9 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
     }
 
     // Defaults when the line is missing (also on a config reload that removed it)
-    // Demo mode only with a Demo line that enables it and demo files that could be read (useDemoMode() sets it)
-    CCstatus.DemoMode = false;
+    // Demo mode only with a Demo line that enables it and demo files that could be read (useDemoMode(true) sets it;
+    // useDemoMode() is the only writer of CCstatus.DemoMode, under the camera lock)
+    Camera.useDemoMode(false);
     int cameraPowerDownIdle = CAMERA_IDLE_DEFAULT;
     int camXclkMHz = CAMERA_XCLK_MHZ_DEFAULT;
 
@@ -587,13 +588,9 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
 
         else if ((toUpper(splitted[0]) == "DEMO") && (splitted.size() > 1))
         {
-            // DemoMode is only set by useDemoMode() when the demo files were read (list not empty, buffer there):
-            // demo mode that could not start runs with the camera instead of reading from an empty list
-            CCstatus.DemoMode = false;
-            if (alphanumericToBoolean(splitted[1]))
-            {
-                Camera.useDemoMode();
-            }
+            // useDemoMode() clears DemoMode and sets it only when the demo files were read (list not empty, buffer
+            // there): demo mode that could not start runs with the camera instead of reading from an empty list
+            Camera.useDemoMode(alphanumericToBoolean(splitted[1]));
         }
     }
 

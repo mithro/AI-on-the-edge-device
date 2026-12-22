@@ -263,7 +263,7 @@ public:
     int SetLEDIntensity(int _intrel);
     bool testCamera(void);
     bool getCameraInitSuccessful(void);
-    void useDemoMode(void);
+    void useDemoMode(bool enable); // the only writer of CCstatus.DemoMode (under the camera lock)
 
     framesize_t TextToFramesize(const char *text);
 
