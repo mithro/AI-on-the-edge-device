@@ -77,6 +77,35 @@ int xclk = XCLK_FREQ_MHZ;
 
 static bool xclkTimerPaused = false;   // DeinitCam() paused the XCLK LEDC timer
 
+// Camera lock (see CCamera::Lock()); created in the constructor of the global Camera, before any task uses it
+static StaticSemaphore_t camLockBuffer;
+static SemaphoreHandle_t camLock = NULL;
+// DeinitCam() switched the camera off (diag); cleared when InitCam() succeeds. Written with camLock held.
+static volatile bool camDeinitOnPurpose = false;
+// /api/v1/diag?led=off: LightOnOff() does nothing until reboot
+static volatile bool flashLightDiagOff = false;
+
+// With the camera lock held: true (and one log line) if the camera is switched off on purpose (DeinitCam()) or not
+// initialised, so the caller must not touch the driver. Never reboots: a deliberately stopped camera is no fault.
+static bool cameraOff(const char *who)
+{
+    if (!camDeinitOnPurpose && CCstatus.CameraInitSuccessful)
+    {
+        return false;
+    }
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": camera " +
+                                               (camDeinitOnPurpose ? "deinitialised via /api/v1/diag" : "not initialised") +
+                                               ", no capture");
+    return true;
+}
+
+// Camera lock not taken in CAMERA_LOCK_WAIT_MS: one log line, the caller gives up (no reboot)
+static void lockTimeout(const char *who)
+{
+    LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(who) + ": camera lock not free after " +
+                                                std::to_string(CAMERA_LOCK_WAIT_MS) + " ms, skipped");
+}
+
 static camera_config_t camera_config = {
     .pin_pwdn = CAM_PIN_PWDN,
     .pin_reset = CAM_PIN_RESET,
@@ -117,6 +146,7 @@ typedef struct
 
 CCamera::CCamera(void)
 {
+    camLock = xSemaphoreCreateRecursiveMutexStatic(&camLockBuffer);
 #ifdef DEBUG_DETAIL_ON
     ESP_LOGD(TAG, "CreateClassCamera");
 #endif
@@ -134,7 +164,15 @@ esp_err_t CCamera::InitCam(void)
     CCstatus.ImageQuality = camera_config.jpeg_quality;
     CCstatus.ImageFrameSize = camera_config.frame_size;
 
+    CameraLockGuard lock; // no capture or sensor access while the driver is replaced
+    if (!lock.locked())
+    {
+        lockTimeout("InitCam");
+        return ESP_ERR_TIMEOUT;
+    }
+
     // De-init in case it was already initialized
+    CCstatus.CameraInitSuccessful = false; // until esp_camera_init() below succeeds (no capture on a stopped driver)
     esp_camera_deinit();
     vTaskDelay(cam_xDelay);
     // DeinitCam() paused the XCLK timer: ledc_timer_config() in esp_camera_init() does not resume it
@@ -155,6 +193,7 @@ esp_err_t CCamera::InitCam(void)
     }
 
     CCstatus.CameraInitSuccessful = true;
+    camDeinitOnPurpose = false;
 
     // Get a reference to the sensor
     sensor_t *s = esp_camera_sensor_get();
@@ -193,6 +232,17 @@ esp_err_t CCamera::InitCam(void)
 
 esp_err_t CCamera::DeinitCam(esp_err_t *timer_pause_err)
 {
+    if (timer_pause_err)
+    {
+        *timer_pause_err = ESP_ERR_TIMEOUT;
+    }
+    CameraLockGuard lock; // waits for a running capture to return its frame buffer
+    if (!lock.locked())
+    {
+        lockTimeout("DeinitCam");
+        return ESP_ERR_TIMEOUT;
+    }
+    camDeinitOnPurpose = true;               // captures now return ESP_FAIL without a reboot
     CCstatus.CameraInitSuccessful = false;   // camera handlers and the flow check this before using the camera
     esp_err_t err = esp_camera_deinit();     // also ledc_stop() on the XCLK channel (camera_disable_out_clock)
     esp_err_t perr = ledc_timer_pause(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
@@ -210,9 +260,34 @@ const camera_config_t *CCamera::GetCameraConfig(void)
     return &camera_config;
 }
 
+bool CCamera::isDeinitialisedOnPurpose(void)
+{
+    return camDeinitOnPurpose;
+}
+
+bool CCamera::Lock(TickType_t wait)
+{
+    return (camLock != NULL) && (xSemaphoreTakeRecursive(camLock, wait) == pdTRUE);
+}
+
+void CCamera::Unlock(void)
+{
+    xSemaphoreGiveRecursive(camLock);
+}
+
 bool CCamera::testCamera(void)
 {
     bool success;
+    CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("testCamera");
+        return false;
+    }
+    if (cameraOff("testCamera"))
+    {
+        return false;
+    }
     camera_fb_t *fb = esp_camera_fb_get();
 
     if (fb)
@@ -274,6 +349,12 @@ bool CCamera::getCameraInitSuccessful(void)
 
 esp_err_t CCamera::setSensorDatenFromCCstatus(void)
 {
+    CameraLockGuard lock; // the sensor is freed by esp_camera_deinit()
+    if (!lock.locked())
+    {
+        lockTimeout("setSensorDatenFromCCstatus");
+        return ESP_FAIL;
+    }
     sensor_t *s = esp_camera_sensor_get();
 
     if (s != NULL)
@@ -330,6 +411,12 @@ esp_err_t CCamera::setSensorDatenFromCCstatus(void)
 
 esp_err_t CCamera::getSensorDatenToCCstatus(void)
 {
+    CameraLockGuard lock; // the sensor is freed by esp_camera_deinit()
+    if (!lock.locked())
+    {
+        lockTimeout("getSensorDatenToCCstatus");
+        return ESP_FAIL;
+    }
     sensor_t *s = esp_camera_sensor_get();
 
     if (s != NULL)
@@ -405,6 +492,12 @@ int CCamera::SetCamGainceiling(sensor_t *s, gainceiling_t gainceilingLevel)
 
 void CCamera::SetCamSharpness(bool autoSharpnessEnabled, int sharpnessLevel)
 {
+    CameraLockGuard lock; // the sensor is freed by esp_camera_deinit()
+    if (!lock.locked())
+    {
+        lockTimeout("SetCamSharpness");
+        return;
+    }
     sensor_t *s = esp_camera_sensor_get();
 
     if (s != NULL)
@@ -531,6 +624,12 @@ void CCamera::SanitizeZoomParams(int imageSize, int frameSizeX, int frameSizeY, 
 
 void CCamera::SetZoomSize(bool zoomEnabled, int zoomOffsetX, int zoomOffsetY, int imageSize, int imageVflip)
 {
+    CameraLockGuard lock; // the sensor is freed by esp_camera_deinit()
+    if (!lock.locked())
+    {
+        lockTimeout("SetZoomSize");
+        return;
+    }
     sensor_t *s = esp_camera_sensor_get();
 
     if (s != NULL)
@@ -600,6 +699,12 @@ void CCamera::SetZoomSize(bool zoomEnabled, int zoomOffsetX, int zoomOffsetY, in
 
 void CCamera::SetQualityZoomSize(int qual, framesize_t resol, bool zoomEnabled, int zoomOffsetX, int zoomOffsetY, int imageSize, int imageVflip)
 {
+    CameraLockGuard lock; // the sensor is freed by esp_camera_deinit()
+    if (!lock.locked())
+    {
+        lockTimeout("SetQualityZoomSize");
+        return;
+    }
     sensor_t *s = esp_camera_sensor_get();
 
     // OV2640 has no lower limit on jpeg quality
@@ -670,6 +775,18 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 #endif
 
     _Image->EmptyImage(); // Delete previous stored raw image -> black image
+
+    // Held until the frame buffer is returned: /api/v1/diag?camera=deinit|init waits for it
+    CameraLockGuard lock;
+    if (!lock.locked())
+    {
+        lockTimeout("CaptureToBasisImage");
+        return ESP_FAIL;
+    }
+    if (cameraOff("CaptureToBasisImage")) // switched off on purpose: no frame, no reboot
+    {
+        return ESP_FAIL;
+    }
 
     LEDOnOff(true); // Status-LED on
 
@@ -782,6 +899,17 @@ esp_err_t CCamera::CaptureToFile(std::string nm, int delay)
 {
     string ftype;
 
+    CameraLockGuard lock; // held until the frame buffer is returned
+    if (!lock.locked())
+    {
+        lockTimeout("CaptureToFile");
+        return ESP_FAIL;
+    }
+    if (cameraOff("CaptureToFile"))
+    {
+        return ESP_FAIL;
+    }
+
     LEDOnOff(true); // Status-LED on
 
     if (delay > 0)
@@ -886,6 +1014,19 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
     esp_err_t res = ESP_OK;
     size_t fb_len = 0;
     int64_t fr_start = esp_timer_get_time();
+
+    CameraLockGuard lock; // held until the frame buffer is returned (after the HTTP send)
+    if (!lock.locked())
+    {
+        lockTimeout("CaptureToHTTP");
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "camera busy");
+        return ESP_FAIL;
+    }
+    if (cameraOff("CaptureToHTTP"))
+    {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "camera not initialised");
+        return ESP_FAIL;
+    }
 
     LEDOnOff(true); // Status-LED on
 
@@ -993,6 +1134,19 @@ esp_err_t CCamera::CaptureToStream(httpd_req_t *req, bool FlashlightOn)
     while (1)
     {
         fr_start = esp_timer_get_time();
+        // Per frame, so /api/v1/diag?camera=deinit|init can run between frames
+        CameraLockGuard lock;
+        if (!lock.locked())
+        {
+            lockTimeout("CaptureToStream");
+            res = ESP_FAIL;
+            break;
+        }
+        if (cameraOff("CaptureToStream"))
+        {
+            res = ESP_FAIL;
+            break;
+        }
         camera_fb_t *fb = esp_camera_fb_get();
         esp_camera_fb_return(fb);
         fb = esp_camera_fb_get();
@@ -1022,6 +1176,7 @@ esp_err_t CCamera::CaptureToStream(httpd_req_t *req, bool FlashlightOn)
         }
 
         esp_camera_fb_return(fb);
+        lock.unlock(); // not held while waiting for the next frame
 
         int64_t fr_end = esp_timer_get_time();
         ESP_LOGD(TAG, "JPG: %dKB %dms", (int)(fb_len / 1024), (int)((fr_end - fr_start) / 1000));
@@ -1050,8 +1205,25 @@ esp_err_t CCamera::CaptureToStream(httpd_req_t *req, bool FlashlightOn)
     return res;
 }
 
+void CCamera::SetFlashLightDiagOff(void)
+{
+    flashLightDiagOff = true;
+}
+
+bool CCamera::isFlashLightDiagOff(void)
+{
+    return flashLightDiagOff;
+}
+
 void CCamera::LightOnOff(bool status)
 {
+    if (flashLightDiagOff)
+    {
+        // /api/v1/diag?led=off: the flash LED stays off (its LEDC channel stopped, timer paused) until reboot;
+        // ledc_update_duty() here would start the channel again
+        return;
+    }
+
     GpioHandler *gpioHandler = gpio_handler_get();
 
     if ((gpioHandler != NULL) && (gpioHandler->isEnabled()))

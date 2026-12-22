@@ -120,9 +120,15 @@ struct sd_partitions_host_diag_t {
 };
 void sd_partitions_host_diag(sd_partitions_host_diag_t *out);
 
-// Unmount every card partition (no flush, no card writes), deinit the SDMMC host and reset the slot's
-// pins to plain GPIO inputs, for bench tests of what the card costs WiFi. The card stays unavailable
-// (marked failed) until reboot. ESP_ERR_TIMEOUT: a card access held the card for more than 30 s (shut
-// down anyway). *unmounted: partitions that were mounted; *host_deinit_err: sdmmc_host_deinit()
-// (ESP_ERR_INVALID_STATE: the host was not running); *pins_reset: pins given back.
-esp_err_t sd_partitions_diag_shutdown(int *unmounted, esp_err_t *host_deinit_err, int *pins_reset);
+// Bench tests of what the card costs WiFi: stop all SDMMC activity on the pins until reboot.
+// Takes the card lock (waits up to 30 s for a card access in progress), then: marks the card failed (every
+// partition reads as unmounted, diskio returns STA_NOINIT, raw I/O and status checks are refused; no flush,
+// no card write, unwritten data is lost), frees the bounce buffer, sdmmc_host_deinit() (host interrupt and
+// queues freed, card clock and SDMMC module clock stopped) and gpio_reset_pin() on the slot's pins (CLK, CMD,
+// D0, D3, plus D1 / D2 in 4-line mode: GPIO inputs with pull-up). The FatFS volumes, VFS paths, diskio
+// registrations and the sdmmc_card_t stay allocated, so a task inside FatFS gets errors, not freed memory.
+// ESP_ERR_TIMEOUT: the lock was not free; then only the card is marked failed (no access from now on), the
+// host keeps running, and a later call can finish the shutdown. A second call after a shutdown: ESP_OK,
+// nothing done. *disabled: partitions that were usable before; *host_deinit_err: sdmmc_host_deinit()
+// (ESP_ERR_INVALID_STATE: the host was not running or not reached); *pins_reset: pins given back.
+esp_err_t sd_partitions_diag_shutdown(int *disabled, esp_err_t *host_deinit_err, int *pins_reset);

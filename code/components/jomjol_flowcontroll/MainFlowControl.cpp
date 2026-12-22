@@ -388,6 +388,11 @@ esp_err_t setCFstatusToCCstatus(void)
 
 esp_err_t setCFstatusToCam(void)
 {
+    CameraLockGuard lock; // the sensor is freed by esp_camera_deinit() (/api/v1/diag?camera=deinit)
+    if (!lock.locked())
+    {
+        return ESP_FAIL;
+    }
     sensor_t *s = esp_camera_sensor_get();
 
     if (s != NULL)

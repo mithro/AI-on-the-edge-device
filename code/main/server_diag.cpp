@@ -141,6 +141,9 @@ struct TaskSnapshot {
     TaskStatus_t *tasks = nullptr;
     UBaseType_t count = 0;
     configRUN_TIME_COUNTER_TYPE total = 0;   // portGET_RUN_TIME_COUNTER_VALUE(): esp_timer microseconds
+    // Task names copied right after the snapshot: tasks[i].pcTaskName points into the task's TCB, which is freed
+    // if the task is deleted before the reply is built
+    std::vector<std::string> names;
     TaskSnapshot() = default;
     TaskSnapshot(const TaskSnapshot &) = delete;
     TaskSnapshot &operator=(const TaskSnapshot &) = delete;
@@ -159,6 +162,14 @@ static bool take_snapshot(TaskSnapshot &s)
         }
         s.count = uxTaskGetSystemState(s.tasks, cap, &s.total);   // 0: array too small
         if (s.count > 0) {
+            s.names.assign(s.count, std::string());
+            for (UBaseType_t i = 0; i < s.count; i++) {
+                const char *n = s.tasks[i].pcTaskName;
+                if (n) {
+                    s.names[i].assign(n, strnlen(n, configMAX_TASK_NAME_LEN));
+                }
+                s.tasks[i].pcTaskName = nullptr;   // use names[i]
+            }
             return true;
         }
     }
@@ -259,7 +270,7 @@ static esp_err_t tasks_api_handler(httpd_req_t *req)
         const UBaseType_t i = order[k];
         const TaskStatus_t &t = second.tasks[i];
         out += k ? ",{\"name\":\"" : "{\"name\":\"";
-        json_escape_append(out, t.pcTaskName ? t.pcTaskName : "");
+        json_escape_append(out, second.names[i].c_str());
         out += "\",\"core\":";
 #if configTASKLIST_INCLUDE_COREID
         if (t.xCoreID == tskNO_AFFINITY) {
@@ -302,11 +313,20 @@ static esp_err_t tasks_api_handler(httpd_req_t *req)
  * and /reboot: basic auth if set, else the Host header must name this device (basic_auth_host_ok()). Several may be
  * given; they run in the order camera, sd, led, mdns, sntp, and "actions" says what each did and its error codes.
  * Unknown values: 400, nothing changed. The web server itself cannot be switched off (it serves this request).
- *   camera=deinit  esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel stopped) + XCLK LEDC timer paused
- *   camera=init    PowerResetCamera() + Camera.InitCam() (the boot path, XCLK timer resumed) + one frame grab
- *   sd=unmount     all card partitions unmounted (no flush, no card writes), SDMMC host deinit, slot pins reset;
- *                  the card stays unavailable until reboot
- *   led=off        flash LED off: its LEDC channel stopped (output low) and its LEDC timer paused
+ *   camera=deinit  waits for a running capture (camera lock, up to 20 s, else ESP_ERR_TIMEOUT and nothing changed),
+ *                  then esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel stopped) + XCLK LEDC timer
+ *                  paused. Until camera=init: every capture (flow round, /capture, /stream, ...) returns an error
+ *                  with one log line and no reboot; the flow rounds go on with an empty image
+ *   camera=init    under the camera lock: PowerResetCamera() + Camera.InitCam() (the boot path, XCLK timer resumed)
+ *                  + one frame grab
+ *   sd=unmount     card marked failed (every partition reads as unmounted, FatFS calls fail: STA_NOINIT; no
+ *                  flush, no card writes; volumes and VFS paths stay registered so no task uses freed memory),
+ *                  then SDMMC host deinit (card + module clock stopped) and the slot pins reset to GPIO inputs:
+ *                  no SDMMC signals on the pins; until reboot. result ESP_ERR_TIMEOUT: a card access held the
+ *                  card for 30 s; the card is disabled but the host still runs (sd=unmount again finishes it).
+ *                  See sd_partitions_diag_shutdown()
+ *   led=off        flash LED off until reboot: its LEDC channel stopped (output low) and its LEDC timer paused;
+ *                  Camera.LightOnOff() (flow, captures, /lighton) does nothing from then on
  *   mdns=off       mdns_free(), no mDNS until reboot
  *   sntp=off       esp_netif_sntp_deinit(), no SNTP until reboot */
 
@@ -329,11 +349,18 @@ static void diag_camera(std::string &out, bool init)
         out += "}";
         return;
     }
-    PowerResetCamera();   // as at boot (main.cpp): power down line low-high-low, 2 s
-    esp_err_t err = Camera.InitCam();
+    // Camera lock (recursive) over the power reset too: a running capture ends first, none starts meanwhile
+    esp_err_t err = ESP_ERR_TIMEOUT;
     bool fb_ok = false;
-    if (err == ESP_OK) {
-        fb_ok = Camera.testCamera();
+    {
+        CameraLockGuard lock;
+        if (lock.locked()) {
+            PowerResetCamera();   // as at boot (main.cpp): power down line low-high-low, 2 s
+            err = Camera.InitCam();
+            if (err == ESP_OK) {
+                fb_ok = Camera.testCamera();
+            }
+        }
     }
     LogFile.WriteToFile(err == ESP_OK ? ESP_LOG_INFO : ESP_LOG_ERROR, TAG,
                         std::string("Camera init via /api/v1/diag: ") + (err == ESP_OK ? "OK" : "failed") +
@@ -345,15 +372,18 @@ static void diag_camera(std::string &out, bool init)
 
 static void diag_sd_unmount(std::string &out)
 {
-    int unmounted = 0;
+    int disabled = 0;
     int pins = 0;
     esp_err_t host_err = ESP_ERR_INVALID_STATE;
-    esp_err_t err = sd_partitions_diag_shutdown(&unmounted, &host_err, &pins);
-    LogFile.WriteToFile(ESP_LOG_WARN, TAG, "SD card unmounted, SDMMC host shut down via /api/v1/diag (" +
-                        std::to_string(unmounted) + " partitions), until reboot");
+    esp_err_t err = sd_partitions_diag_shutdown(&disabled, &host_err, &pins);
+    LogFile.WriteToFile(ESP_LOG_WARN, TAG,
+                        err == ESP_OK ? "SD card disabled, SDMMC host shut down via /api/v1/diag (" +
+                                            std::to_string(disabled) + " partitions), until reboot"
+                                      : std::string("SD card disabled via /api/v1/diag, but the card was busy: "
+                                                    "SDMMC host still running (try sd=unmount again)"));
     out += "{\"param\":\"sd\",\"value\":\"unmount\",";
     append_err(out, "result", err);
-    appendf(out, ",\"partitions_unmounted\":%d,", unmounted);
+    appendf(out, ",\"partitions_disabled\":%d,", disabled);
     append_err(out, "host_deinit_result", host_err);
     appendf(out, ",\"pins_reset\":%d}", pins);
 }
@@ -361,6 +391,7 @@ static void diag_sd_unmount(std::string &out)
 static void diag_led_off(std::string &out)
 {
     out += "{\"param\":\"led\",\"value\":\"off\",";
+    Camera.SetFlashLightDiagOff();   // first: LightOnOff() (flow, captures, /lighton) no longer touches the LED
     GpioHandler *gpioHandler = gpio_handler_get();
     const bool via_gpio_handler = (gpioHandler != NULL) && gpioHandler->isEnabled();
     if (via_gpio_handler) {
@@ -387,10 +418,21 @@ static void diag_status(std::string &out)
 
     // Camera
     const camera_config_t *cfg = Camera.GetCameraConfig();
-    sensor_t *sensor = esp_camera_sensor_get();
-    appendf(out, "\"camera\":{\"initialised\":%s,\"driver_running\":%s,\"sensor_pid\":%d,",
-            Camera.getCameraInitSuccessful() ? "true" : "false", sensor ? "true" : "false",
-            sensor ? (int)sensor->id.PID : -1);
+    int sensor_pid = -1;
+    bool driver_running = false;
+    bool lock_ok = false;
+    {
+        CameraLockGuard lock(pdMS_TO_TICKS(2000));   // the sensor is freed by esp_camera_deinit()
+        lock_ok = lock.locked();
+        if (lock_ok) {
+            sensor_t *sensor = esp_camera_sensor_get();
+            driver_running = (sensor != NULL);
+            sensor_pid = sensor ? (int)sensor->id.PID : -1;
+        }
+    }
+    appendf(out, "\"camera\":{\"initialised\":%s,\"deinit_on_purpose\":%s,\"driver_running\":%s,\"sensor_pid\":%d,",
+            Camera.getCameraInitSuccessful() ? "true" : "false", Camera.isDeinitialisedOnPurpose() ? "true" : "false",
+            lock_ok ? (driver_running ? "true" : "false") : "\"busy\"", sensor_pid);
     appendf(out, "\"xclk_hz_configured\":%d,\"xclk_ledc_timer_hz\":%lu,\"xclk_gpio\":%d,\"xclk_ledc_timer\":%d,"
             "\"xclk_ledc_channel\":%d,\"xclk_ledc_duty\":%ld,",
             cfg->xclk_freq_hz, (unsigned long)ledc_get_freq(LEDC_LOW_SPEED_MODE, cfg->ledc_timer), (int)cfg->pin_xclk,
@@ -423,15 +465,16 @@ static void diag_status(std::string &out)
 #ifdef USE_PWM_LEDFLASH
     GpioHandler *gpioHandler = gpio_handler_get();
     appendf(out, "\"flash_led\":{\"gpio\":%d,\"pwm\":true,\"ledc_timer\":%d,\"ledc_channel\":%d,\"ledc_timer_hz\":%lu,"
-            "\"ledc_duty\":%ld,\"intensity\":%d,\"gpio_handler_enabled\":%s,\"shares_sd_d1\":%s},",
+            "\"ledc_duty\":%ld,\"intensity\":%d,\"gpio_handler_enabled\":%s,\"shares_sd_d1\":%s,",
             (int)FLASH_GPIO, (int)LEDC_TIMER, (int)LEDC_CHANNEL, (unsigned long)ledc_get_freq(LEDC_MODE, LEDC_TIMER),
             (long)(int32_t)ledc_get_duty(LEDC_MODE, LEDC_CHANNEL), Camera.LedIntensity,
             (gpioHandler != NULL && gpioHandler->isEnabled()) ? "true" : "false",
             ((int)FLASH_GPIO == (int)GPIO_SDCARD_D1) ? "true" : "false");
 #else
-    appendf(out, "\"flash_led\":{\"gpio\":%d,\"pwm\":false,\"level\":%d},", (int)FLASH_GPIO,
+    appendf(out, "\"flash_led\":{\"gpio\":%d,\"pwm\":false,\"level\":%d,", (int)FLASH_GPIO,
             gpio_get_level(FLASH_GPIO));
 #endif
+    appendf(out, "\"held_off_by_diag\":%s},", Camera.isFlashLightDiagOff() ? "true" : "false");
 
     appendf(out, "\"mdns\":{\"running\":%s},\"sntp\":{\"enabled\":%s},"
             "\"httpd\":{\"running\":true,\"switchable\":false},",

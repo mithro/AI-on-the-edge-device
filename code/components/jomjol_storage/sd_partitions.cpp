@@ -859,10 +859,10 @@ void sd_partitions_host_diag(sd_partitions_host_diag_t *out)
     }
 }
 
-esp_err_t sd_partitions_diag_shutdown(int *unmounted, esp_err_t *host_deinit_err, int *pins_reset)
+esp_err_t sd_partitions_diag_shutdown(int *disabled, esp_err_t *host_deinit_err, int *pins_reset)
 {
-    if (unmounted) {
-        *unmounted = 0;
+    if (disabled) {
+        *disabled = 0;
     }
     if (host_deinit_err) {
         *host_deinit_err = ESP_ERR_INVALID_STATE;
@@ -870,36 +870,49 @@ esp_err_t sd_partitions_diag_shutdown(int *unmounted, esp_err_t *host_deinit_err
     if (pins_reset) {
         *pins_reset = 0;
     }
-    // Wait (as a write would) for a card access in progress, then keep everyone else out.
-    const bool locked = lock_card(k_write_lock_ticks);
-    s_diag_shutdown = true;
-    s_card_failed = true;   // every user now sees no card: partitions unmounted, raw I/O refused
-
-    // Unmount without flushing or writing anything (partition 1 is read only anyway; data the storage
-    // service has not written yet is dropped). f_mount(NULL) does no card I/O.
-    for (int i = 0; i < STORAGE_PART_COUNT; i++) {
-        part_state_t &p = s_parts[i];
-        if (p.info.mounted && unmounted) {
-            (*unmounted)++;
-        }
-        if (p.info.mounted || p.fs || p.info.pdrv != FF_DRV_NOT_USED) {
-            unmount_part(p, (storage_part_t)i);
-        }
-        p.valid = false;
+    // Wait (as a write would) for a card access in progress: card_io() and sd_partitions_card_status() check
+    // s_card_failed after taking the lock, so once it is set under the lock no new card command starts.
+    if (!lock_card(k_write_lock_ticks)) {
+        // A card command still runs (or the mutex is missing): touch nothing it may be using. Only refuse every
+        // further access; the host stays up. A later call can finish the shutdown.
+        s_card_failed = true;
+        ESP_LOGW(TAG, "bench shutdown: card busy for %lu ms, card access disabled, SDMMC host left running",
+                 (unsigned long)pdTICKS_TO_MS(k_write_lock_ticks));
+        return ESP_ERR_TIMEOUT;
     }
+    if (s_diag_shutdown) {
+        unlock_card();
+        return ESP_OK;   // done before: the host is already down
+    }
+    for (int i = 0; i < STORAGE_PART_COUNT; i++) {
+        if (s_parts[i].info.mounted && !s_card_failed && disabled) {
+            (*disabled)++;
+        }
+    }
+    // Every user now sees no card. The FatFS volumes, their VFS paths, the diskio registrations and s_card stay
+    // as they are (another task may be inside FatFS or hold a FIL / FATFS pointer, e.g. the storage service's
+    // preallocated slots): diskio reports STA_NOINIT and refuses I/O, so FatFS calls fail with an error instead
+    // of using freed memory. No flush, no card write. Data not yet written is lost.
+    s_card_failed = true;
+    s_diag_shutdown = true;
+    // Only card_io() uses the bounce buffer, under the lock and after checking s_card_failed (as in
+    // note_card_result()).
     heap_caps_free(s_bounce);
     s_bounce = nullptr;
 
     esp_err_t herr = ESP_ERR_INVALID_STATE;   // the host was not running (no card at boot)
     if (s_host_up) {
-        herr = sdmmc_host_deinit();          // frees the interrupt, stops the card clock and the module clock
+        // No command can be in flight (lock held, card failed). Frees the host interrupt and its queues, stops
+        // the card clock and the SDMMC module clock: no more CLK / CMD / DAT activity.
+        herr = sdmmc_host_deinit();
         s_host_up = false;
     }
     if (host_deinit_err) {
         *host_deinit_err = herr;
     }
-    // Free the slot's pins: back to plain GPIO inputs (gpio_reset_pin: input, pull-up). D1 / D2 only in
-    // 4-line mode (in 1-line mode GPIO4 / GPIO12 belong to the flash LED / others, not to the card).
+    // Take the slot's pins away from the SDMMC IO MUX function: plain GPIO inputs (gpio_reset_pin: input,
+    // pull-up, output off). D1 / D2 only in 4-line mode (in 1-line mode GPIO4 / GPIO12 belong to the flash
+    // LED / others, not to the card).
     if (s_host_cfg_set) {
         gpio_num_t pins[6] = {GPIO_SDCARD_CLK, GPIO_SDCARD_CMD, GPIO_SDCARD_D0, GPIO_SDCARD_D3, GPIO_NUM_NC,
                               GPIO_NUM_NC};
@@ -913,11 +926,7 @@ esp_err_t sd_partitions_diag_shutdown(int *unmounted, esp_err_t *host_deinit_err
             }
         }
     }
-    free(s_card);
-    s_card = nullptr;
-    if (locked) {
-        unlock_card();
-    }
-    ESP_LOGW(TAG, "SD card unmounted and SDMMC host shut down for a bench test (until reboot)");
-    return locked ? ESP_OK : ESP_ERR_TIMEOUT;
+    unlock_card();
+    ESP_LOGW(TAG, "SD card disabled and SDMMC host shut down for a bench test (until reboot)");
+    return ESP_OK;
 }

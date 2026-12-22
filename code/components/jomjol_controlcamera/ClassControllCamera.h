@@ -8,6 +8,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "freertos/event_groups.h"
+#include "freertos/semphr.h"
 
 #include "esp_camera.h"
 #include <string>
@@ -85,13 +86,29 @@ public:
     CCamera(void);
     esp_err_t InitCam(void);
     // Bench diagnostics (GET /api/v1/diag?camera=deinit): esp_camera_deinit() (stops the I2S DMA, frees the frame
-    // buffers, stops the XCLK LEDC channel) and also pauses the XCLK LEDC timer. Marks the camera not initialised.
-    // *timer_pause_err: result of ledc_timer_pause(). InitCam() starts both again.
+    // buffers, stops the XCLK LEDC channel) and also pauses the XCLK LEDC timer. Marks the camera not initialised
+    // and switched off on purpose: until InitCam() succeeds again every capture (CaptureTo*(), testCamera()) returns
+    // ESP_FAIL with one log line, without a reboot. Waits for a running capture (camera lock, CAMERA_LOCK_WAIT_MS);
+    // ESP_ERR_TIMEOUT if it does not end, nothing changed then. *timer_pause_err: result of ledc_timer_pause()
+    // (ESP_ERR_TIMEOUT if not run). InitCam() starts both again.
     esp_err_t DeinitCam(esp_err_t *timer_pause_err);
+    // true: DeinitCam() switched the camera off and no InitCam() has succeeded since
+    bool isDeinitialisedOnPurpose(void);
+
+    // Camera lock (a recursive mutex). Held around every esp_camera_fb_get() / esp_camera_fb_return() pair, every
+    // esp_camera_sensor_get() use and esp_camera_init() / esp_camera_deinit(), so that /api/v1/diag?camera=deinit|init
+    // (httpd task) cannot free the driver's queues, frame buffers or sensor while the flow task uses them.
+    // Lock(): false if not taken within wait ticks.
+    bool Lock(TickType_t wait);
+    void Unlock(void);
     // The esp_camera_init() settings this class uses (XCLK frequency, LEDC timer / channel, pins, frame buffers)
     const camera_config_t *GetCameraConfig(void);
 
     void LightOnOff(bool status);
+    // Bench diagnostics (GET /api/v1/diag?led=off): from now until reboot LightOnOff() does nothing, so the flow,
+    // captures and the light handlers do not switch the flash LED on again. Call before stopping the LED.
+    void SetFlashLightDiagOff(void);
+    bool isFlashLightDiagOff(void);
     void LEDOnOff(bool status);
 
     esp_err_t setSensorDatenFromCCstatus(void);
@@ -120,4 +137,37 @@ public:
 };
 
 extern CCamera Camera;
+
+// How long camera users wait for the camera lock (longest holder: a capture with two 4 s esp_camera_fb_get()
+// timeouts and the HTTP send of the frame)
+#define CAMERA_LOCK_WAIT_MS 20000
+
+// Takes Camera.Lock() for its scope; check locked()
+class CameraLockGuard
+{
+public:
+    explicit CameraLockGuard(TickType_t wait = pdMS_TO_TICKS(CAMERA_LOCK_WAIT_MS)) : locked_(Camera.Lock(wait)) {}
+    ~CameraLockGuard()
+    {
+        if (locked_)
+        {
+            Camera.Unlock();
+        }
+    }
+    CameraLockGuard(const CameraLockGuard &) = delete;
+    CameraLockGuard &operator=(const CameraLockGuard &) = delete;
+    bool locked(void) const { return locked_; }
+    // Gives the lock back before the end of the scope
+    void unlock(void)
+    {
+        if (locked_)
+        {
+            Camera.Unlock();
+            locked_ = false;
+        }
+    }
+
+private:
+    bool locked_;
+};
 #endif

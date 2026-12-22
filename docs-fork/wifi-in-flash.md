@@ -117,12 +117,22 @@ context switch, see code/sdkconfig.defaults) has two more endpoints, code/main/s
   switch parts off until reboot (camera=init undoes camera=deinit); guarded as /api/v1/wifi?ps=
   (basic auth, else basic_auth_host_ok()); all values are checked before anything changes (400);
   they run in the order camera, sd, led, mdns, sntp, and `actions` gives each result and error code:
-  - `camera=deinit`: esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel) and the XCLK
-    LEDC timer paused; `camera=init`: PowerResetCamera() + InitCam() as at boot, then one frame grab.
-  - `sd=unmount`: every card partition unmounted (no flush, no card writes; partition 1 is read
-    only anyway), SDMMC host deinit, the slot's pins reset to GPIO inputs (CLK, CMD, D0, D3; D1 / D2
-    only in 4-line mode). The card stays unavailable until reboot.
-  - `led=off`: flash LED LEDC channel stopped (output low) and its timer paused.
+  - `camera=deinit`: waits for a running capture (camera lock, up to 20 s; else ESP_ERR_TIMEOUT and
+    nothing changed), then esp_camera_deinit() (I2S DMA, frame buffers, XCLK LEDC channel) and the
+    XCLK LEDC timer paused. Until `camera=init`, every capture (flow round, /capture, /stream, ...)
+    fails with one log line and no reboot; the flow rounds go on with an empty image.
+    `camera=init`: under the camera lock, PowerResetCamera() + InitCam() as at boot, then one frame
+    grab. Every esp_camera_fb_get() / fb_return() pair, sensor access and init / deinit holds the
+    camera lock, so neither can free the driver under the flow task.
+  - `sd=unmount`: under the card lock (waits up to 30 s for a card access): the card is marked
+    failed (partitions read as unmounted, FatFS calls fail with STA_NOINIT, raw I/O refused; no
+    flush, no card writes), SDMMC host deinit (card and module clock stopped), the slot's pins reset
+    to GPIO inputs (CLK, CMD, D0, D3; D1 / D2 only in 4-line mode): no SDMMC signals on the pins.
+    FatFS volumes, VFS paths and the card structure stay allocated (a task inside FatFS gets errors,
+    not freed memory). If the card stays busy for 30 s: ESP_ERR_TIMEOUT, the card is disabled but
+    the host keeps running; `sd=unmount` again finishes it. Until reboot.
+  - `led=off`: flash LED LEDC channel stopped (output low) and its timer paused; from then on
+    Camera.LightOnOff() does nothing (the flow and /lighton cannot turn it on), until reboot.
   - `mdns=off`: mdns_free(); `sntp=off`: esp_netif_sntp_deinit().
   - httpd cannot be switched off (it serves the request).
 
