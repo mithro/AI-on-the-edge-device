@@ -14,6 +14,9 @@
  *   at or above the [Syslog] Level are sent.
  * - At most SYSLOG_RATE_PER_S packets per second are sent (bursts of SYSLOG_RATE_BURST); lines
  *   over that are counted as dropped.
+ * - A packet the network stack cannot take right now (sendto ENOMEM: ARP lookup pending, WiFi TX
+ *   buffers full) is retried with a short backoff (send_retry.h); bursts pause 10 ms after every
+ *   8 packets. If sends keep failing, the sender stops and replays the unsent lines later.
  */
 
 #include <stdbool.h>
@@ -66,7 +69,12 @@ typedef struct {
                                 rate_limited */
     uint32_t rate_limited;   /* lines not sent because of the rate limit (also in dropped) */
     uint32_t busy;           /* lines lost because the ring lock was busy (or not ready) */
-    uint32_t send_errors;    /* sendto failures */
+    uint32_t send_errors;    /* lines not sent because sendto failed for good (refused, too
+                                big, or the line stalled the sender 3 times in a row) */
+    uint32_t send_retries;   /* sendto attempts retried after a transient error (ENOMEM while
+                                the ARP lookup is pending or the WiFi TX buffers are full) */
+    uint32_t send_stalls;    /* times the sender stopped because sends kept failing (retries used
+                                up, or no route); the unsent lines are replayed about 1 s later */
     uint32_t resolve_errors; /* host name lookups that failed */
     uint32_t ring_count;     /* lines in the ring now */
     uint32_t ring_used;      /* bytes of the ring in use */

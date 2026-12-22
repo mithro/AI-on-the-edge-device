@@ -515,6 +515,9 @@ served.
 - Sends every LogFile line at or above Level, with or without a card, after WiFi is up. Before
   WiFi/time is up, keep the last 32 lines in a RAM ring and send them once connected.
 - Non-blocking: a small queue and a task; drop and count on overflow; never block the flow.
+- A packet the network stack cannot take right now (sendto ENOMEM: ARP lookup pending, WiFi TX
+  buffers full) is retried with a short backoff, not dropped; see docs-fork/wifi-in-flash.md
+  "Remote syslog: boot replay and send errors".
 - Also expose the last ~16 KiB of log lines from RAM at `GET /api/v1/log/recent` (text/plain),
   so logs can be read with no card.
 

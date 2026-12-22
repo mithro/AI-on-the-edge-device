@@ -23,6 +23,7 @@
 #include "basic_auth.h"
 #include "log_ring.h"
 #include "rate_limit.h"
+#include "send_retry.h"
 #include "syslog_format.h"
 
 /* Note: nothing in this file may call LogFile (ClassLogFile calls us). Use ESP_LOGx only. */
@@ -38,6 +39,9 @@ constexpr TickType_t kLockTimeoutLog = pdMS_TO_TICKS(10);
 constexpr TickType_t kLockTimeoutReader = pdMS_TO_TICKS(200);
 constexpr uint32_t kTaskStack = 4096;
 constexpr int kBurst = 32;  /* records handled per burst before yielding */
+constexpr uint32_t kPaceEvery = 8;  /* packets sent in a row before a short pause (WiFi TX buffers: 16) */
+constexpr TickType_t kPaceDelay = 1;
+constexpr uint32_t kMaxStalls = 3;  /* a line that stalls the sender this often in a row is given up */
 constexpr size_t kTextCap = LogRing::kMaxTag + LogRing::kMaxMsg;
 constexpr int kInitWaitSteps = 100;                    /* x 10 ms: wait up to 1 s for init */
 constexpr TickType_t kInitWaitStep = pdMS_TO_TICKS(10);
@@ -71,6 +75,8 @@ std::atomic<uint32_t> s_dropped{0};
 std::atomic<uint32_t> s_rate_limited{0};
 std::atomic<uint32_t> s_busy{0};
 std::atomic<uint32_t> s_send_errors{0};
+std::atomic<uint32_t> s_send_retries{0};
+std::atomic<uint32_t> s_send_stalls{0};
 std::atomic<uint32_t> s_resolve_errors{0};
 
 void *alloc_prefer_psram(size_t n)
@@ -260,6 +266,9 @@ void sender_task(void *arg)
     LogRing::Cursor cur = {0, 0};  /* next record to send, valid while live */
     uint32_t replay_end = 0;
     syslogfmt::TokenBucket bucket(SYSLOG_RATE_PER_S, SYSLOG_RATE_BURST);
+    syslogfmt::StallGuard stall_guard(kMaxStalls);
+    syslogfmt::Pacer pacer(kPaceEvery);
+    const syslogfmt::RetryPolicy retry_policy;
     bool stack_logged = false;
 
     for (;;) {
@@ -369,6 +378,8 @@ void sender_task(void *arg)
         }
 
         int burst = 0;
+        bool stalled = false;
+        pacer.reset();
         for (;;) {
             LogRecord rec;
             bool have = false;
@@ -407,17 +418,55 @@ void sender_task(void *arg)
             line.replayed = seq_before(rec.seq, replay_end);
             size_t n = syslogfmt::format_packet(pkt, sizeof(pkt), cfg.format, line);
 
-            int r = sendto(sock, pkt, n, 0, reinterpret_cast<struct sockaddr *>(&addr),
-                           sizeof(addr));
-            if (r < 0) {
-                s_send_errors++;
-            }
-            else {
+            /* A packet lwIP or the WiFi driver cannot take right now (ENOMEM while the ARP lookup
+             * of a fresh boot is pending or the TX buffers are full) is retried with a short
+             * backoff, not dropped; see send_retry.h. The rate limit token was taken once above. */
+            uint32_t retries = 0;
+            int last_err = 0;
+            syslogfmt::SendOutcome out = syslogfmt::send_with_retry(
+                [&](int *err) {
+                    int r = sendto(sock, pkt, n, 0, reinterpret_cast<struct sockaddr *>(&addr),
+                                   sizeof(addr));
+                    if (r < 0) {
+                        *err = errno;
+                        return false;
+                    }
+                    return true;
+                },
+                [](int64_t us) {
+                    TickType_t t = pdMS_TO_TICKS((uint32_t)((us + 999) / 1000));
+                    vTaskDelay(t > 0 ? t : 1);
+                },
+                []() { return esp_timer_get_time(); }, retry_policy, &retries, &last_err);
+            s_send_retries += retries;
+
+            if (out == syslogfmt::SendOutcome::kSent) {
                 s_sent++;
                 if (line.replayed) {
                     s_replayed++;
                 }
+                stall_guard.sent();
+                if (pacer.after_send()) {
+                    vTaskDelay(kPaceDelay);  /* let the WiFi TX buffers and lwIP's queues drain */
+                }
+                continue;
             }
+            if (out == syslogfmt::SendOutcome::kStalled && !stall_guard.stalled(rec.seq)) {
+                /* No route, or the stack kept refusing: keep this line (and the ones after it)
+                 * for the replay once the sender is ready again, about a second from now. */
+                s_send_stalls++;
+                ESP_LOGW(TAG, "Send stalled (errno %d), retrying from line %u", last_err,
+                         (unsigned)rec.seq);
+                go_offline(rec.seq);
+                live = false;
+                stalled = true;
+                break;
+            }
+            s_send_errors++;  /* not sendable, or stalled the sender kMaxStalls times: skip it */
+        }
+        if (stalled && sock >= 0) {
+            close(sock);  /* a fresh socket next time (EBADF, ENOTSOCK, ...) */
+            sock = -1;
         }
         if (!stack_logged && s_sent.load() > 0) {
             /* Once, after the first burst that sent (resolve + socket + send done): stack headroom for the bench.
@@ -524,17 +573,19 @@ esp_err_t stats_handler(httpd_req_t *req)
     syslog_config_t cfg;
     syslog_get_config(&cfg);
 
-    char json[512];
+    char json[640];
     snprintf(json, sizeof(json),
              "{\"enabled\":%s,\"live\":%s,\"level\":%u,\"ring_level\":%u,"
              "\"lines\":%u,\"sent\":%u,\"replayed\":%u,\"not_replayed\":%u,"
              "\"dropped\":%u,\"rate_limited\":%u,\"busy\":%u,\"send_errors\":%u,"
+             "\"send_retries\":%u,\"send_stalls\":%u,"
              "\"resolve_errors\":%u,\"ring_count\":%u,\"ring_used\":%u,"
              "\"ring_bytes\":%u,\"rate_per_s\":%u,\"rate_burst\":%u}",
              cfg.enabled ? "true" : "false", st.live ? "true" : "false", (unsigned)cfg.level,
              (unsigned)st.ring_level, (unsigned)st.lines, (unsigned)st.sent,
              (unsigned)st.replayed, (unsigned)st.not_replayed, (unsigned)st.dropped,
              (unsigned)st.rate_limited, (unsigned)st.busy, (unsigned)st.send_errors,
+             (unsigned)st.send_retries, (unsigned)st.send_stalls,
              (unsigned)st.resolve_errors, (unsigned)st.ring_count, (unsigned)st.ring_used,
              (unsigned)SYSLOG_RING_BYTES, (unsigned)SYSLOG_RATE_PER_S,
              (unsigned)SYSLOG_RATE_BURST);
@@ -705,6 +756,8 @@ extern "C" void syslog_get_stats(syslog_stats_t *out)
     out->dropped = s_dropped.load();
     out->busy = s_busy.load();
     out->send_errors = s_send_errors.load();
+    out->send_retries = s_send_retries.load();
+    out->send_stalls = s_send_stalls.load();
     out->resolve_errors = s_resolve_errors.load();
     out->rate_limited = s_rate_limited.load();
     out->ring_level = s_ring_level.load();

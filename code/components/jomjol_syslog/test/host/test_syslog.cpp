@@ -1,4 +1,5 @@
-// Host tests for syslog_format.cpp and log_ring.cpp.
+// Host tests for syslog_format.cpp, log_ring.cpp, rate_limit.h and send_retry.h.
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,7 @@
 
 #include "log_ring.h"
 #include "rate_limit.h"
+#include "send_retry.h"
 #include "syslog_config.h"
 #include "syslog_format.h"
 
@@ -590,6 +592,334 @@ static void test_rate_limit()
     CHECK(!b.take(t - 5000000));
 }
 
+// ---- send_retry.h ----
+
+// A model of what lwIP + the ESP32 WiFi driver do with a burst of UDP packets right after boot
+// (ESP-IDF 5.3, ESP_LWIP_ARP): the first packet to a host not yet in the ARP cache starts an ARP
+// lookup; while it is pending at most 3 packets are queued (ARP_QUEUE_LEN) and the rest get ENOMEM.
+// Once resolved, packets go to the WiFi TX buffers (16 static), which drain at one packet per
+// drain_us; a full buffer also gives ENOMEM. Each sendto() takes send_cost_us.
+struct FakeNet {
+    int64_t t = 0;
+    int64_t arp_delay_us = 30000;
+    int64_t drain_us = 1000;
+    int64_t send_cost_us = 200;
+    int tx_slots = 16;
+    bool arp_known = false;
+    int64_t arp_done_at = -1;
+    int arp_queued = 0;
+    std::vector<int64_t> tx;  // times queued packets leave the TX buffers
+    int delivered = 0;
+    int calls = 0;
+    int forced_err = 0;        // if non-zero, every send fails with it until forced_until
+    int64_t forced_until = 0;
+
+    void advance(int64_t us) { t += us; }
+    bool send(int *err)
+    {
+        calls++;
+        t += send_cost_us;
+        if (forced_err != 0 && t < forced_until) {
+            *err = forced_err;
+            return false;
+        }
+        if (!arp_known) {
+            if (arp_done_at < 0) {
+                arp_done_at = t + arp_delay_us;
+            }
+            if (t >= arp_done_at) {
+                arp_known = true;
+                delivered += arp_queued;  // the queued ones go out on the reply
+                arp_queued = 0;
+            }
+            else if (arp_queued >= 3) {
+                *err = ENOMEM;
+                return false;
+            }
+            else {
+                arp_queued++;
+                return true;
+            }
+        }
+        // TX buffers: drop the ones that left.
+        std::vector<int64_t> left;
+        for (int64_t d : tx) {
+            if (d > t) {
+                left.push_back(d);
+            }
+        }
+        tx.swap(left);
+        if ((int)tx.size() >= tx_slots) {
+            *err = ENOMEM;
+            return false;
+        }
+        int64_t start = tx.empty() ? t : tx.back();
+        tx.push_back(start + drain_us);
+        delivered++;
+        return true;
+    }
+};
+
+static syslogfmt::SendOutcome fake_send(FakeNet &net, const syslogfmt::RetryPolicy &p,
+                                        uint32_t *retries, int *last_err = nullptr)
+{
+    return syslogfmt::send_with_retry([&](int *err) { return net.send(err); },
+                                      [&](int64_t us) { net.advance(us); },
+                                      [&]() { return net.t; }, p, retries, last_err);
+}
+
+static void test_send_classify()
+{
+    using syslogfmt::SendAction;
+    using syslogfmt::classify_send_errno;
+    CHECK(classify_send_errno(ENOMEM) == SendAction::kRetry);
+    CHECK(classify_send_errno(ENOBUFS) == SendAction::kRetry);
+    CHECK(classify_send_errno(EAGAIN) == SendAction::kRetry);
+    CHECK(classify_send_errno(EWOULDBLOCK) == SendAction::kRetry);
+    CHECK(classify_send_errno(EINTR) == SendAction::kRetry);
+    CHECK(classify_send_errno(-1) == SendAction::kRetry);  // lwIP ERR_IF
+    CHECK(classify_send_errno(EHOSTUNREACH) == SendAction::kOffline);
+    CHECK(classify_send_errno(ENETUNREACH) == SendAction::kOffline);
+    CHECK(classify_send_errno(EBADF) == SendAction::kOffline);
+    // A closed port (ICMP port unreachable) never stops the replay: that line only.
+    CHECK(classify_send_errno(ECONNREFUSED) == SendAction::kSkip);
+    CHECK(classify_send_errno(EMSGSIZE) == SendAction::kSkip);
+    CHECK(classify_send_errno(EINVAL) == SendAction::kSkip);
+    CHECK(classify_send_errno(EIO) == SendAction::kSkip);  // lwIP ERR_ARG
+}
+
+static void test_send_with_retry()
+{
+    syslogfmt::RetryPolicy p;
+    uint32_t retries = 0;
+    int last_err = 0;
+
+    // Fails twice with ENOMEM, then works.
+    int n = 0;
+    int64_t t = 0;
+    auto flaky = [&](int *err) {
+        if (++n <= 2) {
+            *err = ENOMEM;
+            return false;
+        }
+        return true;
+    };
+    auto sleep = [&](int64_t us) { t += us; };
+    auto now = [&]() { return t; };
+    CHECK(syslogfmt::send_with_retry(flaky, sleep, now, p, &retries, &last_err) ==
+          syslogfmt::SendOutcome::kSent);
+    CHECK(retries == 2 && n == 3 && last_err == ENOMEM);
+    CHECK(t == p.first_us + 2 * p.first_us);  // 10 ms, then 20 ms
+
+    // Always ENOMEM: gives up (stall) within the budget, with doubling waits capped at max_us.
+    retries = 0;
+    t = 0;
+    n = 0;
+    auto never = [&](int *err) {
+        n++;
+        *err = ENOMEM;
+        return false;
+    };
+    CHECK(syslogfmt::send_with_retry(never, sleep, now, p, &retries, &last_err) ==
+          syslogfmt::SendOutcome::kStalled);
+    CHECK(t <= p.budget_us && t > p.budget_us - p.max_us);
+    CHECK(retries == (uint32_t)n - 1 && retries > 5);
+
+    // Closed port: that line is skipped at once, no retry.
+    retries = 0;
+    t = 0;
+    auto refused = [&](int *err) {
+        *err = ECONNREFUSED;
+        return false;
+    };
+    CHECK(syslogfmt::send_with_retry(refused, sleep, now, p, &retries, &last_err) ==
+          syslogfmt::SendOutcome::kSkipped);
+    CHECK(retries == 0 && t == 0 && last_err == ECONNREFUSED);
+
+    // No route: stall at once (the line is kept for the replay).
+    auto noroute = [&](int *err) {
+        *err = EHOSTUNREACH;
+        return false;
+    };
+    CHECK(syslogfmt::send_with_retry(noroute, sleep, now, p, &retries, &last_err) ==
+          syslogfmt::SendOutcome::kStalled);
+    CHECK(retries == 0 && t == 0);
+
+    // A transient error that turns into a permanent one: skipped, after the retries so far.
+    n = 0;
+    auto mixed = [&](int *err) {
+        *err = ++n < 3 ? ENOMEM : EMSGSIZE;
+        return false;
+    };
+    CHECK(syslogfmt::send_with_retry(mixed, sleep, now, p, &retries, &last_err) ==
+          syslogfmt::SendOutcome::kSkipped);
+    CHECK(retries == 2 && last_err == EMSGSIZE);
+}
+
+static void test_send_boot_replay()
+{
+    // The bench case (build d172c0c): 32 replayed lines in one burst right after boot, the first
+    // packet starting the ARP lookup. Without retries (old behaviour: every error drops the line)
+    // only the 3 packets lwIP queues on the pending ARP entry go out.
+    {
+        FakeNet net;
+        syslogfmt::RetryPolicy none;
+        none.budget_us = 0;
+        int sent = 0, errors = 0;
+        for (int i = 0; i < 32; i++) {
+            uint32_t r = 0;
+            if (fake_send(net, none, &r) == syslogfmt::SendOutcome::kSent) {
+                sent++;
+            }
+            else {
+                errors++;
+            }
+        }
+        CHECK(sent == 3 && errors == 29);
+    }
+    // With retries and pacing (as the sender does): all 32 go out, once each, in order.
+    for (int64_t arp_delay : {5000LL, 30000LL, 300000LL}) {
+        FakeNet net;
+        net.arp_delay_us = arp_delay;
+        syslogfmt::RetryPolicy p;
+        syslogfmt::Pacer pacer(8);
+        uint32_t retries = 0;
+        int sent = 0;
+        for (int i = 0; i < 32; i++) {
+            if (fake_send(net, p, &retries) == syslogfmt::SendOutcome::kSent) {
+                sent++;
+                if (pacer.after_send()) {
+                    net.advance(10000);
+                }
+            }
+        }
+        // Lines still queued on the ARP entry go out with the reply.
+        net.advance(arp_delay);
+        uint32_t r2 = 0;
+        CHECK(fake_send(net, p, &r2) == syslogfmt::SendOutcome::kSent);
+        CHECK(sent == 32 && net.delivered == 33 && retries > 0);
+    }
+    // ARP known, but the WiFi TX buffers drain slowly (modem sleep): a burst of 100 (the rate limit
+    // burst) without pacing still all goes out, by retrying.
+    {
+        FakeNet net;
+        net.arp_known = true;
+        net.drain_us = 5000;
+        syslogfmt::RetryPolicy p;
+        uint32_t retries = 0;
+        int sent = 0;
+        for (int i = 0; i < 100; i++) {
+            sent += fake_send(net, p, &retries) == syslogfmt::SendOutcome::kSent ? 1 : 0;
+        }
+        CHECK(sent == 100 && net.delivered == 100 && retries > 0);
+    }
+}
+
+static void test_stall_guard_and_pacer()
+{
+    syslogfmt::StallGuard g(3);
+    CHECK(!g.stalled(7));
+    CHECK(!g.stalled(7));
+    CHECK(g.stalled(7));    // third stall in a row on line 7: give it up
+    CHECK(!g.stalled(7));   // counting starts again
+    CHECK(!g.stalled(8));   // another line: count restarts
+    CHECK(!g.stalled(8));
+    g.sent();               // something went out: the network works
+    CHECK(!g.stalled(8));
+    CHECK(!g.stalled(8));
+    CHECK(g.stalled(8));
+    syslogfmt::StallGuard g1(0);  // treated as 1
+    CHECK(g1.stalled(1));
+
+    syslogfmt::Pacer pc(8);
+    int pauses = 0;
+    for (int i = 0; i < 32; i++) {
+        pauses += pc.after_send() ? 1 : 0;
+    }
+    CHECK(pauses == 4);
+    for (int i = 0; i < 5; i++) {
+        pc.after_send();
+    }
+    pc.reset();
+    for (int i = 0; i < 7; i++) {
+        CHECK(!pc.after_send());
+    }
+    CHECK(pc.after_send());
+}
+
+// The sender's loop (syslog.cpp) over a real LogRing: a stall keeps the line and the ones after it
+// in the ring (s_unsent_from), and the next replay sends them, so every line goes out exactly once
+// even when the network refuses packets for longer than the retry budget.
+static void test_send_stall_replay()
+{
+    const size_t cap = 8192;
+    std::vector<uint8_t> buf(cap);
+    char text[LogRing::kMaxTag + LogRing::kMaxMsg];
+    LogRing ring;
+    CHECK(ring.init(buf.data(), cap, 1));
+    for (int i = 0; i < 20; i++) {
+        std::string m = std::to_string(i);
+        ring.append(3, true, 0, 0, "T", 1, m.c_str(), m.size());
+    }
+    FakeNet net;
+    net.arp_known = true;
+    net.forced_err = ENOMEM;
+    net.forced_until = 5000000;  // the stack refuses everything for 5 s (longer than the budget)
+    syslogfmt::RetryPolicy p;
+    syslogfmt::StallGuard guard(3);
+    std::vector<int> got;
+    uint32_t unsent_from = 1;
+    int stalls = 0, errors = 0;
+    for (int round = 0; round < 20 && got.size() < 20; round++) {
+        uint32_t elig = 0, skipped = 0;
+        LogRing::Cursor cur = ring.replay_start(unsent_from, 32, 3, &elig, &skipped);
+        CHECK(skipped == 0);
+        LogRecord rec;
+        bool stalled = false;
+        while (ring.next(&cur, &rec, text, sizeof(text))) {
+            uint32_t r = 0;
+            syslogfmt::SendOutcome o = fake_send(net, p, &r);
+            if (o == syslogfmt::SendOutcome::kSent) {
+                got.push_back(atoi(std::string(rec.msg, rec.msg_len).c_str()));
+                guard.sent();
+                continue;
+            }
+            if (o == syslogfmt::SendOutcome::kStalled && !guard.stalled(rec.seq)) {
+                stalls++;
+                unsent_from = rec.seq;
+                stalled = true;
+                break;
+            }
+            errors++;
+        }
+        if (!stalled) {
+            unsent_from = ring.next_seq();
+        }
+        net.advance(1000000);  // the sender retries about a second later
+    }
+    CHECK(stalls >= 1 && errors == 0);
+    CHECK(got.size() == 20);
+    for (size_t i = 0; i < got.size(); i++) {
+        CHECK(got[i] == (int)i);
+    }
+
+    // A line that can never be sent (e.g. no route to the host for ever) is given up after 3 stalls,
+    // so the sender does not stop for ever on it.
+    FakeNet dead;
+    dead.arp_known = true;
+    dead.forced_err = EHOSTUNREACH;
+    dead.forced_until = INT64_MAX;
+    syslogfmt::StallGuard g2(3);
+    int gave_up = 0;
+    for (int round = 0; round < 3; round++) {
+        uint32_t r = 0;
+        if (fake_send(dead, p, &r) == syslogfmt::SendOutcome::kStalled && g2.stalled(42)) {
+            gave_up++;
+        }
+    }
+    CHECK(gave_up == 1);
+}
+
 int main()
 {
     setenv("TZ", "UTC", 1);
@@ -605,6 +935,11 @@ int main()
     test_cursor();
     test_replay();
     test_rate_limit();
+    test_send_classify();
+    test_send_with_retry();
+    test_send_boot_replay();
+    test_stall_guard_and_pacer();
+    test_send_stall_replay();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

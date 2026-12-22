@@ -825,6 +825,44 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   /api/v1/image endpoints) for new endpoints; failed registrations in server_main.cpp (incl. the
   catch-all /*, registered last) are logged.
 
+## Remote syslog: boot replay and send errors (bench, 22 Dec 2026)
+Bench finding (build d172c0c, [Syslog] to 10.1.90.1:5514 UDP, RFC 3164 and 5424): after each boot
+/api/v1/log/stats showed sent 12, send_errors 28, replayed 3: of the up to 32 lines replayed at
+boot only 3 went out.
+
+Cause: the sender sent the whole replay in one burst and counted every failed sendto() as a lost
+line. Right after boot the first packet to the syslog host starts an ARP lookup; ESP-IDF's lwIP
+(ESP_LWIP_ARP in etharp.c) queues at most ARP_QUEUE_LEN = 3 packets on the pending entry and
+answers the rest with ERR_MEM (sendto ENOMEM). So exactly 3 replayed lines were sent and the other
+28 dropped (the other 9 sent were, presumably, later live lines). The WiFi driver's 16 static TX buffers give
+the same ENOMEM when a burst outruns them (wlanif.c maps ESP_ERR_NO_MEM to ERR_MEM). Not the cause:
+the socket is not connect()ed (plain sendto) and lwIP only counts an ICMP port unreachable from the
+host's firewall, it never makes a send fail; the sender also waits for an IP address (and up to
+60 s for SNTP) before the replay.
+
+Fix (jomjol_syslog/send_retry.h, used by sender_task in syslog.cpp):
+- sendto() errors are classified: ENOMEM, ENOBUFS, EAGAIN/EWOULDBLOCK, EINTR, EINPROGRESS,
+  EALREADY and lwIP's low-level netif error (errno -1) are transient: the same packet is retried
+  after 10, 20, 40, 80, 160, 160 ... ms, for up to 2 s. EHOSTUNREACH, ENETUNREACH, ENETDOWN,
+  ENOTCONN, EBADF, ENOTSOCK, EPIPE mean no route / unusable socket. Anything else (ECONNREFUSED,
+  should a stack report a closed port, EMSGSIZE, EINVAL, EIO) skips that line only and the replay
+  goes on.
+- If the retries run out, or there is no route, the sender stalls: it goes offline at that line
+  (kept in the RAM ring), closes the socket and about a second later replays from it (at most the
+  last 32 lines, as at boot). A line that stalls the sender 3 times in a row with nothing sent in
+  between is given up (send_errors), so one line cannot stop syslog for ever.
+- Bursts pause one tick (10 ms) after every 8 packets sent, so a replay or a busy moment does not
+  fill the 16 WiFi TX buffers.
+- The rate limit is unchanged: one token per line, taken once before the first try (retries take
+  none); 50 packets/s on average, bursts of 100, lines over it counted as rate_limited and dropped.
+- /api/v1/log/stats: send_errors now counts lines given up; new send_retries (attempts retried after
+  a transient error) and send_stalls (times the sender stopped and replays later).
+- Packets lwIP queues on a pending ARP entry count as sent; if the host never answers ARP they are
+  lost without an error (lwIP gives none).
+- Host tests (test/host/run_tests.sh): a model of lwIP's 3-packet ARP queue and 16 TX buffers
+  reproduces the bench numbers without retries (3 of 32 sent) and shows all 32 replayed lines going
+  out once, in order, with them; stalls longer than the retry budget lose no line.
+
 ## MQTT at boot
 Upstream only calls MQTT_Configure from ClassFlowMQTT (inside the flow), so with
 the flow skipped there is no MQTT. Add a boot-time path: read the [MQTT] section of

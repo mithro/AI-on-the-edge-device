@@ -1,5 +1,6 @@
 #!/bin/bash
-# Host unit tests for the pure parts of jomjol_syslog (formatting, config parsing, log ring).
+# Host unit tests for the pure parts of jomjol_syslog (formatting, config parsing, log ring,
+# rate limit, send retries: send_retry.h).
 # Usage: code/components/jomjol_syslog/test/host/run_tests.sh
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
