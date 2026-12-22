@@ -321,7 +321,8 @@ static esp_err_t tasks_api_handler(httpd_req_t *req)
  *                  with one log line and no reboot; the flow rounds go on with an empty image
  *   camera=init    under the camera lock: PowerResetCamera() + Camera.InitCam() (the boot path, XCLK timer resumed,
  *                  the configured sensor settings applied again) + one frame grab; the camera then runs until
- *                  the next capture powers it down (idle power-down on)
+ *                  the next capture powers it down (idle power-down on). Power reset and init run under the
+ *                  camera wake-in-progress marker (a crash there counts as a failed camera wake at the next boot)
  *   xclk_mhz=N     camera clock 8, 10 or 20 MHz until reboot (wins over config.ini CamXclkFreq and the camera
  *                  wake reboot-loop guard): a running camera is re-initialised now at N MHz ("applied":"now"), a
  *                  powered-down one uses it at the next wake ("next_wake")
@@ -374,8 +375,12 @@ static void diag_camera(std::string &out, bool init)
     {
         CameraLockGuard lock;
         if (lock.locked()) {
-            PowerResetCamera();   // as at boot (main.cpp): power down line low-high-low, 2 s
-            err = Camera.InitCam();
+            {
+                // A runtime re-init: a crash in the power reset or the init counts as a failed camera wake
+                WakeInProgress marker;
+                PowerResetCamera();   // as at boot (main.cpp): power down line low-high-low, 2 s
+                err = Camera.InitCam();
+            }
             if (err == ESP_OK) {
                 fb_ok = Camera.testCamera();
             }

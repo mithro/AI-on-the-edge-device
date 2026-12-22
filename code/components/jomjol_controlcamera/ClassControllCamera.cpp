@@ -123,12 +123,14 @@ static volatile int maxWakeMs = 0;
 // idle mode and XCLK back on at runtime (probation). The count is still kept, so a wake failure that reboots again
 // (count + 1) brings the next boot straight back to fallback. After the same period in probation it is cleared.
 // A wake can fail by crashing the board (ESP32-CAMs brown out when the camera powers up), which sets no flag. So a
-// wake-in-progress marker (RTC_NOINIT) is set while a wake runs (WakeInProgress in wakeLocked(), and around the first
-// frame grab of a flow capture right after a wake); a crash reset (panic, interrupt / task / other watchdog, brownout)
+// wake-in-progress marker (RTC_NOINIT) is set while a wake runs (WakeInProgress in wakeLocked(), in the runtime
+// re-inits SetXclkMHz() and /api/v1/diag camera=init, and around the first frame grab after a wake (any capture path)
+// in grabFrameLocked(), not its settle wait); a crash reset (panic, interrupt / task / other watchdog, brownout)
 // that was not a planned reboot with the marker set raises the count by one at the next boot
 // (cameraWakeGuardCrashInWake()) and counts as a guard reboot for that boot, so wake crashes reach the fallback after
-// CAMERA_WAKE_GUARD_REBOOTS in a row like guard reboots. A crash outside a wake does not raise the count; with the
-// count at CAMERA_WAKE_GUARD_REBOOTS or more it boots into fallback instead of probation
+// CAMERA_WAKE_GUARD_REBOOTS in a row like guard reboots. The count saturates at CAMERA_WAKE_GUARD_COUNT_MAX. The boot
+// decision is cameraWakeGuardBoot() (camera_wake_check.cpp, host-tested). A crash outside a wake does not raise the
+// count; with the count at CAMERA_WAKE_GUARD_REBOOTS or more it boots into fallback instead of probation
 // (cameraWakeGuardCountsAsGuardReboot(): backstop for a wake crash the marker missed, also for an unrelated crash).
 // An ordinary reboot (config save, OTA, /reboot: planned, no flag) in fallback or probation boots into probation
 // (cameraWakeGuardBootMode()): the fallback's 24 h do not start again. Outside fallback and probation a flow round with
@@ -140,29 +142,30 @@ typedef struct
     uint32_t reboots;   // reboots in a row caused by failed camera wakes
     uint32_t check;
 } camera_wake_guard_t;
-static RTC_NOINIT_ATTR camera_wake_guard_t camWakeGuard;
+static RTC_NOINIT_ATTR volatile camera_wake_guard_t camWakeGuard;
 typedef struct
 {
     uint32_t magic;     // CAMERA_WAKE_GUARD_REBOOT_MAGIC: the coming reboot is a guard reboot
     uint32_t check;     // CAMERA_WAKE_GUARD_REBOOT_CHECK
 } camera_wake_guard_reboot_t;
-static RTC_NOINIT_ATTR camera_wake_guard_reboot_t camWakeGuardReboot;
+static RTC_NOINIT_ATTR volatile camera_wake_guard_reboot_t camWakeGuardReboot;
 typedef struct
 {
     uint32_t magic;     // CAMERA_WAKE_IN_PROGRESS_MAGIC: a camera wake is running
     uint32_t check;     // CAMERA_WAKE_IN_PROGRESS_CHECK
 } camera_wake_in_progress_t;
-static RTC_NOINIT_ATTR camera_wake_in_progress_t camWakeInProgress;
+static RTC_NOINIT_ATTR volatile camera_wake_in_progress_t camWakeInProgress;
 static int wakeInProgressDepth = 0;         // nested WakeInProgress scopes (camera lock held: one task at a time)
 static bool guardBootStateRead = false;     // ReadWakeGuardBootState() done (this boot)
 static bool guardRebootAtBoot = false;      // this boot follows a guard reboot (flag was set)
-static bool plannedRebootAtBoot = false;    // getIsPlannedReboot() at boot
+static camera_wake_guard_boot_t guardBootMode = CAMERA_WAKE_GUARD_BOOT_NORMAL; // cameraWakeGuardBoot() at boot
 static bool crashResetAtBoot = false;       // this boot follows an unplanned crash reset (with the count at
                                             // CAMERA_WAKE_GUARD_REBOOTS or more: fallback, not probation)
 static bool wakeCrashAtBoot = false;        // this boot follows an unplanned crash during a camera wake (count + 1)
 static int resetReasonAtBoot = 0;           // esp_reset_reason() of this boot (log line, diag)
 
-// cameraWakeGuardResetIsCrash() (camera_wake_check.h, no ESP-IDF) mirrors these reset reasons
+// cameraWakeGuardResetIsCrash() and cameraWakeGuardBoot() (camera_wake_check.h, no ESP-IDF) mirror these reset reasons
+static_assert((int)ESP_RST_POWERON == CAMERA_WAKE_RST_POWERON, "esp_reset_reason_t changed");
 static_assert((int)ESP_RST_PANIC == CAMERA_WAKE_RST_PANIC, "esp_reset_reason_t changed");
 static_assert((int)ESP_RST_INT_WDT == CAMERA_WAKE_RST_INT_WDT, "esp_reset_reason_t changed");
 static_assert((int)ESP_RST_TASK_WDT == CAMERA_WAKE_RST_TASK_WDT, "esp_reset_reason_t changed");
@@ -184,12 +187,16 @@ static uint32_t wakeGuardCheckValue(uint32_t reboots)
 
 static uint32_t wakeGuardRead(void)
 {
-    if ((camWakeGuard.magic != CAMERA_WAKE_GUARD_MAGIC) || (camWakeGuard.check != wakeGuardCheckValue(camWakeGuard.reboots)) ||
-        (camWakeGuard.reboots > 1000))
+    // One read of each field (volatile RTC memory)
+    const uint32_t magic = camWakeGuard.magic;
+    const uint32_t reboots = camWakeGuard.reboots;
+    const uint32_t check = camWakeGuard.check;
+    if ((magic != CAMERA_WAKE_GUARD_MAGIC) || (check != wakeGuardCheckValue(reboots)) ||
+        (reboots > CAMERA_WAKE_GUARD_COUNT_MAX))
     {
         return 0;
     }
-    return camWakeGuard.reboots;
+    return reboots;
 }
 
 static void wakeGuardWrite(uint32_t reboots)
@@ -211,33 +218,22 @@ static void wakeInProgressMarkerSet(bool set)
     camWakeInProgress.check = set ? CAMERA_WAKE_IN_PROGRESS_CHECK : 0;
 }
 
-// Wake-in-progress marker (RTC memory) set for the life of this object: a crash reset meanwhile raises the
-// wake-failure reboot count at the next boot (ReadWakeGuardBootState()). Nests (grabFrameLocked() can wake again inside
-// the capture's scope): only the outermost scope clears the marker. active false: does nothing. Camera lock held by the
-// caller.
-class WakeInProgress
+// WakeInProgress (ClassControllCamera.h): wake-in-progress marker set for the life of the object, nested scopes counted
+WakeInProgress::WakeInProgress(bool active) : active_(active)
 {
-public:
-    explicit WakeInProgress(bool active = true) : active_(active)
+    if (active_ && (wakeInProgressDepth++ == 0))
     {
-        if (active_ && (wakeInProgressDepth++ == 0))
-        {
-            wakeInProgressMarkerSet(true);
-        }
+        wakeInProgressMarkerSet(true);
     }
-    ~WakeInProgress()
-    {
-        if (active_ && (--wakeInProgressDepth == 0))
-        {
-            wakeInProgressMarkerSet(false);
-        }
-    }
-    WakeInProgress(const WakeInProgress &) = delete;
-    WakeInProgress &operator=(const WakeInProgress &) = delete;
+}
 
-private:
-    const bool active_;
-};
+WakeInProgress::~WakeInProgress()
+{
+    if (active_ && (--wakeInProgressDepth == 0))
+    {
+        wakeInProgressMarkerSet(false);
+    }
+}
 
 // esp32-camera internals used by the light idle power-down (driver/private_include/cam_hal.h and xclk.h; not in the
 // component's public headers). cam_stop(): VSYNC interrupt off, I2S receive and DMA stopped. cam_start(): VSYNC
@@ -839,28 +835,40 @@ static void waitSettledLocked(void)
 // With the camera lock held, the camera awake: settle wait, then a frame (the first one is dropped: it may be one
 // queued before a power-down or exposed before the settings). If no frame comes right after a light wake, the
 // driver is re-initialised once (full wake) and tried again. NULL: no frame.
+// The capture paths (flow, /capture, CaptureToFile, /stream's first frame) grab through this (DiagBurst() and
+// testCamera() mark their first grab the same way): the first frame grab after a wake or (re)init runs under the
+// wake-in-progress marker (WakeInProgress), the settle wait before it does not.
 static camera_fb_t *grabFrameLocked(const char *who)
 {
+    // Just woken or (re)initialised, no frame since (read before waitSettledLocked() clears wakeDoneUs)
+    const bool justWoken = (wakeDoneUs != 0) || freshLightWake;
     waitSettledLocked(); // after a wake: exposure / gain / white balance settle first
 
-    camera_fb_t *fb = esp_camera_fb_get();
-    esp_camera_fb_return(fb);
-    fb = esp_camera_fb_get();
-
-    if (!fb && freshLightWake)
+    camera_fb_t *fb = NULL;
+    bool rewoken = false;
     {
-        lightWakeFallbackCount = lightWakeFallbackCount + 1;
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": no frame after a light camera wake, "
-                                                                  "re-initialising the camera");
-        freshLightWake = false;
-        idleSleepMode = CAMERA_IDLE_FULL; // the wake below re-initialises the driver
-        if (wakeLocked(who))
+        WakeInProgress marker(justWoken); // a crash in the first grab after a wake is a failed wake too
+        fb = esp_camera_fb_get();
+        esp_camera_fb_return(fb);
+        fb = esp_camera_fb_get();
+
+        if (!fb && freshLightWake)
         {
-            waitSettledLocked();
-            fb = esp_camera_fb_get();
-            esp_camera_fb_return(fb);
-            fb = esp_camera_fb_get();
+            lightWakeFallbackCount = lightWakeFallbackCount + 1;
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": no frame after a light camera wake, "
+                                                                      "re-initialising the camera");
+            freshLightWake = false;
+            idleSleepMode = CAMERA_IDLE_FULL; // the wake below re-initialises the driver
+            rewoken = wakeLocked(who);        // its own marker (nested in this one)
         }
+    }
+    if (rewoken)
+    {
+        waitSettledLocked();
+        WakeInProgress marker; // first grab after that re-init
+        fb = esp_camera_fb_get();
+        esp_camera_fb_return(fb);
+        fb = esp_camera_fb_get();
     }
     freshLightWake = false;
     return fb;
@@ -1001,41 +1009,29 @@ void CCamera::ReadWakeGuardBootState(void)
     }
     guardBootStateRead = true;
     resetReasonAtBoot = (int)esp_reset_reason();
-    if (resetReasonAtBoot == ESP_RST_POWERON)
-    {
-        // RTC memory is not kept over a power-on (its content is random): start counting from 0, no guard reboot,
-        // flag and wake marker ignored
-        wakeGuardWrite(0);
-        guardRebootAtBoot = false;
-        plannedRebootAtBoot = false;
-        crashResetAtBoot = false;
-        wakeCrashAtBoot = false;
-    }
-    else
-    {
-        guardRebootAtBoot = cameraWakeGuardRebootFlagValid(camWakeGuardReboot.magic, camWakeGuardReboot.check);
-        // getIsPlannedReboot(): CheckIsPlannedReboot() runs before this in app_main (main.cpp), else it reads false
-        plannedRebootAtBoot = getIsPlannedReboot();
-        // An unplanned crash, flag aside (CheckWakeRebootGuard(): fallback instead of probation at the count)
-        crashResetAtBoot = cameraWakeGuardCountsAsGuardReboot(false, plannedRebootAtBoot, resetReasonAtBoot);
-        // An unplanned crash during a camera wake: a failed wake, counted now (no flag was set before it)
-        wakeCrashAtBoot =
-            cameraWakeGuardCrashInWake(cameraWakeInProgressMarkerValid(camWakeInProgress.magic, camWakeInProgress.check),
-                                       plannedRebootAtBoot, resetReasonAtBoot);
-        if (wakeCrashAtBoot)
-        {
-            wakeGuardWrite(wakeGuardRead() + 1);
-        }
-    }
+    // Power-on: RTC memory is not kept (its content is random), so cameraWakeGuardBoot() ignores count, flag and
+    // marker and starts counting from 0. Otherwise a crash during a camera wake (marker set, unplanned crash reset)
+    // is a failed wake, counted now (no flag was set before it), saturated.
+    // getIsPlannedReboot(): CheckIsPlannedReboot() runs before this in app_main (main.cpp), else it reads false
+    const camera_wake_guard_boot_state_t st = cameraWakeGuardBoot(
+        wakeGuardRead(), cameraWakeGuardRebootFlagValid(camWakeGuardReboot.magic, camWakeGuardReboot.check),
+        cameraWakeInProgressMarkerValid(camWakeInProgress.magic, camWakeInProgress.check), getIsPlannedReboot(),
+        resetReasonAtBoot);
+    wakeGuardWrite(st.count);
+    guardRebootAtBoot = st.guardReboot;
+    crashResetAtBoot = st.crashReset; // with the count at the limit: fallback instead of probation
+    wakeCrashAtBoot = st.wakeCrash;
+    guardBootMode = st.mode;
     // Consumed: a later reboot of any kind must not look like a guard reboot or a crash in a wake
     wakeGuardRebootFlagSet(false);
     wakeInProgressMarkerSet(false);
+    // For /api/v1/diag also on boots that never reach CheckWakeRebootGuard() (PSRAM failure paths)
+    guardRebootsAtBoot = st.count;
 }
 
 void CCamera::CheckWakeRebootGuard(void)
 {
     ReadWakeGuardBootState(); // no-op if app_main did it already (it does, first thing)
-    guardRebootsAtBoot = wakeGuardRead();
     if (wakeCrashAtBoot) // ReadWakeGuardBootState() runs before logging is up: its one line here, in any mode
     {
         LogFile.WriteToFile(ESP_LOG_WARN, TAG, "This boot follows a crash during a camera wake (reset reason " +
@@ -1043,11 +1039,9 @@ void CCamera::CheckWakeRebootGuard(void)
                                                    "): counted as a failed camera wake, camera wake reboot count now " +
                                                    std::to_string(guardRebootsAtBoot));
     }
-    // A guard reboot (flag), or an unplanned crash reset (a crash in a wake raised the count already; any other one
-    // is the backstop: fallback instead of probation at the count)
-    const camera_wake_guard_boot_t bootMode = cameraWakeGuardBootMode(
-        guardRebootsAtBoot,
-        cameraWakeGuardCountsAsGuardReboot(guardRebootAtBoot, plannedRebootAtBoot, resetReasonAtBoot));
+    // cameraWakeGuardBoot() at boot: fallback for a guard reboot (flag) or an unplanned crash reset (a crash in a wake
+    // raised the count already; any other one is the backstop: fallback instead of probation) at the count
+    const camera_wake_guard_boot_t bootMode = guardBootMode;
     if (bootMode == CAMERA_WAKE_GUARD_BOOT_NORMAL)
     {
         return;
@@ -1179,7 +1173,8 @@ esp_err_t CCamera::SetXclkMHz(int mhz, bool diagOverride, bool *appliedNow)
         return ESP_OK; // used at the next init / wake
     }
 
-    // Running at another clock: re-init now
+    // Running at another clock: re-init now (a runtime re-init: a crash in it counts as a failed wake)
+    WakeInProgress marker;
     esp_err_t err = driverInitLocked();
     if (err != ESP_OK)
     {
@@ -1287,13 +1282,19 @@ esp_err_t CCamera::DiagBurst(int n, camera_burst_frame_t *frames, int *wake_ms, 
     {
         *wake_ms = (int)msSince(t0);
     }
+    // Just woken or (re)initialised, no frame since: the first grab runs under the wake marker (as in grabFrameLocked())
+    const bool justWoken = (wakeDoneUs != 0) || freshLightWake;
     freshLightWake = false;
     esp_err_t res = ESP_OK;
     const int64_t tb = esp_timer_get_time();
     for (int i = 0; i < n; i++)
     {
         const int64_t tf = esp_timer_get_time();
-        camera_fb_t *fb = esp_camera_fb_get();
+        camera_fb_t *fb;
+        {
+            WakeInProgress marker(justWoken && (i == 0));
+            fb = esp_camera_fb_get();
+        }
         frames[i].ms = (uint32_t)msSince(tf);
         if (!fb)
         {
@@ -1341,8 +1342,14 @@ bool CCamera::testCamera(void)
     {
         return false;
     }
+    // Just woken or (re)initialised, no frame since: the grab runs under the wake marker (as in grabFrameLocked())
+    const bool justWoken = (wakeDoneUs != 0) || freshLightWake;
     freshLightWake = false;
-    camera_fb_t *fb = esp_camera_fb_get();
+    camera_fb_t *fb;
+    {
+        WakeInProgress marker(justWoken);
+        fb = esp_camera_fb_get();
+    }
 
     if (fb)
     {
@@ -1842,7 +1849,7 @@ static esp_err_t flowWakeFailedLocked(CameraLockGuard &lock, const char *what)
         sleepLocked(); // powered down again until the next round (no-op if the driver is down)
         return ESP_ERR_NOT_FINISHED;
     }
-    const uint32_t reboots = wakeGuardRead() + 1;
+    const uint32_t reboots = cameraWakeGuardCountRaise(wakeGuardRead()); // saturated: never wraps to 0
     wakeGuardWrite(reboots);
     wakeGuardRebootFlagSet(true); // the next boot is a guard reboot (CheckWakeRebootGuard(): fallback at the count),
                                   // set now so that a crash in the log write below still counts as one
@@ -1899,13 +1906,7 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     LogFile.WriteHeapInfo("CaptureToBasisImage - After LightOn");
 #endif
 
-    camera_fb_t *fb;
-    {
-        // Just woken: a crash in the first frame grab is a failed wake too (the marker is cleared before a reboot
-        // below)
-        WakeInProgress wakeMarker(woken);
-        fb = grabFrameLocked("CaptureToBasisImage");
-    }
+    camera_fb_t *fb = grabFrameLocked("CaptureToBasisImage"); // first grab after a wake: under the wake marker
 
     if (!fb)
     {

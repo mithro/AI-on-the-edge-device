@@ -54,6 +54,13 @@ bool cameraWakeGuardPeriodDone(uint32_t goodRounds, int64_t elapsedUs);
 
 // Wake-failure reboots in a row (RTC memory) from which the next guard reboot starts in fallback
 #define CAMERA_WAKE_GUARD_REBOOTS 2u
+// The count stops rising here (cameraWakeGuardCountRaise()); a stored count above it is invalid (read as 0), so a
+// board that keeps failing wakes stays at the limit instead of wrapping back to 0 (normal mode)
+#define CAMERA_WAKE_GUARD_COUNT_MAX 100u
+
+// count + 1, saturated at CAMERA_WAKE_GUARD_COUNT_MAX (both places that raise the count: the guard reboot, and a
+// crash during a wake counted at the next boot)
+uint32_t cameraWakeGuardCountRaise(uint32_t count);
 
 // Guard-reboot flag (RTC memory, ClassControllCamera.cpp): set by the flow capture immediately before the reboot
 // that a failed camera wake causes, read and cleared once at every boot. Valid only as the exact magic / check pair
@@ -69,8 +76,9 @@ typedef enum
     CAMERA_WAKE_GUARD_BOOT_PROBATION,  // configured idle mode, count kept until a recovery period without failures
 } camera_wake_guard_boot_t;
 
-// Reset reasons that count as a crash (esp_reset_reason_t values of ESP-IDF 5.3 esp_system.h, mirrored here so the
-// host tests need no ESP-IDF; ClassControllCamera.cpp static_asserts that they match)
+// Reset reasons (esp_reset_reason_t values of ESP-IDF 5.3 esp_system.h, mirrored here so the host tests need no
+// ESP-IDF; ClassControllCamera.cpp static_asserts that they match): power-on, and those that count as a crash
+#define CAMERA_WAKE_RST_POWERON 1   // ESP_RST_POWERON: RTC memory holds random data (count, flag, marker ignored)
 #define CAMERA_WAKE_RST_PANIC 4     // ESP_RST_PANIC: exception / panic
 #define CAMERA_WAKE_RST_INT_WDT 5   // ESP_RST_INT_WDT: interrupt watchdog
 #define CAMERA_WAKE_RST_TASK_WDT 6  // ESP_RST_TASK_WDT: task watchdog
@@ -92,8 +100,9 @@ bool cameraWakeGuardResetIsCrash(int resetReason);
 bool cameraWakeGuardCountsAsGuardReboot(bool guardFlag, bool plannedReboot, int resetReason);
 
 // Wake-in-progress marker (RTC memory, ClassControllCamera.cpp): set while a camera wake runs (wakeLocked(): light
-// wake, both full-wake tries, the sensor settings, cam_start(); and the first frame grab of a flow capture right after
-// a wake), cleared when it returns. Read and cleared once at every boot. Valid only as the exact magic / check pair.
+// wake, both full-wake tries, the sensor settings, cam_start(); a runtime re-init: SetXclkMHz(), /api/v1/diag
+// camera=init; and the first frame grab after a wake (any capture path), not its settle wait), cleared when it
+// returns. Read and cleared once at every boot. Valid only as the exact magic / check pair.
 #define CAMERA_WAKE_IN_PROGRESS_MAGIC 0x43574950u // "CWIP"
 #define CAMERA_WAKE_IN_PROGRESS_CHECK (~CAMERA_WAKE_IN_PROGRESS_MAGIC ^ 0x7A3C91E5u)
 bool cameraWakeInProgressMarkerValid(uint32_t magic, uint32_t check);
@@ -112,5 +121,22 @@ bool cameraWakeGuardCrashInWake(bool marker, bool plannedReboot, int resetReason
 // fallback or probation, resumes probation: the fallback's 24 h are not started again, and the count is kept, so the
 // next guard reboot brings the fallback back.
 camera_wake_guard_boot_t cameraWakeGuardBootMode(uint32_t reboots, bool guardReboot);
+
+// The whole boot decision of the guard (ReadWakeGuardBootState() / CheckWakeRebootGuard(), and the host tests)
+typedef struct
+{
+    uint32_t count;                // wake-failure reboot count for this boot (to store in RTC memory)
+    bool guardReboot;              // the guard-reboot flag was set (a failed wake caused the reboot)
+    bool crashReset;               // an unplanned crash reset (cameraWakeGuardResetIsCrash(), not planned)
+    bool wakeCrash;                // that crash came during a camera wake (marker): count raised by one
+    camera_wake_guard_boot_t mode; // cameraWakeGuardBootMode(count, guardReboot || crashReset)
+} camera_wake_guard_boot_state_t;
+
+// count: the stored count (0 if not valid); flagValid / markerValid: guard-reboot flag and wake-in-progress marker
+// valid; planned: planned-reboot marker; resetReason: esp_reset_reason(). A power-on (CAMERA_WAKE_RST_POWERON)
+// ignores count, flag, marker and planned (random RTC memory): count 0, normal mode. Otherwise a crash in a wake
+// raises the count (cameraWakeGuardCountRaise(): saturated).
+camera_wake_guard_boot_state_t cameraWakeGuardBoot(uint32_t count, bool flagValid, bool markerValid, bool planned,
+                                                   int resetReason);
 
 #endif // CAMERA_WAKE_CHECK_H

@@ -193,7 +193,9 @@ public:
     // runs), so neither can reach a later boot. An unplanned crash reset (panic, watchdog, brownout) with the marker
     // set was a failed wake: the count is raised by one (logged later by CheckWakeRebootGuard()). Any other unplanned
     // crash reset is only noted (with the count at 2 or more: fallback instead of probation). A power-on reset clears
-    // the count, the flag and the marker. Once per boot (later calls do nothing).
+    // the count, the flag and the marker. The decision is cameraWakeGuardBoot() (camera_wake_check.h; count saturated
+    // at CAMERA_WAKE_GUARD_COUNT_MAX); the count at boot is kept for /api/v1/diag here, so it shows also on boots that
+    // never reach CheckWakeRebootGuard() (PSRAM failure). Once per boot (later calls do nothing).
     void ReadWakeGuardBootState(void);
     // Reboot-loop guard, called once at boot before the first InitCam(): if the last two reboots in a row were
     // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value) and this boot
@@ -294,5 +296,22 @@ public:
 
 private:
     bool locked_;
+};
+
+// Reboot-loop guard: wake-in-progress marker (RTC memory) set for the life of this object, so a crash reset meanwhile
+// (panic, watchdog, brownout; not a planned reboot) raises the wake-failure reboot count at the next boot
+// (ReadWakeGuardBootState()). For camera wakes and runtime re-inits (wakeLocked(), SetXclkMHz(), the first frame grab
+// after a wake, /api/v1/diag camera=init); not the boot-time InitCam(). Nests: only the outermost scope clears the
+// marker. active false: does nothing. Camera lock held by the caller (one task at a time).
+class WakeInProgress
+{
+public:
+    explicit WakeInProgress(bool active = true);
+    ~WakeInProgress();
+    WakeInProgress(const WakeInProgress &) = delete;
+    WakeInProgress &operator=(const WakeInProgress &) = delete;
+
+private:
+    const bool active_;
 };
 #endif

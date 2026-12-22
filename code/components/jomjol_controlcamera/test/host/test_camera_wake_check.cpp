@@ -193,12 +193,20 @@ enum BootKind
     BOOT_WAKE_PLANNED, // a planned reboot during a wake (marker set; a panic while it shuts down)
 };
 
-// Mirrors ReadWakeGuardBootState() and CheckWakeRebootGuard()
+// wakeGuardRead() of ClassControllCamera.cpp: a stored count above CAMERA_WAKE_GUARD_COUNT_MAX is not valid (0)
+static uint32_t storedCount(const GuardRtc &rtc)
+{
+    return (rtc.reboots > CAMERA_WAKE_GUARD_COUNT_MAX) ? 0 : rtc.reboots;
+}
+
+// One boot as ClassControllCamera.cpp does it: the reboot before it (flowWakeFailedLocked() raises the count and sets
+// the flag; a wake sets the marker), then ReadWakeGuardBootState() (cameraWakeGuardBoot(), the firmware's own
+// decision) and CheckWakeRebootGuard() (its mode)
 static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
 {
     if (kind == BOOT_GUARD)
     {
-        rtc.reboots++;
+        rtc.reboots = cameraWakeGuardCountRaise(storedCount(rtc));
         rtc.flagMagic = CAMERA_WAKE_GUARD_REBOOT_MAGIC;
         rtc.flagCheck = CAMERA_WAKE_GUARD_REBOOT_CHECK;
     }
@@ -207,38 +215,89 @@ static camera_wake_guard_boot_t bootWith(GuardRtc &rtc, BootKind kind)
         rtc.markerMagic = CAMERA_WAKE_IN_PROGRESS_MAGIC;
         rtc.markerCheck = CAMERA_WAKE_IN_PROGRESS_CHECK;
     }
-    bool guard;
+    // doReboot() marks it planned
+    const bool planned = (kind == BOOT_ORDINARY) || (kind == BOOT_GUARD) || (kind == BOOT_WAKE_PLANNED);
+    int reason = 3; // ESP_RST_SW
     if (kind == BOOT_POWER_ON)
     {
-        rtc.reboots = 0;
-        guard = false;
+        reason = CAMERA_WAKE_RST_POWERON;
     }
-    else
+    else if ((kind == BOOT_CRASH) || (kind == BOOT_WAKE_CRASH))
     {
-        // doReboot() marks it planned
-        const bool planned = (kind == BOOT_ORDINARY) || (kind == BOOT_GUARD) || (kind == BOOT_WAKE_PLANNED);
-        int reason = 3; // ESP_RST_SW
-        if ((kind == BOOT_CRASH) || (kind == BOOT_WAKE_CRASH))
-        {
-            reason = CAMERA_WAKE_RST_BROWNOUT;
-        }
-        else if (kind == BOOT_WAKE_PLANNED)
-        {
-            reason = CAMERA_WAKE_RST_PANIC;
-        }
-        if (cameraWakeGuardCrashInWake(cameraWakeInProgressMarkerValid(rtc.markerMagic, rtc.markerCheck), planned,
-                                       reason))
-        {
-            rtc.reboots++;
-        }
-        guard = cameraWakeGuardCountsAsGuardReboot(cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck),
-                                                   planned, reason);
+        reason = CAMERA_WAKE_RST_BROWNOUT;
     }
-    rtc.flagMagic = 0; // consumed at every boot
+    else if (kind == BOOT_WAKE_PLANNED)
+    {
+        reason = CAMERA_WAKE_RST_PANIC;
+    }
+    const camera_wake_guard_boot_state_t st =
+        cameraWakeGuardBoot(storedCount(rtc), cameraWakeGuardRebootFlagValid(rtc.flagMagic, rtc.flagCheck),
+                            cameraWakeInProgressMarkerValid(rtc.markerMagic, rtc.markerCheck), planned, reason);
+    rtc.reboots = st.count; // wakeGuardWrite()
+    rtc.flagMagic = 0;      // consumed at every boot
     rtc.flagCheck = 0;
     rtc.markerMagic = 0;
     rtc.markerCheck = 0;
-    return cameraWakeGuardBootMode(rtc.reboots, guard);
+    return st.mode;
+}
+
+// cameraWakeGuardCountRaise() and cameraWakeGuardBoot() directly: saturation, power-on, the state fields
+static void testGuardBootDecision(void)
+{
+    EXPECT(cameraWakeGuardCountRaise(0) == 1);
+    EXPECT(cameraWakeGuardCountRaise(1) == 2);
+    EXPECT(cameraWakeGuardCountRaise(CAMERA_WAKE_GUARD_COUNT_MAX - 1) == CAMERA_WAKE_GUARD_COUNT_MAX);
+    EXPECT(cameraWakeGuardCountRaise(CAMERA_WAKE_GUARD_COUNT_MAX) == CAMERA_WAKE_GUARD_COUNT_MAX);
+    EXPECT(cameraWakeGuardCountRaise(0xFFFFFFFFu) == CAMERA_WAKE_GUARD_COUNT_MAX); // never wraps to 0
+    EXPECT(CAMERA_WAKE_GUARD_COUNT_MAX >= CAMERA_WAKE_GUARD_REBOOTS);
+
+    // Power-on: count, flag, marker and planned ignored (random RTC memory)
+    camera_wake_guard_boot_state_t st = cameraWakeGuardBoot(5, true, true, true, CAMERA_WAKE_RST_POWERON);
+    EXPECT(st.count == 0);
+    EXPECT(!st.guardReboot && !st.crashReset && !st.wakeCrash);
+    EXPECT(st.mode == CAMERA_WAKE_GUARD_BOOT_NORMAL);
+    st = cameraWakeGuardBoot(5, false, true, false, CAMERA_WAKE_RST_POWERON);
+    EXPECT((st.count == 0) && !st.wakeCrash && (st.mode == CAMERA_WAKE_GUARD_BOOT_NORMAL));
+
+    // Guard reboot at the limit: fallback, count unchanged (raised before the reboot)
+    st = cameraWakeGuardBoot(2, true, false, true, 3);
+    EXPECT((st.count == 2) && st.guardReboot && !st.crashReset && !st.wakeCrash);
+    EXPECT(st.mode == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
+    // Crash in a wake: raised by one
+    st = cameraWakeGuardBoot(1, false, true, false, CAMERA_WAKE_RST_TASK_WDT);
+    EXPECT((st.count == 2) && !st.guardReboot && st.crashReset && st.wakeCrash);
+    EXPECT(st.mode == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
+    // ... saturated at the limit
+    st = cameraWakeGuardBoot(CAMERA_WAKE_GUARD_COUNT_MAX, false, true, false, CAMERA_WAKE_RST_BROWNOUT);
+    EXPECT((st.count == CAMERA_WAKE_GUARD_COUNT_MAX) && st.wakeCrash);
+    EXPECT(st.mode == CAMERA_WAKE_GUARD_BOOT_FALLBACK);
+    // A count above the limit (not stored by the firmware) is clamped, not wrapped
+    st = cameraWakeGuardBoot(0xFFFFFFFFu, false, true, false, CAMERA_WAKE_RST_PANIC);
+    EXPECT(st.count == CAMERA_WAKE_GUARD_COUNT_MAX);
+    // Crash outside a wake at the limit: fallback (backstop), count kept
+    st = cameraWakeGuardBoot(3, false, false, false, CAMERA_WAKE_RST_PANIC);
+    EXPECT((st.count == 3) && st.crashReset && !st.wakeCrash && (st.mode == CAMERA_WAKE_GUARD_BOOT_FALLBACK));
+    // Planned reboot at the limit (an OTA backstop watchdog reset is marked planned): probation, not counted
+    st = cameraWakeGuardBoot(3, false, true, true, CAMERA_WAKE_RST_WDT);
+    EXPECT((st.count == 3) && !st.crashReset && !st.wakeCrash && (st.mode == CAMERA_WAKE_GUARD_BOOT_PROBATION));
+    // Below the limit, nothing set: normal
+    st = cameraWakeGuardBoot(0, false, false, false, 3);
+    EXPECT((st.count == 0) && (st.mode == CAMERA_WAKE_GUARD_BOOT_NORMAL));
+}
+
+// A board that keeps failing wakes stays at the limit (in fallback), it never wraps back to normal
+static void testGuardSaturation(void)
+{
+    GuardRtc rtc = {0, 0, 0, 0, 0};
+    for (uint32_t i = 0; i < CAMERA_WAKE_GUARD_COUNT_MAX + 20; i++)
+    {
+        const camera_wake_guard_boot_t m = bootWith(rtc, (i % 2) ? BOOT_GUARD : BOOT_WAKE_CRASH);
+        EXPECT(m == ((i + 1 < CAMERA_WAKE_GUARD_REBOOTS) ? CAMERA_WAKE_GUARD_BOOT_NORMAL
+                                                         : CAMERA_WAKE_GUARD_BOOT_FALLBACK));
+        EXPECT(rtc.reboots == ((i + 1 < CAMERA_WAKE_GUARD_COUNT_MAX) ? i + 1 : CAMERA_WAKE_GUARD_COUNT_MAX));
+    }
+    EXPECT(bootWith(rtc, BOOT_ORDINARY) == CAMERA_WAKE_GUARD_BOOT_PROBATION);
+    EXPECT(rtc.reboots == CAMERA_WAKE_GUARD_COUNT_MAX);
 }
 
 static void testGuardSequence(void)
@@ -340,6 +399,8 @@ int main(void)
     testGuardCrashSequence();
     testWakeCrashMarker();
     testWakeCrashSequence();
+    testGuardBootDecision();
+    testGuardSaturation();
     if (failures)
     {
         std::printf("%d failure(s)\n", failures);

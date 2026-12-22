@@ -28,6 +28,11 @@ bool cameraWakeGuardPeriodDone(uint32_t goodRounds, int64_t elapsedUs)
     return (goodRounds >= CAMERA_WAKE_GUARD_RECOVER_ROUNDS) || (elapsedUs >= CAMERA_WAKE_GUARD_RECOVER_US);
 }
 
+uint32_t cameraWakeGuardCountRaise(uint32_t count)
+{
+    return (count >= CAMERA_WAKE_GUARD_COUNT_MAX) ? CAMERA_WAKE_GUARD_COUNT_MAX : (count + 1);
+}
+
 bool cameraWakeGuardRebootFlagValid(uint32_t magic, uint32_t check)
 {
     return (magic == CAMERA_WAKE_GUARD_REBOOT_MAGIC) && (check == CAMERA_WAKE_GUARD_REBOOT_CHECK);
@@ -70,4 +75,24 @@ camera_wake_guard_boot_t cameraWakeGuardBootMode(uint32_t reboots, bool guardReb
         return CAMERA_WAKE_GUARD_BOOT_NORMAL;
     }
     return guardReboot ? CAMERA_WAKE_GUARD_BOOT_FALLBACK : CAMERA_WAKE_GUARD_BOOT_PROBATION;
+}
+
+camera_wake_guard_boot_state_t cameraWakeGuardBoot(uint32_t count, bool flagValid, bool markerValid, bool planned,
+                                                   int resetReason)
+{
+    camera_wake_guard_boot_state_t st = {0, false, false, false, CAMERA_WAKE_GUARD_BOOT_NORMAL};
+    if (resetReason == CAMERA_WAKE_RST_POWERON)
+    {
+        return st; // RTC memory not kept over a power-on: start from 0
+    }
+    st.count = (count > CAMERA_WAKE_GUARD_COUNT_MAX) ? CAMERA_WAKE_GUARD_COUNT_MAX : count;
+    st.guardReboot = flagValid;
+    st.crashReset = cameraWakeGuardCountsAsGuardReboot(false, planned, resetReason);
+    st.wakeCrash = cameraWakeGuardCrashInWake(markerValid, planned, resetReason);
+    if (st.wakeCrash)
+    {
+        st.count = cameraWakeGuardCountRaise(st.count);
+    }
+    st.mode = cameraWakeGuardBootMode(st.count, st.guardReboot || st.crashReset);
+    return st;
 }

@@ -725,6 +725,9 @@ static void task_ota_confirm(void *pvParameter)
             ESP_LOGE(TAG, "New firmware not confirmed in time (no WiFi IP, no web server, or a write error): rolling back "
                           "to the previous firmware");
             esp_rom_printf("%s: rollback to the previous firmware\n", TAG);
+            // Planned (RTC RAM only, no lock): a backstop watchdog reset is not taken for a crash (camera wake
+            // reboot-loop guard, panic log level)
+            MarkPlannedReboot();
             ota_arm_reset_backstop(OTA_DIRECT_BACKSTOP_RESTART_MS); // The restart may hang on a lock (WiFi, card)
             esp_ota_mark_app_invalid_rollback_and_reboot(); // Only returns on failure
             esp_restart();  // Still pending verify: the bootloader aborts this app and starts the previous one
@@ -1528,6 +1531,9 @@ static esp_err_t handler_ota_direct(httpd_req_t *req)
     if (!StopMainFlowTaskAtSafePoint(OTA_DIRECT_FLOW_STOP_TIMEOUT_MS, &flow_was_running)) {
         ota_direct_flow_suspended = true;
         ota_arm_reset_backstop(OTA_DIRECT_BACKSTOP_UPDATE_MS); // From here on any lock may never be released
+        // Every path from here restarts (ota_direct_restart()), so the reset is planned: also when the backstop
+        // watchdog fires, which must not count as a crash (e.g. a camera wake the suspended flow was in)
+        MarkPlannedReboot(); // RTC RAM only, no lock
         ota_direct_log(ESP_LOG_WARN, "ota_direct: flow round did not finish in time, flow task suspended for the update");
     }
     else {
