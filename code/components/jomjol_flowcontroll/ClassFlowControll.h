@@ -45,9 +45,10 @@ protected:
 	bool AutoStart;
 	float AutoInterval;
 	void SetInitialParameter(void);	
-	// The flow's state: written by the flow task (doFlow(), InitFlow(), ...) and setActStatus() (main task), read by
-	// the web server and MQTT tasks. Only through setStatus() / getActStatus() / getActStatusWithTime(), which copy
-	// them under statusMutex (held for the copy only: no other lock or call inside, so no deadlock).
+	// The flow's state: written by the flow task (doFlow(), InitFlow(), setActStatus()) and by InitFlow() run from
+	// the /doinit handler (web server task), read by the web server tasks. Only through setStatus() / getActStatus() /
+	// getActStatusWithTime(), which copy them under statusMutex (held for the copy only: no other lock or call
+	// inside, so no deadlock).
 	std::string aktstatusWithTime;
 	std::string aktstatus;
 	mutable std::mutex statusMutex;
@@ -91,12 +92,12 @@ public:
 	void setAutoStartInterval(long &_interval);
 
 	// Copies, taken under the status lock (the flow task changes the status while the web server reads it)
-	std::string getActStatusWithTime();
-	std::string getActStatus();
+	std::string getActStatusWithTime() const;
+	std::string getActStatus() const;
 	void setActStatus(std::string _aktstatus);
 	// true between rounds: the last round ended ("Flow finished", or FLOW_STATUS_NO_CAMERA_IMAGE when its capture
 	// gave no picture and the rest of the round was skipped)
-	bool isFlowIdle(void);
+	bool isFlowIdle(void) const;
 	// The same test on a status copy (getActStatus()), so one copy answers both
 	static bool isIdleStatus(const std::string &status);
 	// true once a round with a camera image has ended (since boot); false while every round so far was skipped

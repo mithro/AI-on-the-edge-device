@@ -581,7 +581,7 @@ function getCamConfig() {
 
     if (!param["TakeImage"]["WaitBeforeTakingPicture"]["found"]) {
         param["TakeImage"]["WaitBeforeTakingPicture"]["found"] = true;
-        param["TakeImage"]["WaitBeforeTakingPicture"].value1 = '5';
+        param["TakeImage"]["WaitBeforeTakingPicture"].value1 = '2'; // as config.ini and the firmware (0 / missing: 2 s)
     }
     if (!param["TakeImage"]["CamGainceiling"]["found"]) {
         param["TakeImage"]["CamGainceiling"]["found"] = true;

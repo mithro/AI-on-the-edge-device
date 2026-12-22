@@ -129,6 +129,52 @@ static void testFlashWait(void)
     EXPECT(waitBeforePictureMs(-2147483647L - 1) == 0);
 }
 
+static void testFlashWaitParse(void)
+{
+    bool clamped = true;
+    // 0, no number, "" and "-": zeroValue (config.ini: 2, setup page: 0), not clamped
+    EXPECT(waitBeforePictureParseS("0", 2, &clamped) == 2);
+    EXPECT(!clamped);
+    EXPECT(waitBeforePictureParseS("0", 0, &clamped) == 0);
+    EXPECT(!clamped);
+    clamped = true;
+    EXPECT(waitBeforePictureParseS("", 2, &clamped) == 2);
+    EXPECT(!clamped);
+    clamped = true;
+    EXPECT(waitBeforePictureParseS("-", 2, &clamped) == 2);
+    EXPECT(!clamped);
+    EXPECT(waitBeforePictureParseS("abc", 2, &clamped) == 2);
+    EXPECT(!clamped);
+    EXPECT(waitBeforePictureParseS(NULL, 2, &clamped) == 2);
+    EXPECT(!clamped);
+    // whole seconds, as std::stoi() read them
+    EXPECT(waitBeforePictureParseS("2.5", 0, &clamped) == 2);
+    EXPECT(!clamped);
+    EXPECT(waitBeforePictureParseS(" 5", 2, &clamped) == 5);
+    EXPECT(!clamped);
+    EXPECT(waitBeforePictureParseS("10", 2, &clamped) == 10);
+    EXPECT(!clamped);
+    EXPECT(waitBeforePictureParseS("0.5", 2, &clamped) == 2); // reads as 0
+    EXPECT(!clamped);
+    // negatives: no flash wait, clamped
+    EXPECT(waitBeforePictureParseS("-1", 2, &clamped) == 0);
+    EXPECT(clamped);
+    EXPECT(waitBeforePictureParseS("-3.7", 2, &clamped) == 0);
+    EXPECT(clamped);
+    EXPECT(waitBeforePictureParseS("-99999999999999999999999", 2, &clamped) == 0);
+    EXPECT(clamped);
+    // too large, also past long (strtol() saturates): the cap, clamped
+    EXPECT(waitBeforePictureParseS("11", 2, &clamped) == WAIT_BEFORE_PICTURE_MAX_S);
+    EXPECT(clamped);
+    EXPECT(waitBeforePictureParseS("2147483648", 2, &clamped) == WAIT_BEFORE_PICTURE_MAX_S);
+    EXPECT(clamped);
+    EXPECT(waitBeforePictureParseS("99999999999999999999999", 2, &clamped) == WAIT_BEFORE_PICTURE_MAX_S);
+    EXPECT(clamped);
+    // clamped may be NULL
+    EXPECT(waitBeforePictureParseS("600", 2, NULL) == WAIT_BEFORE_PICTURE_MAX_S);
+    EXPECT(waitBeforePictureParseS("3", 2, NULL) == 3);
+}
+
 static void testOv2640(void)
 {
     const uint16_t pid = 0x26; // OV2640_PID
@@ -543,6 +589,7 @@ int main(void)
     testXclkSetting();
     testSettleTime();
     testFlashWait();
+    testFlashWaitParse();
     testOv2640();
     testOv16();
     testGuardPeriod();

@@ -26,15 +26,9 @@ static const char *TAG = "TAKEIMAGE";
 
 int WaitBeforePictureFromText(const std::string &text, int zeroValue, const char *source)
 {
-    // As std::stoi() did ("2.5" gives 2), but strtol() saturates where std::stoi() would throw (no C++ exceptions
-    // here: an abort)
-    const long seconds = strtol(text.c_str(), NULL, 10);
-    if (seconds == 0)
-    {
-        return zeroValue;
-    }
-    const int stored = waitBeforePictureClampS(seconds);
-    if (stored != seconds)
+    bool clamped = false;
+    const int stored = waitBeforePictureParseS(text.c_str(), zeroValue, &clamped); // camera_wake_check.cpp
+    if (clamped)
     {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, std::string(source) + ": WaitBeforeTakingPicture = " + text +
                                                     " s is outside 0 .. " + std::to_string(WAIT_BEFORE_PICTURE_MAX_S) +

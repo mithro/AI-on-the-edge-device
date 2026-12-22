@@ -2774,10 +2774,20 @@ std::vector<std::string> demoFiles;
 
 // Sets CCstatus.DemoMode only when the demo files were read (at least one listed) and the buffer is there; the caller
 // clears it first (ClassFlowTakeImage::ReadParameter()). Runs again on a config reload: the list is read anew and the
-// buffer kept.
+// buffer kept. The list is cleared and refilled under the camera lock, so a capture (which reads it in
+// loadNextDemoImage() with the lock held) never sees it half built.
+#define DEMO_LIST_LINE_MAX 128 // longest line read from files.txt, newline included; longer lines are skipped
+
 void CCamera::useDemoMode(void)
 {
-    char line[50];
+    CameraLockGuard lock; // recursive: also fine where the caller already holds it
+    if (!lock.locked())
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can not start Demo mode: camera busy (lock timeout)");
+        return;
+    }
+
+    char line[DEMO_LIST_LINE_MAX];
 
     demoFiles.clear();
 
@@ -2802,8 +2812,24 @@ void CCamera::useDemoMode(void)
         return;
     }
 
+    bool skipping = false; // inside a line that was too long: drop the rest of it
     while (fgets(line, sizeof(line), fd) != NULL)
     {
+        const size_t len = strlen(line);
+        const bool complete = (len > 0) && (line[len - 1] == '\n');
+        if (skipping)
+        {
+            skipping = !complete; // the end of the long line: read normally from the next one
+            continue;
+        }
+        if (!complete && !feof(fd))
+        {
+            // No newline in a full buffer: the line is too long (not split into two names)
+            LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Demo mode: skipped a line in '" DEMO_DIR "/files.txt' longer than " +
+                                                        std::to_string(DEMO_LIST_LINE_MAX - 2) + " characters");
+            skipping = true;
+            continue;
+        }
         line[strcspn(line, "\r\n")] = '\0'; // also a last line without a newline, and CR LF files
         if (line[0] == '\0')
         {
@@ -2830,19 +2856,22 @@ void CCamera::useDemoMode(void)
     CCstatus.DemoMode = true;
 }
 
+// Callers hold the camera lock (CaptureToBasisImage(), CaptureToHTTP()), as useDemoMode() does while it refills
+// the list
 bool CCamera::loadNextDemoImage(camera_fb_t *fb)
 {
-    char filename[80];
+    char filename[sizeof(DEMO_DIR) + DEMO_LIST_LINE_MAX];
     int readBytes;
     long fileSize;
 
     // No list or no buffer (demo mode not started: useDemoMode() did not set DemoMode): no demo picture
-    if (demoFiles.empty() || (demoImage == NULL))
+    const size_t count = demoFiles.size();
+    if ((count == 0) || (demoImage == NULL))
     {
         return false;
     }
 
-    snprintf(filename, sizeof(filename), DEMO_DIR "/%s", demoFiles[getCountFlowRounds() % demoFiles.size()].c_str());
+    snprintf(filename, sizeof(filename), DEMO_DIR "/%s", demoFiles[getCountFlowRounds() % count].c_str());
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "Using " + std::string(filename) + " as demo image");
 

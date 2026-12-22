@@ -1,6 +1,7 @@
 #include "camera_wake_check.h"
 
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
 int cameraIdleModeFromString(const char *value)
@@ -106,6 +107,27 @@ int waitBeforePictureClampS(long seconds)
 int waitBeforePictureMs(long seconds)
 {
     return waitBeforePictureClampS(seconds) * 1000;
+}
+
+int waitBeforePictureParseS(const char *text, int zeroValue, bool *clamped)
+{
+    if (clamped != NULL)
+    {
+        *clamped = false;
+    }
+    // As std::stoi() did ("2.5" gives 2), but strtol() saturates where std::stoi() would throw (no C++ exceptions
+    // on the device: an abort)
+    const long seconds = strtol((text != NULL) ? text : "", NULL, 10);
+    if (seconds == 0)
+    {
+        return zeroValue;
+    }
+    const int stored = waitBeforePictureClampS(seconds);
+    if ((clamped != NULL) && (stored != seconds))
+    {
+        *clamped = true;
+    }
+    return stored;
 }
 
 camera_wake_check_t ov2640LightWakeVerdict(int pid, int ver, int imageMode, uint16_t expectedPid, uint8_t expectedVer,

@@ -294,8 +294,8 @@ respected) before the bytes are used:
   also where the post-processing left no text). Until a round with an image has ended since boot,
   /value?full shows "No camera image yet" with the current state instead of empty values and ROI
   tables (before the first round has ended it still asks to wait for it). The status (`aktstatus`
-  and the one with the time) is written by the flow task and read by the web server and MQTT
-  tasks: it is now copied under a small mutex (getActStatus() / getActStatusWithTime() return
+  and the one with the time) is written by the flow task (and by InitFlow() when the /doinit
+  handler runs it) and read by the web server tasks: it is now copied under a small mutex (getActStatus() / getActStatusWithTime() return
   copies; before, a pointer to the string the flow task was changing). The flow
   logs one WARN at the first skipped round of a streak and one WARN "Camera image again after N
   skipped round(s)" when an image comes again (before, one WARN every skipped round). The raw image

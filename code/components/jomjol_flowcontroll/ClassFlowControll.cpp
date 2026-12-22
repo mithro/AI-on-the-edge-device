@@ -394,13 +394,13 @@ void ClassFlowControll::setStatus(const std::string &status, const std::string &
     aktstatusWithTime = statusWithTime;
 }
 
-std::string ClassFlowControll::getActStatusWithTime()
+std::string ClassFlowControll::getActStatusWithTime() const
 {
     std::lock_guard<std::mutex> lock(statusMutex);
     return aktstatusWithTime;
 }
 
-std::string ClassFlowControll::getActStatus()
+std::string ClassFlowControll::getActStatus() const
 {
     std::lock_guard<std::mutex> lock(statusMutex);
     return aktstatus;
@@ -416,7 +416,7 @@ bool ClassFlowControll::isIdleStatus(const std::string &status)
     return (status == FLOW_STATUS_FINISHED) || (status == FLOW_STATUS_NO_CAMERA_IMAGE);
 }
 
-bool ClassFlowControll::isFlowIdle(void)
+bool ClassFlowControll::isFlowIdle(void) const
 {
     return isIdleStatus(getActStatus());
 }

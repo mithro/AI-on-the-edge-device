@@ -20,6 +20,11 @@
 
 static const char *TAG = "MQTT";
 
+// PublishRoundError() wrote the error topics: the next doFlow() overwrites them. File-static, not a member: /doinit
+// (InitFlow()) deletes and recreates ClassFlowMQTT, and the retained "No camera image" must still be cleared by the
+// next round with an image. Only the flow task reads or writes it (PublishRoundError() and doFlow() run there).
+static bool roundErrorPublished = false;
+
 extern const char* libfive_git_version(void);
 extern const char* libfive_git_revision(void);
 extern const char* libfive_git_branch(void);

@@ -25,7 +25,6 @@ protected:
     int keepAlive; // Seconds
     float roundInterval; // Minutes
     std::string maintopic, domoticzintopic; 
-    bool roundErrorPublished = false; // PublishRoundError() wrote the error topics: the next doFlow() overwrites them
 	void SetInitialParameter(void);        
     void handleIdx(string _decsep, string _value);   
 

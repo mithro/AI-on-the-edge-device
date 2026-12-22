@@ -62,6 +62,11 @@ int waitBeforePictureClampS(long seconds);
 // WaitBeforeTakingPicture (s) to the flow's flash wait in ms, without int overflow for any value: clamped first
 // (waitBeforePictureClampS()), then x 1000
 int waitBeforePictureMs(long seconds);
+// WaitBeforeTakingPicture text (config.ini, setup page) to the stored seconds: read as strtol() does (whole seconds:
+// "2.5" gives 2; no number, "" or "-" gives 0; out-of-range text saturates), 0 gives zeroValue (config.ini: 2, as
+// before), any other value limited by waitBeforePictureClampS(). *clamped (if not NULL) is set when the value was
+// limited, so the caller can log it. NULL text is read as "".
+int waitBeforePictureParseS(const char *text, int zeroValue, bool *clamped);
 
 // OV2640 register map used by the light wake check (esp32-camera sensors/ov2640.c ov2640_detect(),
 // sensors/private_include/ov2640_regs.h). Register 0xFF (BANK_SEL) selects the bank every other address refers to:
