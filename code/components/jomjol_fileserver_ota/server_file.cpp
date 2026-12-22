@@ -319,9 +319,11 @@ static esp_err_t http_resp_dir_html(httpd_req_t *req, const char *dirpath, const
     httpd_resp_sendstr_chunk(req, "<script type=\"text/javascript\" src=\"/file_server.js\"></script>");
     httpd_resp_sendstr_chunk(req, "<script type=\"text/javascript\">initFileServer();</script>");
 
+    // "DELETE ALL!" form action. dirpath comes from the request URI (not URL-decoded, see
+    // send_dir_row()), so it is HTML-escaped before it goes into the quoted attribute.
     std::string _zw = std::string(dirpath);
     _zw = _zw.substr(8, _zw.length() - 8);
-    _zw = "/delete/" + _zw + "?task=deldircontent";
+    _zw = "/delete/" + server_path_html_escape(_zw) + "?task=deldircontent";
 
     // Send file-list table definition and column labels
     httpd_resp_sendstr_chunk(req, "<table id=\"files_table\">"

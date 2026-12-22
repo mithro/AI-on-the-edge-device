@@ -88,6 +88,11 @@ function getPath() {
 function initFileServer() {
   checkAtRootLevel();
   console.log("Current path: " + getPath().replace("/fileserver", ""));
-  document.getElementById("currentpath").innerHTML = "Current path: <b>" + getPath().replace("/fileserver", "") + "</b>";
+  // The path is set as text, never as HTML, so no character in it can add markup to the page.
+  var currentpath = document.getElementById("currentpath");
+  var bold = document.createElement("b");
+  bold.textContent = getPath().replace("/fileserver", "");
+  currentpath.textContent = "Current path: ";
+  currentpath.appendChild(bold);
   document.cookie = "page=" + getPath() + "; path=/";
 }
