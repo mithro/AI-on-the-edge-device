@@ -195,12 +195,12 @@ public:
     // counted as a crash in a wake if a watchdog ends the restart. Not for any other use: a crash in a wake that
     // another task runs meanwhile is not counted either.
     void AbandonWakeMarker(void);
-    // Reboot-loop guard, called once at boot before the first InitCam(): if the last two reboots in a row were
-    // caused by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value) and this boot
-    // is one of them (guard-reboot flag, or a crash during a wake, which raised the count) or follows another
-    // unplanned crash reset (panic, watchdog, brownout: backstop for a wake crash not seen, so an unrelated crash with
-    // that count gives fallback too), it runs the camera always on at CAMERA_XCLK_MHZ_FALLBACK (10 MHz; idle
-    // power-down off, unless /api/v1/diag says otherwise) and logs one warning. With that count but an ordinary reboot (config save, OTA,
+    // Reboot-loop guard, called once at boot before the first InitCam(): if the last two reboots in a row were caused
+    // by failed camera wakes (count kept in RTC memory over esp_restart(), with a check value) and this boot is one of
+    // them (guard-reboot flag, or a crash during a wake, which raised the count) or follows another unplanned crash
+    // reset (panic, watchdog, brownout: backstop for a wake crash not seen, so an unrelated crash with that count gives
+    // fallback too), it runs the camera always on at CAMERA_XCLK_MHZ_FALLBACK (10 MHz; idle power-down off, unless
+    // /api/v1/diag says otherwise) and logs one warning. With that count but an ordinary reboot (config save, OTA,
     // /reboot: planned) it resumes probation: configured idle mode, count kept (one warning). A boot after a crash
     // during a wake logs one more warning, in any mode.
     void CheckWakeRebootGuard(void);
@@ -245,7 +245,9 @@ public:
     // One picture as image/jpeg. The JPEG is copied out of the frame buffer into PSRAM, the frame buffer returned,
     // the camera powered down (idle setting) and the camera lock released before the bytes go out over HTTP, so the
     // camera is off during the transfer (at 20 MHz a running camera truncated it). No PSRAM for the copy: sent from
-    // the frame buffer with the camera awake and the lock held (as before; one warning).
+    // the frame buffer with the camera awake and the lock held (as before; one warning). delay > 0: the flash LED is
+    // switched on under the camera lock after the wake, delay ms before the grab (counts towards the settle wait), and
+    // off right after the grab, before anything is sent (also when the grab fails); 1 ms: flash on, no wait of its own.
     esp_err_t CaptureToHTTP(httpd_req_t *req, int delay = 0);
     // Live stream: keeps the camera awake (no idle power-down) until it ends, frames sent from the frame buffer
     esp_err_t CaptureToStream(httpd_req_t *req, bool FlashlightOn);
@@ -268,8 +270,9 @@ extern CCamera Camera;
 
 // How long camera users wait for the camera lock (longest holder: a capture with an idle wake (full: about 0.35 s,
 // twice plus a PWDN reset if the first try fails; light: about 0.5 s with its fallback), the flash wait / wake settle
-// time, two 4 s esp_camera_fb_get() timeouts and, only without PSRAM for the copy, the HTTP send of the frame). A light wake whose frame does not come adds a full
-// re-init and two more timeouts: that rare failure path can outlast this wait, other users then skip with a log line)
+// time, two 4 s esp_camera_fb_get() timeouts and, only without PSRAM for the copy, the HTTP send of the frame). A light
+// wake whose frame does not come adds a full re-init and two more timeouts: that rare failure path can outlast this
+// wait, other users then skip with a log line)
 #define CAMERA_LOCK_WAIT_MS 20000
 
 // Takes Camera.Lock() for its scope; check locked()

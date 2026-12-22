@@ -177,14 +177,10 @@ esp_err_t handler_capture_with_light(httpd_req_t *req)
         ESP_LOGD(TAG, "Size: %d, Quality: %d", CCstatus.ImageFrameSize, CCstatus.ImageQuality);
 #endif        
 
-        Camera.LightOnOff(true);
-        const TickType_t xDelay = delay / portTICK_PERIOD_MS;
-        vTaskDelay(xDelay);
-
-        esp_err_t result;
-        result = Camera.CaptureToHTTP(req);
-
-        Camera.LightOnOff(false);
+        // CaptureToHTTP() owns the flash LED: on under the camera lock after the wake, delay ms before the grab, off
+        // right after it (before the send, also on errors). delay=0 in the query: 1 ms, i.e. flash on with no wait
+        // of its own (the settle wait after a wake still applies)
+        esp_err_t result = Camera.CaptureToHTTP(req, (delay > 0) ? delay : 1);
 
 #ifdef DEBUG_DETAIL_ON
         LogFile.WriteHeapInfo("handler_capture_with_light - Done");

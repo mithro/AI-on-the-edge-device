@@ -26,6 +26,7 @@
 #include <sys/param.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <algorithm>
 #include <atomic>
 #include <assert.h>
 
@@ -120,8 +121,9 @@ static volatile int maxWakeMs = 0;
 // (the first skips the round); such a reboot (a guard reboot) raises the count and sets the guard-reboot flag just
 // before it. After CAMERA_WAKE_GUARD_REBOOTS guard reboots in a row the next boot runs the camera always on at
 // CAMERA_XCLK_MHZ_FALLBACK (10 MHz: no WiFi loss with the camera running on the bench; fallback). Count and flag
-// survive esp_restart() and panic / watchdog resets (RTC_NOINIT); a power-on clears both. The flag is read and cleared once at every boot (ReadWakeGuardBootState(), first thing in app_main), so only
-// the boot right after a guard reboot sees it.
+// survive esp_restart() and panic / watchdog resets (RTC_NOINIT); a power-on clears both. The flag is read and cleared
+// once at every boot (ReadWakeGuardBootState(), first thing in app_main), so only the boot right after a guard reboot
+// sees it.
 // In fallback the count is kept. After CAMERA_WAKE_GUARD_RECOVER_ROUNDS flow rounds with an image or
 // CAMERA_WAKE_GUARD_RECOVER_US (camera_wake_check.h), whichever comes first, FlowRoundDone() turns the configured
 // idle mode and XCLK back on at runtime (probation). The count is still kept, so a wake failure that reboots again
@@ -1830,22 +1832,29 @@ static size_t jpg_encode_stream(void *arg, size_t index, const void *data, size_
 // (buf / len: the frame's, or the demo image's), so that the frame buffer can be returned and the camera powered down
 // (sleepLocked()) before the bytes are used: decoded (flow) or sent over HTTP (/capture, /img_tmp/raw.jpg). A running
 // camera disturbs WiFi (at 20 MHz /capture sent truncated pictures while the camera stayed awake for the transfer).
-// NULL if there is nothing to copy or no PSRAM for it (one warning): the caller then uses the frame buffer with the
-// camera awake, as before. Free with heap_caps_free().
+// NULL if there is nothing to copy or no PSRAM for it (one warning until a copy succeeds again): the caller then uses
+// the frame buffer with the camera awake, as before. Free with heap_caps_free().
 static uint8_t *copyPictureLocked(const uint8_t *buf, size_t len, const char *who)
 {
     if ((buf == NULL) || (len == 0))
     {
         return NULL;
     }
+    static bool copyFailLogged = false; // camera lock held: one warning until a copy succeeds again
     uint8_t *copy = (uint8_t *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (copy == NULL)
     {
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": no PSRAM for a " + std::to_string(len) +
-                                                   " byte copy of the picture (" + memInfo() +
-                                                   "): the camera stays on until the picture is used");
+        if (!copyFailLogged)
+        {
+            copyFailLogged = true;
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, std::string(who) + ": no PSRAM for a " + std::to_string(len) +
+                                                       " byte copy of the picture (" + memInfo() +
+                                                       "): the camera stays on until the picture is used (logged "
+                                                       "once until a copy succeeds again)");
+        }
         return NULL;
     }
+    copyFailLogged = false;
     memcpy(copy, buf, len);
     return copy;
 }
@@ -1958,6 +1967,10 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     // is taken: the decode below, the rest of the round (alignment, digits, MQTT / InfluxDB / webhook publishing)
     // and any other task's network traffic run with the camera off. No PSRAM for the copy: decoded from the frame
     // buffer with the camera awake, as before.
+    // The picture size the camera was set to, read with the camera lock held: SetQualityZoomSize() (e.g. the setup
+    // page preview) can change CCstatus once the lock is released below
+    const int camWidth = CCstatus.ImageWidth;
+    const int camHeight = CCstatus.ImageHeight;
     const size_t picLen = fb->len;
     uint8_t *pic = copyPictureLocked(fb->buf, picLen, "CaptureToBasisImage");
     if (pic)
@@ -2047,9 +2060,38 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
 
     stbi_uc *p_target;
     stbi_uc *p_source;
-    int channels = 3;
-    int width = CCstatus.ImageWidth;
-    int height = CCstatus.ImageHeight;
+    const int channels = 3; // LoadFromMemory() decodes to RGB (STBI_rgb); _Image is RGB
+    // Copy only what both images hold (each with its own row length): the decoded picture, the target image and the
+    // size the camera was set to can differ (resolution changed in between, a JPEG of another size): no overflow
+    const int width = std::min(camWidth, std::min(_zwImage->width, _Image->width));
+    const int height = std::min(camHeight, std::min(_zwImage->height, _Image->height));
+    static bool sizeMismatchLogged = false; // one warning until the sizes match again
+    if ((_zwImage->width != camWidth) || (_zwImage->height != camHeight) || (_Image->width != camWidth) ||
+        (_Image->height != camHeight))
+    {
+        if (!sizeMismatchLogged)
+        {
+            sizeMismatchLogged = true;
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, "CaptureToBasisImage: picture sizes differ (camera " +
+                                                       std::to_string(camWidth) + "x" + std::to_string(camHeight) +
+                                                       ", decoded " + std::to_string(_zwImage->width) + "x" +
+                                                       std::to_string(_zwImage->height) + ", target " +
+                                                       std::to_string(_Image->width) + "x" +
+                                                       std::to_string(_Image->height) + "): only " +
+                                                       std::to_string((width > 0) ? width : 0) + "x" +
+                                                       std::to_string((height > 0) ? height : 0) + " copied");
+        }
+    }
+    else
+    {
+        sizeMismatchLogged = false;
+    }
+    if ((_Image->rgb_image == NULL) || (_zwImage->rgb_image == NULL) || (_Image->channels != channels))
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CaptureToBasisImage: no RGB image buffer to copy the picture into");
+        delete _zwImage;
+        return ESP_FAIL;
+    }
 
 #ifdef DEBUG_DETAIL_ON
     std::string _zw = "Targetimage: " + std::to_string((int)_Image->rgb_image) + " Size: " + std::to_string(_Image->width) + ", " + std::to_string(_Image->height);
@@ -2061,8 +2103,8 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     {
         for (int y = 0; y < height; ++y)
         {
-            p_target = _Image->rgb_image + (channels * (y * width + x));
-            p_source = _zwImage->rgb_image + (channels * (y * width + x));
+            p_target = _Image->rgb_image + (channels * (y * _Image->width + x));
+            p_source = _zwImage->rgb_image + (channels * (y * _zwImage->width + x));
 
             for (int c = 0; c < channels; c++)
             {
@@ -2244,6 +2286,10 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
     }
 
     LEDOnOff(false); // Status-LED off
+    if (delay > 0)
+    {
+        LightOnOff(false); // Flash-LED off: the frame is taken, off before the send on every path
+    }
 
     // The driver's own frame buffer: put back before esp_camera_fb_return() (the demo image takes its place below,
     // and esp_camera_deinit(), i.e. every full power-down, frees the frame's buffer pointer)
@@ -2275,10 +2321,6 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
         fb->len = camLen;
         esp_camera_fb_return(fb);
         fb = NULL;
-        if (delay > 0)
-        {
-            LightOnOff(false); // Flash-LED off
-        }
         sleepLocked(); // idle power-down until the next capture
         lock.unlock(); // not held during the network transfer
     }
@@ -2320,10 +2362,6 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
         fb->buf = camBuf;
         fb->len = camLen;
         esp_camera_fb_return(fb);
-        if (delay > 0)
-        {
-            LightOnOff(false); // Flash-LED off
-        }
         sleepLocked(); // idle power-down until the next capture
     }
     int64_t fr_end = esp_timer_get_time();

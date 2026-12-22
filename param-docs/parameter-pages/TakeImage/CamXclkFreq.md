@@ -12,7 +12,12 @@ pictures came complete. Stock firmware uses 20 MHz. Some modules also show image
 
 The camera's pixel clock and frame rate follow it: a lower clock gives fewer frames per second, so the
 wait before a picture after the camera is woken (see `CameraPowerDownIdle`) grows with it
-(1 s at 20 MHz, 2 s at 10 MHz, 2.5 s at 8 MHz).
+(1 s at 20 MHz, 2 s at 10 MHz, 2.5 s at 8 MHz). So at the default 10 MHz a `/capture` that wakes
+the camera takes about 1 s longer than at 20 MHz.
+
+Existing `config.ini` files keep what they say: a file with `CamXclkFreq = 20` (or
+`CameraPowerDownIdle = light`) keeps that value until it is edited; only files without the
+parameter get the new default.
 
 With `CameraPowerDownIdle` = `full` (default) the clock only runs while a picture is taken, so the
 WiFi is disturbed only then.

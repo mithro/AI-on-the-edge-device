@@ -258,6 +258,12 @@ respected) before the bytes are used:
 - /capture, /capture_with_flashlight and /img_tmp/raw.jpg (CaptureToHTTP()): the camera lock is
   released too, then the copy is sent over HTTP, so the camera is off during the network transfer
   (at 20 MHz with the camera awake for the send the bench got truncated pictures, above).
+  CaptureToHTTP() owns the flash LED: /capture_with_flashlight passes its `delay` (default 2500 ms;
+  `delay=0` becomes 1 ms, i.e. flash on with no wait of its own) and CaptureToHTTP() switches the
+  flash on under the camera lock after the wake, waits the delay before the grab (it counts towards
+  the settle wait) and switches it off right after the grab, before anything is sent, also when the
+  grab fails. Before, the handler switched the flash on before taking the camera lock (before the
+  wake) and off only after the send.
 - flow rounds (CaptureToBasisImage()): the camera is off before the JPEG is decoded. The flow's
   own network I/O (MQTT, InfluxDB, webhook publishing; the MQTT status line for each step is
   published before the step starts) all comes in later steps, after this one has returned, so it
@@ -341,7 +347,11 @@ fractional divider, i.e. a jittery clock (8, 10, 20 MHz divide evenly: 5, 4, 2).
 each of these clocks falls inside every 2.4 GHz channel, but on the bench a camera always on at 10
 or 8 MHz lost no pings where 20 MHz lost 66.5 % (see above), so 10 MHz is the default and the
 fallback clock; with the idle power-down the clock runs only during captures anyway. 20 MHz stays
-selectable (shorter settle time: 1 s instead of 2 s).
+selectable (shorter settle time: 1 s instead of 2 s). The cost of the default: the settle wait after
+a wake is 2 s at 10 MHz instead of 1 s, so a /capture that wakes the camera takes about 1 s longer
+than at 20 MHz. Existing config.ini files keep their values: one that says `CamXclkFreq = 20` or
+`CameraPowerDownIdle = light` keeps it until it is edited; only a missing parameter takes the new
+default.
 
 Note: PowerResetCamera() (server_camera.cpp, also stock) does nothing: `#if CAM_PIN_PWDN ==
 GPIO_NUM_NC` compares enum constants in the preprocessor, where both read as 0, so it always takes
