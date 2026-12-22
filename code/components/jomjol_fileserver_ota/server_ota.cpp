@@ -1231,10 +1231,11 @@ void doReboot()
 
 void doRebootOTA()
 {
-    ota_before_reboot("OTA reboot"); // A not yet confirmed firmware: confirm now if possible, else the reboot rolls back
-    // An OTA reboot is planned too (upstream never marked it). Marked first (RTC RAM only): a crash or watchdog in the
-    // log write or the camera de-init below is part of the planned reboot, not a crash
+    // An OTA reboot is planned too (upstream never marked it). Marked first (RTC RAM only), as this path always
+    // restarts: a crash or watchdog in the confirm attempt, the log write or the camera de-init below is part of the
+    // planned reboot, not a crash
     MarkPlannedReboot();
+    ota_before_reboot("OTA reboot"); // A not yet confirmed firmware: confirm now if possible, else the reboot rolls back
     LogFile.WriteToFile(ESP_LOG_WARN, TAG, "Reboot in 5sec");
 
     Camera.LightOnOff(false);
@@ -1354,9 +1355,10 @@ static void ota_direct_send(httpd_req_t *req, const char *status, const std::str
 
 
 /* Restart after the flow was stopped for the update (successful or not). If the flow task is parked at a safe
- * point, doRebootOTA() switches the light off and deinitialises the camera first (it also writes to the log,
- * so to the SD card if one is there, marks the reboot as planned and flushes the preallocated text logs). If it was suspended mid-round, restart directly: the round may be using
- * the camera, the SD card or the log. Does not return. */
+ * point, doRebootOTA() first marks the reboot as planned (it always restarts), then switches the light off and
+ * deinitialises the camera (it also writes to the log, so to the SD card if one is there, and flushes the
+ * preallocated text logs). If it was suspended mid-round, restart directly: the round may be using the camera, the
+ * SD card or the log. Does not return. */
 static void ota_direct_restart(void)
 {
     if (ota_direct_flow_suspended) {

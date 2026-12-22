@@ -243,6 +243,12 @@ bool StopMainFlowTaskAtSafePoint(int timeoutMs, bool *wasRunning)
         if (waitedMs >= timeoutMs)
         {
             vTaskSuspend(xHandletask_autodoFlow);
+            // On the dual-core ESP32, vTaskSuspend() of a task running on the other core only sends that core a
+            // yield IPI and returns: the task may still run for a moment. Let it actually stop before the caller
+            // clears the camera wake marker (AbandonWakeMarker()), or the task could set it again just after.
+            // Blocking is fine here: the caller is the /ota_direct httpd handler (it already waits above), and no
+            // lock is held at this point.
+            vTaskDelay(1);
             return false;
         }
         vTaskDelay(200 / portTICK_PERIOD_MS);

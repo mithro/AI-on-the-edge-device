@@ -1189,24 +1189,31 @@ esp_err_t CCamera::SetXclkMHz(int mhz, bool diagOverride, bool *appliedNow)
     }
 
     // Running at another clock: re-init now. A runtime re-init: a crash in it counts as a failed wake, so the re-init
-    // (driver init and the sensor settings) runs under the wake marker; the clean-up and the log lines below do not.
+    // (driver init, the sensor settings and, on failure, the driver clean-up, as in wakeLocked()) runs under the wake
+    // marker; the log lines below do not.
     esp_err_t err;
     {
         WakeInProgress marker;
         err = driverInitLocked();
-        if ((err == ESP_OK) && (sensorSettingsKnown || previewPending))
+        if (err == ESP_OK)
         {
-            applySettingsLocked();
+            if (sensorSettingsKnown || previewPending)
+            {
+                applySettingsLocked();
+            }
+        }
+        else
+        {
+            if (camDriverUp) // unknown sensor module: stop the driver again
+            {
+                esp_camera_deinit();
+                camDriverUp = false;
+            }
+            parkLocked();
         }
     }
     if (err != ESP_OK)
     {
-        if (camDriverUp)
-        {
-            esp_camera_deinit();
-            camDriverUp = false;
-        }
-        parkLocked();
         idleSleepMode = CAMERA_IDLE_FULL; // the next capture tries a wake (with the PWDN reset retry)
         freshLightWake = false;
         firstGrabPending = false;         // that wake sets it again
@@ -1910,7 +1917,7 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
         return ESP_FAIL;
     }
     // This capture wakes the camera, or it was woken / re-initialised and no frame has been grabbed since
-    // (firstGrabPending; e.g. the boot-time InitCam() before the first round when testCamera() did not grab yet)
+    // (firstGrabPending; e.g. a SetXclkMHz() re-init or a settings wake (SensorAwake()) just before the capture)
     const bool woken = !camDriverUp || (idleSleepMode != CAMERA_IDLE_OFF) || firstGrabPending;
     if (!wakeLocked("CaptureToBasisImage")) // powered down (idle) and all wake tries failed
     {

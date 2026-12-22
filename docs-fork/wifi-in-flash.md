@@ -242,14 +242,15 @@ a row (any mix of the two) the next boot runs the camera always on at 20 MHz (fa
 power-down off, one WARN at boot; /api/v1/diag overrides still apply). A crash outside a wake does
 not raise the count; with the count at 2 or more it boots into fallback instead of probation (a
 backstop for a wake crash the marker missed, so an unrelated crash with that count also gives a
-fallback boot). OTA: an OTA reboot (doRebootOTA()) is marked planned first, before its log line and
-the camera de-init. /ota_direct that has to suspend the flow task mid-round clears only the wake
-marker then (the flow may be stopped inside a wake), so a backstop watchdog reset during the upload
-is not counted as a crash in a wake; it is still an unplanned crash reset (with the count at 2 or
-more: fallback instead of probation), so a real crash during the upload stays visible. Its restart
-at the end is marked planned. The rollback restart (firmware not confirmed in time) is marked
-planned before it arms its backstop watchdog. After 288 flow rounds with an image or 24 h,
-whichever comes first, the configured setting comes back at runtime (probation; the count is kept, so the next guard reboot goes straight back to fallback);
+fallback boot). OTA: an OTA reboot (doRebootOTA(), which always restarts) is marked planned first,
+before its confirm attempt, its log line and the camera de-init. /ota_direct that has to suspend the
+flow task mid-round clears only the wake marker then (the flow may be stopped inside a wake), so a
+backstop watchdog reset during the upload is not counted as a crash in a wake; it is still an
+unplanned crash reset (with the count at 2 or more: fallback instead of probation), so a real crash
+during the upload stays visible. Its restart at the end is marked planned. The rollback restart
+(firmware not confirmed in time) is marked planned before it arms its backstop watchdog. After 288
+flow rounds with an image or 24 h, whichever comes first, the configured setting comes back at
+runtime (probation; the count is kept, so the next guard reboot goes straight back to fallback);
 after the same period again the count is cleared. An ordinary reboot (config save, OTA, /reboot:
 planned, no flag) in fallback or probation does not restart the fallback: the next boot resumes
 probation (one WARN), and the probation period (288 rounds / 24 h) starts again at that boot. So
@@ -390,8 +391,9 @@ and the camera would be lost. So they are "unconfirmed" until they connect once:
   boot that starts the setup access point for failed unconfirmed settings (SetupAPRequestPending),
   so its page shows the SSID that failed. The readonly_card_tried rule keeps settings entered in the
   setup access point after a read-only card file failed: the same card in the slot does not
-  overwrite them at every boot. The form keeps the readonly_card_tried value. A confirmed flash copy is never replaced from partition 1, and the
-  card is not read then. HTTP credentials of a replaced flash copy are kept if the card file has none.
+  overwrite them at every boot. The form keeps the readonly_card_tried value. A confirmed flash
+  copy is never replaced from partition 1, and the card is not read then. HTTP credentials of a
+  replaced flash copy are kept if the card file has none.
 
 ### Recovery paths for wrong WiFi settings
 1. Settings never connected (unconfirmed): wait 10 minutes after boot; the open setup access point
