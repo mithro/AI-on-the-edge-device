@@ -1,7 +1,6 @@
 # Bench test binaries (spare ESP32-CAM on rpi4-esp only)
 
-- `diag/`: storage-split at 3991a44 (WiFi diagnostics: GET /api/v1/wifi, ?ps=none|min|max), full USB image set.
-- `baseline/`: minimal WiFi-only station (same ESP-IDF 5.3.1 and sdkconfig, no camera/card/storage code), app only, for 0x10000.
+- `diag/`: storage-split at 4546578 (bisection diagnostics: /api/v1/tasks, /api/v1/diag switches,
+  /api/v1/wifi), full USB image set. Decode backtraces with `diag/AI-on-the-edge.elf`.
 
-Check files with `sha256sum -c SHA256SUMS`. Decode backtraces with the matching `.elf`.
-See TEST_PLAN.md.
+Check files with `sha256sum -c SHA256SUMS`. See TEST_PLAN.md.
