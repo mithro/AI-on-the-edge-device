@@ -64,7 +64,7 @@ typedef struct
 
     bool CameraInitSuccessful;
     bool changedCameraSettings;
-    bool DemoMode;
+    bool DemoMode; // demo mode is active only when CCamera::isDemoActive() is true (this and demoWanted)
     bool SaveAllFiles;
 } camera_controll_config_temp_t;
 
@@ -263,6 +263,7 @@ public:
     int SetLEDIntensity(int _intrel);
     bool testCamera(void);
     bool getCameraInitSuccessful(void);
+    bool isDemoActive(void); // CCstatus.DemoMode && demoWanted; call with the camera lock held (else only a snapshot)
     void useDemoMode(bool enable); // the only writer of CCstatus.DemoMode (under the camera lock); false takes effect also on a lock timeout
 
     framesize_t TextToFramesize(const char *text);

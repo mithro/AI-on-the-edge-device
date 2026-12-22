@@ -72,6 +72,13 @@ uint8_t *demoImage = NULL;    // Buffer holding the demo image in bytes
 // times out). Captures use a demo picture only when both are set, so turning demo mode off always takes effect at the
 // next capture, while demoFiles / demoImage stay as they are for one that is running.
 static std::atomic<bool> demoWanted{false};
+
+// Demo mode is active only when this is true. Call it with the camera lock held (CCstatus.DemoMode is written only
+// under it); without the lock the result is only a snapshot that may change at once.
+bool CCamera::isDemoActive(void)
+{
+    return CCstatus.DemoMode && demoWanted.load();
+}
 #define DEMO_IMAGE_SIZE 30000 // Max size of demo image in bytes
 
 // Camera module bus communications frequency (until config.ini CamXclkFreq is read).
@@ -2034,7 +2041,7 @@ esp_err_t CCamera::CaptureToBasisImage(CImageBasis *_Image, int delay)
     const size_t camLen = fb->len;
     // Read with the camera lock held (also used below once it is released); demoWanted: off at once on
     // useDemoMode(false), even when that timed out on the lock
-    const bool demo = CCstatus.DemoMode && demoWanted.load();
+    const bool demo = isDemoActive();
     if (demo)
     {
         // Use images stored on SD-Card instead of camera image
@@ -2401,7 +2408,7 @@ esp_err_t CCamera::CaptureToHTTP(httpd_req_t *req, int delay)
     // and esp_camera_deinit(), i.e. every full power-down, frees the frame's buffer pointer)
     uint8_t *const camBuf = fb->buf;
     const size_t camLen = fb->len;
-    const bool demo = CCstatus.DemoMode && demoWanted.load(); // demoWanted: see CaptureToBasisImage()
+    const bool demo = isDemoActive(); // read once with the lock held: see CaptureToBasisImage()
     if (demo)
     {
         // Use images stored on SD-Card instead of camera image
@@ -2802,9 +2809,10 @@ void CCamera::useDemoMode(bool enable)
         // capture may be reading them). demoWanted is true only while demo mode is on (the list is filled and
         // DemoMode set under the lock, in one go), so it also says whether the list was non-empty.
         const bool wasOn = demoWanted.exchange(false);
-        LogFile.WriteToFile(wasOn ? ESP_LOG_ERROR : ESP_LOG_DEBUG, TAG,
-                            std::string("Can not stop Demo mode: camera busy (lock timeout); ") +
-                                (wasOn ? "no demo pictures are used from the next capture on" : "it was not on"));
+        LogFile.WriteToFile(wasOn ? ESP_LOG_WARN : ESP_LOG_DEBUG, TAG,
+                            std::string("Demo mode stop: camera busy (lock timeout); ") +
+                                (wasOn ? "demo pictures are off from the next capture on, until demo mode is started again"
+                                       : "it was not on"));
         return;
     }
 
@@ -2853,10 +2861,12 @@ void CCamera::useDemoMode(bool enable)
         // Zeroed first: a newline found in the buffer is then one fgets() read now (it stops after it), also where
         // the line holds a NUL byte (strlen() would stop there)
         memset(line, 0, sizeof(line));
+        const long posBefore = ftell(fd); // -1 if not known: the byte count then falls back to the zeroed buffer
         if (fgets(line, sizeof(line), fd) == NULL)
         {
             break;
         }
+        const long posAfter = (posBefore >= 0) ? ftell(fd) : -1;
         const char *const newline = (const char *)memchr(line, '\n', sizeof(line));
         const bool complete = (newline != NULL) || feof(fd); // also a last line without newline
         if (skipping)
@@ -2866,17 +2876,27 @@ void CCamera::useDemoMode(bool enable)
         }
         if (!complete)
         {
+            if (ferror(fd))
+            {
+                break; // a read error, not a long line: logged after the loop
+            }
             // No newline in a full buffer: the line is too long (not split into two names)
             logTooLong();
             skipping = true;
             continue;
         }
-        // End of the name: the newline, or (last line without one) after the last byte read (the buffer was zeroed);
-        // a CR right before it is dropped (CR LF files; the limit is on the name without them)
+        // End of the name: the newline, or (last line without one) after the last byte read: counted with ftell()
+        // (so NUL bytes at its end count too and the line is skipped below), else (ftell() failed) the last
+        // non-NUL byte of the zeroed buffer. A CR right before it is dropped (CR LF files; the limit is on the name
+        // without them)
         size_t end;
         if (newline != NULL)
         {
             end = (size_t)(newline - line);
+        }
+        else if ((posAfter >= posBefore) && (posBefore >= 0) && ((size_t)(posAfter - posBefore) < sizeof(line)))
+        {
+            end = (size_t)(posAfter - posBefore);
         }
         else
         {
