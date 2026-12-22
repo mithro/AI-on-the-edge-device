@@ -94,5 +94,5 @@ function initFileServer() {
   bold.textContent = getPath().replace("/fileserver", "");
   currentpath.textContent = "Current path: ";
   currentpath.appendChild(bold);
-  document.cookie = "page=" + getPath() + "; path=/";
+  document.cookie = "page=" + encodeURIComponent(getPath()) + "; path=/";
 }

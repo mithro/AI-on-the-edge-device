@@ -394,6 +394,19 @@ static void test_name_safe_for_form(void)
     CHECK(!server_path_name_safe_for_form("a\x7f" "b"));
     CHECK(!server_path_name_safe_for_form("caf\xc3\xa9.jpg"));   // UTF-8 (non-ASCII)
     CHECK(!server_path_name_safe_for_form("\xff"));
+    // exhaustive: every one-byte name 1-255 is accepted exactly when the byte is
+    // an ASCII letter or digit or one of . _ - + = , ; ( ) ! @ $ ~ :
+    const std::string allowed = "._-+=,;()!@$~:";
+    for (int b = 1; b <= 255; b++) {
+        const bool expect = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+                            allowed.find((char)b) != std::string::npos;
+        const char name[2] = {(char)b, '\0'};
+        const bool got = server_path_name_safe_for_form(name);
+        if (got != expect) {
+            fprintf(stderr, "server_path_name_safe_for_form: byte 0x%02x gave %d, expected %d\n", b, got, expect);
+        }
+        CHECK(got == expect);
+    }
 }
 
 // HTML escaping of listing names (server_path_html_escape)

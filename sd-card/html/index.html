@@ -53,8 +53,7 @@
         
         function getCookie(cname) {
 			let name = cname + "=";
-			let decodedCookie = decodeURIComponent(document.cookie);
-			let ca = decodedCookie.split(';');
+			let ca = document.cookie.split(';');
 			for(let i = 0; i <ca.length; i++) {
 				let c = ca[i];
 				
@@ -63,7 +62,13 @@
 				}
 				
 				if (c.indexOf(name) == 0) {
-					return c.substring(name.length, c.length);
+					// A malformed % sequence (e.g. an old unencoded cookie) must not
+					// stop the page loading: treat it as no saved page.
+					try {
+						return decodeURIComponent(c.substring(name.length, c.length));
+					} catch (e) {
+						return "";
+					}
 				}
 			}
         return "";

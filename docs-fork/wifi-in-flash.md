@@ -863,12 +863,13 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
 - File server list: names are HTML-escaped. Only a name made of ASCII letters,
   digits and . _ - + = , ; ( ) ! @ $ ~ : (an allowlist,
   server_path_name_safe_for_form in server_path.cpp, host-tested) gets a link
-  and a Delete button, with the name as is in the URL. Any other name (a space,
-  # ? % & " ' < > ` { } [ ] ^ |, a control character or any non-ASCII byte,
-  e.g. UTF-8) is listed as plain text with no link and no Delete button: the
-  server does not URL-decode paths (get_path_from_uri in server_help.cpp), so
-  a percent-encoded link would not find the file. Such a file has to be
-  handled another way (e.g. a card file on a computer).
+  and a Delete button, with the name as is in the URL. Any other name (any
+  other character, for example a space, # ? % & " ' < > ` { } [ ] ^ |, a
+  control character or any non-ASCII byte, e.g. UTF-8) is listed as plain
+  text with no link and no Delete button: the server does not URL-decode
+  paths (get_path_from_uri in server_help.cpp), so a percent-encoded link
+  would not find the file. Such a file has to be handled another way (e.g. a
+  card file on a computer).
 - Known gap (TODO in main.cpp): without the flow, the camera endpoints use the
   built-in camera defaults (VGA, quality 12, LED intensity 4096). The [TakeImage]
   settings are only applied by ClassFlowTakeImage::ReadParameter, which also
