@@ -36,9 +36,12 @@ class CImageBasis
         // it is claimed for "TakeImage", else the PSRAM heap): freed with stbi_image_free(), which never frees the
         // shared region. Otherwise an owned rgb_image (memsize > 0) is from malloc_psram_heap(): free_psram_heap().
         bool stbiBuffer = false;
+        // rgb_image is the start of the shared PSRAM region, claimed for "Aligning" by this object ("tmpImage", copy
+        // constructor). Set only when that claim succeeded: only then is the region given back (never someone else's).
+        bool sharedRegionOwner = false;
 
         // Frees rgb_image with the allocator it came from, if this object owns it (not externalImage), and sets it to
-        // NULL, memsize to 0. "tmpImage" (the shared region, copy constructor) gives the region back instead.
+        // NULL, memsize to 0. A shared region buffer (sharedRegionOwner) gives the region back instead.
         void ReleaseOwnedBuffer();
 
         void memCopy(uint8_t* _source, uint8_t* _target, int _size);
@@ -75,7 +78,7 @@ class CImageBasis
 
         // Takes over the buffer given to the constructor: it must be from malloc_psram_heap() (freed with
         // free_psram_heap(), so memsize is set; before, memsize stayed 0 and the buffer leaked)
-        void SetIndepended(){externalImage = false; stbiBuffer = false; memsize = width * height * channels;};
+        void SetIndepended(){externalImage = false; stbiBuffer = false; sharedRegionOwner = false; memsize = width * height * channels;};
 
         void CreateEmptyImage(int _width, int _height, int _channels);
         void EmptyImage();
@@ -85,7 +88,13 @@ class CImageBasis
         CImageBasis(std::string name, std::string _image);
         CImageBasis(std::string name, uint8_t* _rgb_image, int _channels, int _width, int _height, int _bpp);
         CImageBasis(std::string name, int _width, int _height, int _channels);
+        // A copy of _copyfrom's image. Named "tmpImage" (ClassFlowAlignment): in the shared PSRAM region (claimed for
+        // "Aligning"), else in the PSRAM heap. No buffer (ImageOkay() false) if that fails or _copyfrom has none.
         CImageBasis(std::string name, CImageBasis *_copyfrom);
+
+        // Not copyable: an object owns its buffer (or the shared region claim) and frees it once (rule of three)
+        CImageBasis(const CImageBasis &) = delete;
+        CImageBasis &operator=(const CImageBasis &) = delete;
 
         void Resize(int _new_dx, int _new_dy);        
         void Resize(int _new_dx, int _new_dy, CImageBasis *_target);        

@@ -25,6 +25,10 @@ class CTfLiteClass
         uint8_t *tensor_arena;
 
         unsigned char *modelfile = NULL;
+        // The shared PSRAM region claim (tensor arena: constructor; model: ReadFileToModel()) was obtained: only then
+        // is it given back (destructor); a failed claim (region in use) must not give back someone else's
+        bool sharedTensorClaimed = false;
+        bool sharedModelClaimed = false;
 
 
         float* input;
@@ -38,6 +42,9 @@ class CTfLiteClass
     public:
         CTfLiteClass();
         ~CTfLiteClass();        
+        // Not copyable: an object gives its shared PSRAM claim back once
+        CTfLiteClass(const CTfLiteClass &) = delete;
+        CTfLiteClass &operator=(const CTfLiteClass &) = delete;
         bool LoadModel(std::string _fn);
         bool MakeAllocate();
         void GetInputTensorSize();

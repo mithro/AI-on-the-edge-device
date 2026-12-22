@@ -190,9 +190,13 @@ bool ClassFlowAlignment::doFlow(string time)
     if (!ImageTMP) {
         ImageTMP = new CImageBasis("tmpImage", ImageBasis); // Make sure the name does not get change, it is relevant for the PSRAM allocation!
 
-        if (!ImageTMP) {
+        // No buffer: the shared PSRAM region is in use, or the image does not fit it (both logged there; a round
+        // checks the size before its capture, ClassFlowTakeImage::doFlow()). Nothing to align into: the step fails
+        // (ImageTMP would be used without a buffer below)
+        if (!ImageTMP->ImageOkay()) {
             LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "Can't allocate tmpImage -> Exec this round aborted!");
-            LogFile.WriteHeapInfo("ClassFlowAlignment-doFlow");
+            delete ImageTMP;
+            ImageTMP = NULL;
             return false;
         }
     }

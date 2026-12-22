@@ -7,7 +7,10 @@
 #include "ClassControllCamera.h"
 #include "../../include/defines.h"
 
+#include <stdint.h>
 #include <string>
+
+#include "esp_log.h"
 
 // WaitBeforeTakingPicture (seconds) as stored (CCstatus / CFstatus): text parsed without exceptions (a number
 // too large for a long saturates instead of throwing), then limited to 0 .. WAIT_BEFORE_PICTURE_MAX_S (10 s: the flash
@@ -24,8 +27,14 @@ protected:
     int rawImageWidth = 0;       // the size rawImage's buffer was allocated with (ReadParameter())
     int rawImageHeight = 0;
     bool rawSizeChangeLogged = false; // the camera's size differs from it: logged once until it matches again
+    int64_t sharedSkipLastLogUs = 0;  // skipRoundWithoutCapture(): last line logged (0: none in this streak)
+    std::string sharedSkipLastWhy;    // the reason in that line
+    int sharedSkipSuppressed = 0;     // rounds skipped since without a line
 
     void takePictureWithFlash(int flash_duration);
+    // The round is skipped without a capture (captureSkipped, as a capture without a picture) for want of the shared
+    // PSRAM region: why is logged at level, rate-limited (once at the start of a streak, then at most once per hour)
+    void skipRoundWithoutCapture(esp_log_level_t level, const std::string &why);
 
     void SetInitialParameter(void);
 

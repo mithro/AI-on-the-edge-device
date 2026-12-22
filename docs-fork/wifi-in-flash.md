@@ -669,14 +669,35 @@ the scheduled capture + AI reading may stop. "Only script/API setup needs to wor
   - cutref answers "Device Busy" (200) while a round runs, and also when the
     shared PSRAM region is in use by another step (e.g. a test_take or another
     cutref still running; logged as "shared PSRAM in use for <step>"). The
-    region is reserved at boot, so this is never a lack of memory. Every step
+    region is reserved at boot, so this is never a lack of memory (not reserved:
+    500 "Out of memory"). cutref claims the region first and then checks the
+    flow (busy: the claim is given back unused), so a round that starts during
+    a cutref finds the region in use and skips its capture (below). Every step
     is checked: cutting the marker out of in= (corner inside the image),
     loading the "_org.jpg" and writing out= (every write and the close; a
     partial file is removed); a failure answers 500 "CutImage failed: ..."
     instead of "CutImage Done", which the page treats as failure.
-  - Who uses the shared PSRAM region (psram.cpp sharedMemoryInUseFor) is read
-    and claimed under a mutex: the flow task and the httpd handlers both claim
-    it, and a std::string must not be read while another task assigns it.
+  - Who uses the shared PSRAM region (psram.cpp sharedMemoryInUseFor, and the
+    task that claimed it) is read and claimed under a mutex: the flow task and
+    the httpd handlers both claim it, and a std::string must not be read while
+    another task assigns it. Only a claim that was obtained is given back: the
+    TakeImage step, cutref, the alignment's tmpImage (CImageBasis
+    sharedRegionOwner) and the tensor arena / model (CTfLiteClass) each keep
+    whether their claim succeeded, and each release gives back only its own
+    step's claim (any other is left as it is, with an ERROR). A round whose
+    TakeImage step cannot claim the region (in use, or not reserved at boot)
+    or whose picture would not fit it as the alignment's tmpImage (an ImageSize
+    whose RGB size is above the region's 2182348 bytes, e.g. XGA 1024x768 and
+    up) is skipped before the capture like a round without a camera image
+    (status "No camera image"), with one line at the start of such a streak and at most one per hour while it lasts, instead of
+    decoding into the heap (a failed decode reboots) or writing the tmpImage
+    past the region's end. STBI gets region memory (buffers of 100000 bytes or
+    more) only while the calling task holds the "TakeImage" claim; any other
+    large decode (e.g. a marker template while the alignment holds the region
+    for the tmpImage at its start) comes from the PSRAM heap. Host tests of the
+    claims and of CImageBasis' buffer ownership through a simulated round (fake
+    heap_caps_* counting every allocation and free, the real stb decoder):
+    jomjol_image_proc/test/host.
   - An image loaded from a file or from memory (CImageBasis, stbi_load*) is
     freed again (it leaked before: every cutref leaked the cut marker's PSRAM
     buffer), with stbi_image_free(), which leaves a buffer inside the shared

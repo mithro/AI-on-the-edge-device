@@ -205,6 +205,12 @@ bool CTfLiteClass::MakeAllocate()
     #endif
 
     LogFile.WriteToFile(ESP_LOG_DEBUG, TAG, "CTfLiteClass::MakeAllocate");
+    if ((this->tensor_arena == NULL) || (this->model == nullptr))
+    {
+        // No tensor arena (the shared PSRAM region was in use when this object was made) or no model loaded
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CTfLiteClass::MakeAllocate: no tensor arena or no model");
+        return false;
+    }
     this->interpreter = new tflite::MicroInterpreter(this->model, resolver, this->tensor_arena, this->kTensorArenaSize);
     LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Trying to load the model. If it crashes here, it ist most likely due to a corrupted model!");
 
@@ -283,7 +289,11 @@ bool CTfLiteClass::ReadFileToModel(std::string _fn)
         LogFile.WriteHeapInfo("CTLiteClass::Alloc modelfile start");
 #endif
 
-    modelfile = (unsigned char*)psram_get_shared_model_memory();
+    if (modelfile == NULL) // claimed once per object (a second load reuses it)
+    {
+        modelfile = (unsigned char*)psram_get_shared_model_memory();
+        sharedModelClaimed = (modelfile != NULL);
+    }
   
     if (modelfile != NULL)
     {
@@ -342,6 +352,7 @@ CTfLiteClass::CTfLiteClass()
     this->output = nullptr;
     this->kTensorArenaSize = TENSOR_ARENA_SIZE;
     this->tensor_arena = (uint8_t*)psram_get_shared_tensor_arena_memory();
+    this->sharedTensorClaimed = (this->tensor_arena != NULL);
 }
 
 
@@ -349,5 +360,9 @@ CTfLiteClass::~CTfLiteClass()
 {
   delete this->interpreter;
 
-  psram_free_shared_tensor_arena_and_model_memory();
+  // Only a claim this object got (a failed one, region in use, leaves the current user's claim alone)
+  if (sharedTensorClaimed || sharedModelClaimed)
+  {
+    psram_free_shared_tensor_arena_and_model_memory();
+  }
 }        

@@ -13,6 +13,7 @@
 #include "MainFlowControl.h"
 
 #include "esp_wifi.h"
+#include "esp_timer.h"
 #include "esp_log.h"
 #include "../../include/defines.h"
 #include "psram.h"
@@ -627,10 +628,75 @@ string ClassFlowTakeImage::getHTMLSingleStep(string host)
     return result;
 }
 
+// A round skipped before its capture for want of the shared PSRAM region (skipRoundWithoutCapture()): logged at the
+// start of a streak of such rounds (or when the reason changes) and then at most once per hour while it lasts (each
+// such round is also counted by ClassFlowControll::doFlow(), whose status says "no camera image"); the rounds in
+// between are counted in the next line
+static const int64_t SHARED_REGION_SKIP_LOG_INTERVAL_US = 60LL * 60 * 1000 * 1000;
+
+void ClassFlowTakeImage::skipRoundWithoutCapture(esp_log_level_t level, const std::string &why)
+{
+    const int64_t now_us = esp_timer_get_time();
+    if ((sharedSkipLastLogUs == 0) || (why != sharedSkipLastWhy) ||
+        ((now_us - sharedSkipLastLogUs) >= SHARED_REGION_SKIP_LOG_INTERVAL_US))
+    {
+        std::string msg = "Round skipped before the capture: " + why;
+        if (sharedSkipSuppressed > 0)
+        {
+            msg += " (" + std::to_string(sharedSkipSuppressed) + " more rounds skipped so since the last such message)";
+        }
+        msg += "; logged at most once per hour while it lasts";
+        LogFile.WriteToFile(level, TAG, msg);
+        sharedSkipLastLogUs = (now_us != 0) ? now_us : 1;
+        sharedSkipLastWhy = why;
+        sharedSkipSuppressed = 0;
+    }
+    else
+    {
+        sharedSkipSuppressed++;
+    }
+    captureSkipped = true;
+    Camera.FlowCaptureFailed(); // not a round with an image (FlowRoundDone())
+}
+
 // wird bei jeder Auswertrunde aufgerufen
 bool ClassFlowTakeImage::doFlow(string zwtime)
 {
-    psram_init_shared_memory_for_take_image_step();
+    // The picture is decoded into the shared PSRAM region, claimed for this step. Without the claim (in use, e.g. by a
+    // /editflow cutref, or not reserved at boot) the round is skipped (no capture): decoding into the PSRAM heap
+    // instead would need about as much again, and a failed decode reboots (CaptureToBasisImage())
+    std::string sharedUser;
+    if (!psram_init_shared_memory_for_take_image_step(&sharedUser))
+    {
+        if (sharedUser.empty())
+        {
+            skipRoundWithoutCapture(ESP_LOG_ERROR, "the shared PSRAM region was not reserved at boot");
+        }
+        else
+        {
+            skipRoundWithoutCapture(ESP_LOG_WARN, "the shared PSRAM region is in use for '" + sharedUser + "'");
+        }
+        return true; // CaptureSkipped(): ClassFlowControll::doFlow() ends the round
+    }
+
+    // The alignment's working copy of this picture (tmpImage) goes into the shared region too: a picture larger than
+    // the region (an ImageSize above what it holds) could not be aligned, so the round is skipped here, before the
+    // capture, rather than failing in the alignment (a failed step is repeated and reboots after 5 tries)
+    const uint64_t tmpImageBytes = (uint64_t)rawImageWidth * (uint64_t)rawImageHeight * 3;
+    if (tmpImageBytes > (uint64_t)psram_shared_region_size())
+    {
+        psram_deinit_shared_memory_for_take_image_step();
+        skipRoundWithoutCapture(ESP_LOG_ERROR, "the picture (" + std::to_string(rawImageWidth) + "x" +
+                                                   std::to_string(rawImageHeight) + ", " +
+                                                   std::to_string(tmpImageBytes) + " bytes as RGB) does not fit "
+                                                   "the shared PSRAM region (" +
+                                                   std::to_string(psram_shared_region_size()) +
+                                                   " bytes) for its alignment; choose a smaller ImageSize");
+        return true;
+    }
+    sharedSkipLastLogUs = 0; // the region is usable again: a new streak is logged at once
+    sharedSkipLastWhy.clear();
+    sharedSkipSuppressed = 0;
 
     // Seconds to ms without int overflow, capped (WaitBeforeTakingPicture is capped where it is read already)
     int flash_duration = waitBeforePictureMs(CCstatus.WaitBeforePicture);

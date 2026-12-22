@@ -1309,8 +1309,40 @@ esp_err_t handler_editflow(httpd_req_t *req)
         out = editflow_sdcard_path(outchar, true); // makes /img/tmp if out is in it
 
         httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+        // The shared PSRAM region is claimed first, then the flow is checked: a round that starts after the claim
+        // finds the region in use and skips its capture (ClassFlowTakeImage::doFlow()), and one that is already
+        // running is seen below. (Checked the other way round, a round could start between the check and the claim.)
+        std::string shared_user;
+        if (!psram_init_shared_memory_for_take_image_step(&shared_user))
+        {
+            // The shared PSRAM region is in use by another step (a round, a /editflow test_take or another cutref
+            // still running): busy. Not reserved at boot ("" user): the device is short of memory (it is in an error
+            // state then, no rounds run)
+            static int64_t last_warn_us = 0;
+            static int suppressed = 0;
+            // shared_user is an internal step name (no path from the request), so it may go to the card log
+            const std::string what = shared_user.empty()
+                                         ? std::string("Cutting the alignment marks not possible: the shared PSRAM "
+                                                       "region was not reserved at boot")
+                                         : "Cutting the alignment marks not possible: shared PSRAM in use for '" +
+                                               shared_user + "'";
+            log_editflow_refusal(last_warn_us, suppressed, what.c_str(), "state: '" + flowctrl.getActStatus() + "'");
+            if (shared_user.empty())
+            {
+                zw = "Out of memory";
+                httpd_resp_set_status(req, "500 Internal Server Error");
+                httpd_resp_set_type(req, "text/plain");
+            }
+            else
+            {
+                zw = "Device Busy";
+            }
+            httpd_resp_send(req, zw.c_str(), zw.length());
+            return ESP_OK;
+        }
         if (!(flowctrl.SetupModeActive || flowctrl.isFlowIdle()))
         {
+            psram_deinit_shared_memory_for_take_image_step(); // claimed above: given back unused
             static int64_t last_warn_us = 0;
             static int suppressed = 0;
             log_editflow_refusal(last_warn_us, suppressed,
@@ -1319,21 +1351,6 @@ esp_err_t handler_editflow(httpd_req_t *req)
             zw = "Device Busy";
             httpd_resp_send(req, zw.c_str(), zw.length());
             return ESP_OK; // answered: not on to the busy check below (a second response)
-        }
-        std::string shared_user;
-        if (!psram_init_shared_memory_for_take_image_step(&shared_user))
-        {
-            // Idle, but the shared PSRAM region (reserved at boot, so never short of memory) is in use by another
-            // step, e.g. a /editflow test_take or another cutref still running: busy, the same answer as above
-            static int64_t last_warn_us = 0;
-            static int suppressed = 0;
-            // shared_user is an internal step name (no path from the request), so it may go to the card log
-            const std::string what = "Cutting the alignment marks not possible: shared PSRAM in use for '" +
-                                      shared_user + "'";
-            log_editflow_refusal(last_warn_us, suppressed, what.c_str(), "state: '" + flowctrl.getActStatus() + "'");
-            zw = "Device Busy";
-            httpd_resp_send(req, zw.c_str(), zw.length());
-            return ESP_OK;
         }
 
         LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Taking image for Alignment Mark Update...");

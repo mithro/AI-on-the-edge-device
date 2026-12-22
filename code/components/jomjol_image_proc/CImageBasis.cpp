@@ -588,9 +588,19 @@ CImageBasis::CImageBasis(string _name, CImageBasis *_copyfrom)
 
     memsize = width * height * channels;
 
+    if ((_copyfrom->rgb_image == NULL) || (memsize <= 0))
+    {
+        LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CImageBasis-Copyfrom (" + name + "): no image to copy");
+        memsize = 0;
+        RGBImageRelease();
+        return;
+    }
 
     if (name == "tmpImage") {
-        rgb_image = (unsigned char*)psram_reserve_shared_tmp_image_memory();
+        // The shared region (claimed for "Aligning"); NULL, with nothing claimed, if it is in use or memsize does not
+        // fit it (e.g. an ImageSize above what the region holds): no write past its end
+        rgb_image = (unsigned char*)psram_reserve_shared_tmp_image_memory((size_t)memsize);
+        sharedRegionOwner = (rgb_image != NULL); // only a claim this object got is given back (ReleaseOwnedBuffer)
     }
     else {
         rgb_image = (unsigned char*)malloc_psram_heap(std::string(TAG) + "->CImageBasis (" + name + ")", memsize, MALLOC_CAP_SPIRAM);
@@ -600,6 +610,7 @@ CImageBasis::CImageBasis(string _name, CImageBasis *_copyfrom)
     {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CImageBasis-Copyfrom: Can't allocate enough memory: " + std::to_string(memsize));
         LogFile.WriteHeapInfo("CImageBasis-Copyfrom");
+        memsize = 0;
         RGBImageRelease();
         return;
     }
@@ -637,6 +648,7 @@ CImageBasis::CImageBasis(string _name, int _width, int _height, int _channels)
     {
         LogFile.WriteToFile(ESP_LOG_ERROR, TAG, "CImageBasis-width,height,ch: Can't allocate enough memory: " + std::to_string(memsize));
         LogFile.WriteHeapInfo("CImageBasis-width,height,ch");
+        memsize = 0;
         RGBImageRelease();
         return;
     }
@@ -752,8 +764,7 @@ void CImageBasis::Contrast(float _contrast)  //input range [-100..100]
 void CImageBasis::ReleaseOwnedBuffer()
 {
     if (!externalImage && (rgb_image != NULL)) {
-        if (name == "tmpImage") { // This image is placed in the shared part of PSRAM (copy constructor)
-            // Only when it got the region: a NULL rgb_image (region in use) must not give back someone else's claim
+        if (sharedRegionOwner) { // the shared part of PSRAM, claimed by this object (copy constructor): given back
             psram_free_shared_temp_image_memory();
         }
         else if (stbiBuffer) { // stbi_load*(): the matching free (a buffer in the shared region is left alone)
@@ -771,6 +782,7 @@ void CImageBasis::ReleaseOwnedBuffer()
     }
     memsize = 0;
     stbiBuffer = false;
+    sharedRegionOwner = false;
 }
 
 
