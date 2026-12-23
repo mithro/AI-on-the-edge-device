@@ -146,6 +146,11 @@ An old `prevalue.ini` copied into the settings is imported into NVS once, on the
 finds no prevalue in NVS. After the import is committed the file is renamed to
 `prevalue.ini.imported`, so a later NVS erase does not bring back that stale value.
 
+The saved prevalue (imported or stored by an earlier boot) is used only once the clock is set:
+after a power-on, its age against `PreValueAgeStartup` is decided in the first round after NTP has
+set the clock; until then it is not used and a reading is taken as read. Stock firmware decided at
+boot, before NTP, and so trusted a value of any age (see `STORAGE_DESIGN.md`, prevalue).
+
 ## Wrong WiFi settings
 
 WiFi settings that reach flash without having connected (typed into the setup access point, or

@@ -9,6 +9,7 @@
 #include <time.h>
 
 #include "time_sntp.h"
+#include "prevalue_age.h"
 
 #include "esp_log.h"
 #include "nvs.h"
@@ -137,6 +138,7 @@ bool ClassFlowPostProcessing::SetPreValue(double _newvalue, string _numbers, boo
 
             NUMBERS[j]->ReturnPreValue = std::to_string(NUMBERS[j]->PreValue);
             NUMBERS[j]->PreValueOkay = true;
+            NUMBERS[j]->PreValueAgePending = false;   // a value set by hand replaces a pending saved one
 
             if (_extern) {
                 time(&(NUMBERS[j]->timeStampLastPreValue));
@@ -269,18 +271,57 @@ void ClassFlowPostProcessing::ApplyLoadedPreValue(int j, const std::string &_zwt
     NUMBERS[j]->PreValue = strtod(_zwvalue.c_str(), NULL);
     NUMBERS[j]->ReturnPreValue = RundeOutput(NUMBERS[j]->PreValue, NUMBERS[j]->Nachkomma + 1);      // To be on the safe side, 1 digit more, as Exgtended Resolution may be on (will only be set during the first run).
     NUMBERS[j]->timeStampLastPreValue = ParsePreValueTime(_zwtime);
+    NUMBERS[j]->PreValueAgePending = false;
+    NUMBERS[j]->PreValueAgeLogged = false;
 
+    // fork: decide the age only with a set clock. Stock compared with time() here even when the clock
+    // still read 1970 (power-on boot, flow init before NTP): the age came out negative and a value of
+    // any age was trusted, so with MaxRateValue every new reading was rejected as "Rate too high".
     time_t tStart;
     time(&tStart);
-    double difference = difftime(tStart, NUMBERS[j]->timeStampLastPreValue);
-    difference /= 60;
+    PreValueAge age = preValueAgeDecide(getTimeIsSet(), tStart, NUMBERS[j]->timeStampLastPreValue, PreValueAgeStartup);
 
-    if (difference > PreValueAgeStartup) {
+    if (age == PREVALUE_AGE_CLOCK_UNSET) {
+        NUMBERS[j]->PreValueOkay = false;   // not used until its age is known
+        NUMBERS[j]->PreValueAgePending = true;
+        LogFile.WriteToFile(ESP_LOG_INFO, TAG, "LoadPreValue: " + NUMBERS[j]->name + ": clock not set yet, the age of the saved value " +
+                            NUMBERS[j]->ReturnPreValue + " (" + _zwtime + ") is decided in the first round with the clock set");
+        return;
+    }
+
+    // Clock set: the stock rule (ok / expired), plus a saved time that is not trustworthy
+    NUMBERS[j]->PreValueOkay = (age == PREVALUE_AGE_OK);
+
+    if (age == PREVALUE_AGE_BAD_STAMP) {
+        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "LoadPreValue: " + NUMBERS[j]->name + ": saved value " + NUMBERS[j]->ReturnPreValue +
+                            " not used, its time (" + _zwtime + ") is from before the clock was set or in the future");
+    }
+}
+
+// fork: called in a round (PreValueMutex held) for a saved value whose age was left undecided at load.
+// _now is the round's image time.
+void ClassFlowPostProcessing::DecidePendingPreValueAge(int j, time_t _now) {
+    PreValueAge age = preValueAgeDecide(getTimeIsSet(), _now, NUMBERS[j]->timeStampLastPreValue, PreValueAgeStartup);
+    std::string saved = NUMBERS[j]->ReturnPreValue + " (" + ConvertTimeToString(NUMBERS[j]->timeStampLastPreValue, "%Y-%m-%dT%H:%M:%S") + ")";
+
+    if (age == PREVALUE_AGE_CLOCK_UNSET) {
+        // Still undecided: not used in this round, so the reading is taken as read (as with an expired
+        // value). The saved value stays pending for a later round until a reading replaces it.
         NUMBERS[j]->PreValueOkay = false;
+
+        if (!NUMBERS[j]->PreValueAgeLogged) {
+            LogFile.WriteToFile(ESP_LOG_WARN, TAG, NUMBERS[j]->name + ": clock still not set, saved value " + saved +
+                                " not used (its age is unknown); the reading is taken as read");
+            NUMBERS[j]->PreValueAgeLogged = true;
+        }
+        return;
     }
-    else {
-        NUMBERS[j]->PreValueOkay = true;
-    }
+
+    NUMBERS[j]->PreValueAgePending = false;
+    NUMBERS[j]->PreValueOkay = (age == PREVALUE_AGE_OK);
+    LogFile.WriteToFile(age == PREVALUE_AGE_BAD_STAMP ? ESP_LOG_WARN : ESP_LOG_INFO, TAG,
+                        NUMBERS[j]->name + ": clock set, saved value " + saved + ": " + preValueAgeText(age) +
+                        (age == PREVALUE_AGE_OK ? ", used" : ", not used (the reading is taken as read)"));
 }
 
 // Returns the number of numbers that got a value from NVS.
@@ -931,6 +972,8 @@ void ClassFlowPostProcessing::InitNUMBERS() {
 
         _number->FlowRateAct = 0; // m3 / min
         _number->PreValueOkay = false;
+        _number->PreValueAgePending = false;
+        _number->PreValueAgeLogged = false;
         _number->AllowNegativeRates = false;
         _number->IgnoreLeadingNaN = false;
         _number->MaxRateValue = 0.1;
@@ -1030,6 +1073,12 @@ bool ClassFlowPostProcessing::doFlow(string zwtime) {
         NUMBERS[j]->ReturnChangeAbsolute = RundeOutput(0.0, NUMBERS[j]->Nachkomma); // always reset change absolute
         NUMBERS[j]->ErrorMessageText = "";
         NUMBERS[j]->Value = -1;
+
+        // fork: a saved value whose age was not decided at load (clock not set then) is decided now,
+        // before anything in this round uses PreValueOkay
+        if (NUMBERS[j]->PreValueAgePending) {
+            DecidePendingPreValueAge(j, imagetime);
+        }
 
         // calculate time difference
         // double LastValueTimeDifference = difftime(imagetime, NUMBERS[j]->timeStampLastValue);         // in seconds
@@ -1221,6 +1270,7 @@ bool ClassFlowPostProcessing::doFlow(string zwtime) {
         NUMBERS[j]->ReturnChangeAbsolute = RundeOutput(NUMBERS[j]->Value - NUMBERS[j]->PreValue, NUMBERS[j]->Nachkomma);
         NUMBERS[j]->PreValue = NUMBERS[j]->Value;
         NUMBERS[j]->PreValueOkay = true;
+        NUMBERS[j]->PreValueAgePending = false;   // the saved value is replaced by this reading
 
         NUMBERS[j]->timeStampLastValue = imagetime;    
         NUMBERS[j]->timeStampLastPreValue = imagetime;

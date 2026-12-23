@@ -43,6 +43,8 @@ struct NumberPost {
     bool ErrorMessage;          // FIXME: not used; can be removed
     int ChangeRateThreshold;  // threshold parameter for negative rate detection
     bool PreValueOkay;          // previousValueValid; indicates that the reading of the previous round has no errors
+    bool PreValueAgePending;    // fork: a saved prevalue is loaded but its age is not decided yet (clock not set at load)
+    bool PreValueAgeLogged;     // fork: the "clock still not set" line for the pending value is logged
     bool AllowNegativeRates;    // allowNegativeRate; defines if the consistency checks allow negative rates between consecutive meter readings.
     bool IgnoreLeadingNaN;
     bool checkDigitIncreaseConsistency; // extendedConsistencyCheck; performs an additional consistency check to avoid wrong readings
