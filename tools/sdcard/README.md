@@ -23,7 +23,7 @@ MBR with three primary partitions, each starting on a 4 MiB boundary (the SD all
 
 | # | Firmware mount | Size (default)  | FS    | Label     | Contents                                   |
 |---|----------------|-----------------|-------|-----------|--------------------------------------------|
-| 1 | `/sdcard/ro`   | 64 MiB @ 4 MiB  | FAT16 | AIOTE_RO  | `html/`, `models/*.tflite`, `config_seed/`, `demo/`, `prepared.txt` (read only to the firmware) |
+| 1 | `/sdcard/ro`   | 64 MiB @ 4 MiB  | FAT16 | AIOTE_RO  | `html/`, `models/*.tflite` (and `*.tfl`), `config_seed/`, `demo/`, `prepared.txt` (read only to the firmware) |
 | 2 | `/sdcard`      | 256 MiB or more | FAT32 | AIOTE_LOG | `log/manifest.txt`, `log/<kind>/slot_NN.txt` |
 | 3 | `/sdcard/img`  | rest of card    | FAT32 | AIOTE_IMG | `manifest.txt`, `<kind>/DDD/NNNNNN.jpg`, `tmp/` |
 
@@ -156,7 +156,8 @@ sudo python3 tools/sdcard/prepare_sdcard.py --device /dev/sdX --yes-really-erase
     --from-old-card ~/cameras/welland/old-card.img
 ```
 
-This erases the whole card. Before writing anything it prints what it is about to erase: the
+This erases the whole card. Before writing anything it prints the plan (and stops there if
+the settings seed is too big, see `--config-dir`), then what it is about to erase: the
 size, vendor, model and serial number from `/sys`, the partitions the kernel knows, and the
 partitions and FAT labels found on the card now. On a terminal you then type the device name
 (`sdX`) to go on; anything else stops. Run from a script (no terminal), it needs
@@ -197,7 +198,7 @@ zero blocks, or old data stays inside the slot files.
   bs=4M conv=sparse`; an MBR card or a card with no partition table) or the card's top folder
   (where it is mounted, holding `config/`). From the old card's `config/` it copies only
   `config.ini`, `ref*.jpg`, `reference.jpg`, `align.txt`, `prevalue.ini` and `certs/` (all of
-  it) to `config_seed/`, and `*.tflite` to `models/`; it also copies the top-level `wlan.ini`
+  it) to `config_seed/`, and `*.tflite` and `*.tfl` to `models/`; it also copies the top-level `wlan.ini`
   to the top of partition 2 (`/sdcard/wlan.ini` on the device), never to `config_seed/`.
   Nothing else is taken (old logs, images, web pages and other files, and copies of `wlan.ini`
   inside `config/` or `certs/`, are listed as "not copied"). The firmware copies `config_seed/` into its flash settings partition on first boot
@@ -213,15 +214,20 @@ zero blocks, or old data stays inside the slot files.
   any folder), and such files are left out with a warning. Prepare a new card (or an image of one), so the old card stays as a backup.
 - `--config-dir DIR`: instead of `--from-old-card`, a config folder (`config.ini`, `ref*.jpg`,
   `reference.jpg`, `certs/`, ...). Everything in it is copied to `config_seed/` on partition 1,
-  except its `*.tflite`, which go to `models/`, and `wlan.ini` (and copies such as
+  except its models (`*.tflite`, `*.tfl`; those at the top go to `models/`, those in
+  subfolders are left out), and `wlan.ini` (and copies such as
   `wlan.ini.bak`): a `wlan.ini` in it goes to the top of partition 2 instead, as above.
   Default: `sd-card/config` (the upstream defaults); `--no-seed` leaves the seed out. Keep the
   seed small: the firmware copies it into its 448 KiB settings partition only if its own
   estimate fits (`settings_fs.cpp`, `plan_tree()`): each file rounded up to 4 KiB plus 4 KiB,
-  8 KiB per folder, plus a 16 KiB reserve, against the 440 KiB a fresh partition has free.
-  Otherwise it copies none of it and runs unconfigured. The tool makes the same estimate,
-  shows it in the plan (`--plan-only`), warns within 10% of the limit and refuses to write a
-  seed over it (drop old `*_org.jpg` or other spare images) unless `--allow-oversize-seed`.
+  8 KiB per folder (also a folder that holds only models), plus a 16 KiB reserve, against the
+  440 KiB free on a freshly formatted partition (less if the settings flash already holds
+  files, such as an imported wlan.ini). Otherwise it copies none of it and runs unconfigured.
+  The tool makes the same estimate, shows it in the plan (`--plan-only`), warns within 10% of
+  the limit and refuses to write a seed over it (drop old `*_org.jpg` or other spare images;
+  with `--from-old-card`, copy the old `config/` to a folder, trim it, and use `--config-dir`
+  instead) unless `--allow-oversize-seed`. With `--device` the plan is shown, and an oversize
+  seed refused, before the card is erased or its name asked for.
 - `--html-dir DIR`: web pages, default `sd-card/html` (the release build's html folder is the
   complete one). `--no-demo` leaves out `demo/`.
 - `--ro-mib N` (64), `--log-mib N` (256, or more when the automatic image index needs it):
