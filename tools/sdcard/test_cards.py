@@ -1781,6 +1781,59 @@ class Helpers(unittest.TestCase):
             "[InfluxDBv2]", "[Webhook]", "[PostProcessing]", "[AutoTimer]", "[DataLogging]",
             "[Debug]", "[System]", "[Syslog]"]))
 
+    def test_fw_config_lines_like_fgets(self):
+        # InitFlow() / getNextLine(): fgets(zw, 1024) reads at most 1023 bytes, newline
+        # included, and std::string(zw) ends each piece at its first NUL.
+        self.assertEqual(prep.fw_config_lines(b""), [])
+        self.assertEqual(prep.fw_config_lines(b"a\n\nb"), ["a\n", "\n", "b"])
+        self.assertEqual(prep.fw_config_lines(b"x" * 1023 + b"\n"), ["x" * 1023, "\n"])
+        self.assertEqual(prep.fw_config_lines(b"y" * 2500 + b"\nz\n"),
+                         ["y" * 1023, "y" * 1023, "y" * 454 + "\n", "z\n"])
+        self.assertEqual(prep.fw_config_lines(b"\x00a\nb\x00\x00c\n\xe9\n"),
+                         ["", "b", "\xe9\n"])
+        # The firmware sees "[takeimage]", makes a TakeImage flow, rejects it and loops.
+        nul = b"[takeimage]\x00x\n"
+        self.assertEqual(prep.fw_looping_headers(nul), ["[takeimage]"])
+        self.assertIn("config.ini line '[takeimage]'", prep.looping_headers_error(nul))
+        # A comment line of 1023 bytes or more: the firmware reads its first 1023 bytes as one
+        # line and what follows as the next, here a header that loops.
+        long_ini = b"[TakeImage]\n;" + b"x" * 1022 + b"[takeimage]\n[Alignment]\n"
+        self.assertEqual(prep.fw_config_lines(long_ini),
+                         ["[TakeImage]\n", ";" + "x" * 1022, "[takeimage]\n", "[Alignment]\n"])
+        self.assertEqual(prep.fw_looping_headers(long_ini), ["[takeimage]"])
+        self.assertIsNotNone(prep.looping_headers_error(long_ini))
+        # One byte shorter, the '[' falls in the first piece: no header.
+        short_ini = b";" + b"x" * 1021 + b"[takeimage]\n"
+        self.assertEqual(prep.fw_looping_headers(short_ini), [])
+        # The Model reading sees the same pieces.
+        self.assertEqual(
+            prep.config_flow_models(b";" + b"x" * 1022 + b"[Analog]\nModel = a.tflite\n"
+                                    b"[Digits]\nModel = b.tflite\x00junk\n"),
+            [("[Analog]", "a.tflite", "a.tflite"), ("[Digits]", "b.tflite", "b.tflite")])
+        self.assertEqual(
+            prep.config_flow_models(b"[Analog]\nModel = " + b"m" * 1015 + b"Model = c.tfl\n"),
+            [("[Analog]", "c.tfl", "c.tfl")])
+
+    def test_fw_flow_headers_disjoint(self):
+        # _fw_looping_section() stops at the first entry that matches, CreateClassFlow() lets
+        # the last one win: no line may match two entries. Each key (and, for the "[DIGITS"
+        # prefix, lines that start with it) matches its own entry only.
+        for entry in prep.FW_FLOW_HEADERS:
+            key, prefix = entry[0], entry[1]
+            lines = [key] + ([key + "]", key + "OLD", key + "] ;X"] if prefix else [])
+            for line in lines:
+                self.assertEqual(
+                    [e[0] for e in prep.FW_FLOW_HEADERS if prep.fw_creates_flow(e, line)],
+                    [key], line)
+        # Every spelling a ReadParameter() accepts, and every correct spelling, makes at most
+        # one flow.
+        for entry in prep.FW_FLOW_HEADERS:
+            for text in entry[2] + (entry[5],):
+                up = prep._fw_upper(text)
+                self.assertLessEqual(
+                    sum(1 for e in prep.FW_FLOW_HEADERS if prep.fw_creates_flow(e, up)), 1,
+                    text)
+
     def test_stock_configs_never_loop(self):
         for rel in ("config/config.ini", "demo/config.ini"):
             with open(os.path.join(SD_CARD, rel), "rb") as f:

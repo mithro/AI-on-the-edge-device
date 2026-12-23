@@ -262,12 +262,33 @@ def fw_split_line(line):
     return out
 
 
+def fw_config_lines(config_ini):
+    """config.ini as the firmware's line reads see it, as str (latin-1), each with its '\\n' if
+    it has one.
+
+    ClassFlowControll::InitFlow() and ClassFlow::getNextLine() read with fgets(zw, 1024) and
+    take std::string(zw): fgets() reads up to and including the next '\\n', but at most 1023
+    bytes, so a longer line comes as several pieces, each read as a line of its own (a header
+    after 1023 bytes of comment is a header); std::string(zw) then ends each piece at its first
+    NUL ("[takeimage]\\x00x" is "[takeimage]"). A last line with no '\\n' is returned too
+    (see config_flow_models() and fw_looping_headers() for what that costs)."""
+    out = []
+    pos = 0
+    while pos < len(config_ini):
+        end = config_ini.find(b"\n", pos, pos + 1023)
+        end = min(pos + 1023, len(config_ini)) if end < 0 else end + 1
+        out.append(config_ini[pos:end].partition(b"\0")[0].decode("latin-1"))
+        pos = end
+    return out
+
+
 def config_flow_models(config_ini):
     """The Model values the firmware's flow would load from config.ini, as
     [(section, value, basename)], in file order.
 
     Read the way the flow reads it. ClassFlowControll::InitFlow() takes the file line by line
-    (split at '\\n' only) and starts a section at a line that, trimmed, is "[Analog]" or
+    (fw_config_lines(): split at '\\n' only, in pieces of at most 1023 bytes, each cut at its
+    first NUL) and starts a section at a line that, trimmed, is "[Analog]" or
     "[Digits]" (any case); ClassFlowCNNGeneral::ReadParameter() then reads lines until one
     that, trimmed, starts with '[' or ";[" (ClassFlow::isNewParagraph()). A ";[Analog]" header
     makes no flow, so that section's lines are never read; neither are "[Digit]" or any other
@@ -294,9 +315,9 @@ def config_flow_models(config_ini):
     Two differences from the firmware, both harmless: a flow header as the very last line with
     no newline after it is ignored by the firmware (InitFlow() and getNextLine() stop at
     feof()), but read here as a section with no Model line, so at worst it gives a needless
-    warning; and the firmware reads with fgets(1024), which cuts a line over 1023 bytes into
-    pieces read as separate lines, while here a line ends only at '\\n' (config.ini lines are
-    far shorter)."""
+    warning; and a line that is empty once cut at its NUL (it starts with NUL) ends InitFlow()
+    when InitFlow() reads it itself, outside a flow, while here reading goes on, so at worst
+    sections the firmware never reaches are checked too."""
     found = []
     section = None
     value = None
@@ -305,7 +326,7 @@ def config_flow_models(config_ini):
         if section is not None:
             found.append((section, value, None if value is None else value.rpartition("/")[2]))
 
-    for raw in config_ini.decode("latin-1").split("\n"):
+    for raw in fw_config_lines(config_ini):
         line = raw.strip(_FW_BLANKS)
         if line[:1] == "[" or line[:2] == ";[":
             close()
@@ -380,18 +401,29 @@ FW_FLOW_HEADERS = (
 )
 
 
+def fw_creates_flow(entry, up):
+    """Whether CreateClassFlow() makes the flow of this FW_FLOW_HEADERS entry for a trimmed,
+    upper-cased (_fw_upper()) line."""
+    key, prefix = entry[0], entry[1]
+    return up.startswith(key) if prefix else up == key
+
+
 def _fw_looping_section(line):
     """The FW_FLOW_HEADERS entry whose flow CreateClassFlow() makes for this trimmed line but
     whose ReadParameter() rejects it (so the firmware loops), or None."""
     up = _fw_upper(line)
-    for key, prefix, accepts, any_case, name, spelling in FW_FLOW_HEADERS:
-        made = up.startswith(key) if prefix else up == key
-        if not made:
+    for entry in FW_FLOW_HEADERS:
+        accepts, any_case = entry[2], entry[3]
+        if not fw_creates_flow(entry, up):
             continue
-        # Each line makes at most one flow (no two CreateClassFlow() tests take the same line).
+        # No two FW_FLOW_HEADERS entries may match the same line. CreateClassFlow() runs all
+        # its tests one after another (separate ifs) and the last one that matches wins, while
+        # this loop stops at the first entry that matches; the two agree only because every
+        # line matches at most one entry. A new entry (or prefix) that overlaps another must
+        # change this loop too; test_fw_flow_headers_disjoint checks it.
         if (up if any_case else line) in accepts:
             return None
-        return (key, prefix, accepts, any_case, name, spelling)
+        return entry
     return None
 
 
@@ -413,11 +445,14 @@ def fw_looping_headers(config_ini):
     Every other section is compared in any case by both, so never loops. Every line that,
     trimmed, starts with '[' reaches CreateClassFlow() (a flow's ReadParameter() stops at it,
     and lines outside a flow are all tried), so any such line counts, in any section; ";[..."
-    lines never make a flow. Like config_flow_models(), a header on the very last line with no
-    newline is counted although the firmware ignores it: refusing that card costs only a
+    lines never make a flow. Lines are the pieces fw_config_lines() gives, as the firmware's
+    fgets(zw, 1024) reads them, so "[takeimage]\\x00x" and a header after 1023 bytes of comment
+    both count. Like config_flow_models(), a header on the very last line with no newline is
+    counted although the firmware ignores it, and so is a header after a line that starts
+    with NUL, where InitFlow() may already have stopped: refusing that card costs only a
     rename."""
     bad = []
-    for raw in config_ini.decode("latin-1").split("\n"):
+    for raw in fw_config_lines(config_ini):
         line = raw.strip(_FW_BLANKS)
         if _fw_looping_section(line):
             bad.append(line)
