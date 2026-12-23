@@ -236,7 +236,8 @@ def fw_split_line(line):
     trimmed of blanks and delimiters, then cut again and again where findDelimiterPos() says,
     each piece trimmed too. findDelimiterPos() does not return the first delimiter: it returns
     the first place of the last delimiter in " =, \\t" order that the rest holds at all, so a
-    tab anywhere wins over every blank before it, and a blank over every '=' or ','.
+    tab wins over every other delimiter wherever it is in the line, and a blank (with no tab)
+    over every '=' or ','.
     "Model = a.tflite" gives ["Model", "a.tflite"], but "Model = a.tflite\\t;x" gives
     ["Model = a.tflite", ";x"]."""
     if "password" in line or "Token" in line:
@@ -284,7 +285,17 @@ def config_flow_models(config_ini):
     The value goes through settings_fs_resolve_model(): its exact path under /sdcard, else
     /sdcard/ro/models/<basename>. This tool puts models only in models/, so the basename
     (after the last '/', compared in any case as FAT does) against models/ is the test,
-    whatever folder the value names (/config/, /ro/models/, a subfolder, none)."""
+    whatever folder the value names (/config/, /ro/models/, a subfolder, none).
+
+    A header such as "[Digits] ;note" or "[DigitsOld]" makes no section here; the firmware
+    loops on it at boot, and fw_looping_headers() finds it so that the card is refused.
+
+    Two differences from the firmware, both harmless: a flow header as the very last line with
+    no newline after it is ignored by the firmware (InitFlow() and getNextLine() stop at
+    feof()), but read here as a section with no Model line, so at worst it gives a needless
+    warning; and the firmware reads with fgets(1024), which cuts a line over 1023 bytes into
+    pieces read as separate lines, while here a line ends only at '\\n' (config.ini lines are
+    far shorter)."""
     found = []
     section = None
     value = None
@@ -308,6 +319,38 @@ def config_flow_models(config_ini):
             value = tokens[1]
     close()
     return found
+
+
+def fw_looping_headers(config_ini):
+    """The headers in config.ini that make the firmware loop for ever at boot, trimmed, in file
+    order.
+
+    ClassFlowControll::CreateClassFlow() makes a ClassFlowCNNGeneral for every trimmed line
+    whose ASCII-upper form starts with "[DIGITS" (compare(0, 7, ...)), but
+    ClassFlowCNNGeneral::ReadParameter() accepts only exactly "[DIGITS]" and returns false
+    without reading a line, so InitFlow() hands the same line to CreateClassFlow() again, and
+    again. Every line that, trimmed, starts with '[' reaches CreateClassFlow() (a flow's
+    ReadParameter() stops at it, and lines outside a flow are all tried), so any such line
+    counts, in any section; ";[..." lines do not ("[Digits" must come first). Like
+    config_flow_models(), a header on the very last line with no newline is counted although
+    the firmware ignores it: refusing that card costs only a rename."""
+    bad = []
+    for raw in config_ini.decode("latin-1").split("\n"):
+        line = raw.strip(_FW_BLANKS)
+        up = _fw_upper(line)
+        if up.startswith("[DIGITS") and up != "[DIGITS]":
+            bad.append(line)
+    return bad
+
+
+def looping_headers_error(config_ini):
+    """The refusal message for fw_looping_headers(), or None when there are none."""
+    bad = fw_looping_headers(config_ini)
+    if not bad:
+        return None
+    return "; ".join("config.ini line '%s': the firmware makes a Digits flow for it, rejects "
+                     "the header and loops at boot; rename it to [Digits] (or ;[Digits] to "
+                     "turn the section off)" % h for h in bad)
 
 
 def seed_flash_estimate(seed_files, free=SETTINGS_FREE):
@@ -588,11 +631,19 @@ class CardPlan:
         self.index_info = None
         self.seed = None            # SeedEstimate, or None without config_seed/
         self.seed_error = None      # set when the firmware would refuse the seed
+        self.config_error = None    # set when the seed's config.ini would loop the firmware
+
+    def refusal(self):
+        """Why the plan must not be written, or None (see --allow-oversize-seed; a
+        config_error has no override)."""
+        errors = [e for e in (self.config_error, self.seed_error) if e]
+        return "; ".join(errors) if errors else None
 
     def check_writable(self):
-        """Raises PrepError when the plan must not be written (see --allow-oversize-seed)."""
-        if self.seed_error:
-            raise PrepError(self.seed_error)
+        """Raises PrepError when the plan must not be written (see refusal())."""
+        refusal = self.refusal()
+        if refusal:
+            raise PrepError(refusal)
 
     def mbr(self):
         return fatfs.build_mbr([(p.ptype, p.first_lba, p.sectors) for p in self.parts],
@@ -798,7 +849,9 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     (images=auto, the default) needs it.
 
     A config_seed/ that the firmware would refuse (seed_flash_estimate) sets plan.seed_error,
-    and write_card() then refuses the plan, unless allow_oversize_seed (it becomes a warning)."""
+    and write_card() then refuses the plan, unless allow_oversize_seed (it becomes a warning).
+    A config_seed/config.ini with a header that loops the firmware at boot
+    (fw_looping_headers()) sets plan.config_error, which write_card() always refuses."""
     stamp = time.time() if stamp is None else stamp
     card_bytes -= card_bytes % SECTOR
     text_kinds = [parse_text_kind(s) for s in (text_specs or DEFAULT_TEXT)]
@@ -947,6 +1000,9 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     plan = CardPlan(card_bytes, parts, text_kinds, image_kinds, warnings, _vol_id())
     plan.index_info = index_info
     seed_files = [(p[len("config_seed/"):], d) for p, d in files if p.startswith("config_seed/")]
+    for rel, data in seed_files:
+        if include_seed and rel.lower() == "config.ini":
+            plan.config_error = looping_headers_error(data)
     if include_seed and seed_files:
         plan.seed = seed_flash_estimate(seed_files)
         if plan.seed.over:
@@ -1479,7 +1535,8 @@ def main(argv=None):
             else:
                 # Every safety check on the device (mounted, partition, removable, size,
                 # ordinary file) happens here; opening it writes nothing. The plan is made and
-                # shown, and an oversize seed refused, before the user is asked to confirm.
+                # shown, and an oversize seed or a config.ini that loops the firmware refused,
+                # before the user is asked to confirm.
                 target = DeviceTarget(args.device, args.allow_large, args.allow_fixed,
                                       args.quiet, allow_file=args.force)
                 card_bytes = target.size
@@ -1507,9 +1564,10 @@ def main(argv=None):
             if not args.quiet:
                 print(plan.describe())
             sys.stdout.flush()
-            if plan.seed_error:
-                raise PrepError(plan.seed_error + ("; the card would be refused" if args.plan_only
-                                                   else "; nothing was written"))
+            refusal = plan.refusal()
+            if refusal:
+                raise PrepError(refusal + ("; the card would be refused" if args.plan_only
+                                           else "; nothing was written"))
             if args.plan_only:
                 return 0
             if target is not None:

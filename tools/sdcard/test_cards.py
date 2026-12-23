@@ -1710,9 +1710,88 @@ class Helpers(unittest.TestCase):
             ("[DIGITS]", "/sdcard/config/c.tflite", "c.tflite"),
             ("[Analog]", None, None),
             ("[Analog]", "d.tflite", "d.tflite")])
+        # "[Digits] ;second" makes no section here, but the firmware makes a Digits flow for it
+        # (CreateClassFlow() compares 7 characters), ReadParameter() rejects it and InitFlow()
+        # loops at boot: fw_looping_headers() finds it so that the card is refused.
+        self.assertEqual(prep.fw_looping_headers(ini), ["[Digits] ;second"])
         self.assertEqual(prep.config_flow_models(b""), [])
         self.assertEqual(prep.config_flow_models(b"[Digits]\nModel = /config/\n"),
                          [("[Digits]", "/config/", "")])
+
+    def test_fw_looping_headers(self):
+        ini = (b"[Digits]\n [digits] \r\n[DIGITS]\n;[DigitsOld]\n#[Digits]x\n[Digit]\n"
+               b"Model = [DigitsX]\n;[Digits] ;off\n"
+               b"[DigitsOld]\n  [digits]x\t\r\n[Digits]\t;note\n[Digits\n[MQTT]\n"
+               b"  [DIGITS_2]")
+        self.assertEqual(prep.fw_looping_headers(ini), [
+            "[DigitsOld]", "[digits]x", "[Digits]\t;note", "[Digits", "[DIGITS_2]"])
+        self.assertEqual(prep.fw_looping_headers(b""), [])
+        self.assertIsNone(prep.looping_headers_error(b"[Digits]\n[Analog]\n"))
+        self.assertEqual(prep.looping_headers_error(b"[DigitsOld]\n"),
+                         "config.ini line '[DigitsOld]': the firmware makes a Digits flow for "
+                         "it, rejects the header and loops at boot; rename it to [Digits] (or "
+                         ";[Digits] to turn the section off)")
+
+    def test_config_looping_header_refuses_the_card(self):
+        cfg = self.config_folder({
+            "config.ini": (b"[Digits]\nModel = /config/here.tflite\n"
+                           b"[Digits] ;old meter\nModel = /config/here.tflite\n"),
+            "here.tflite": b"TFL3here"})
+        msg = ("config.ini line '[Digits] ;old meter': the firmware makes a Digits flow for "
+               "it, rejects the header and loops at boot; rename it to [Digits]")
+        for kw in ({}, {"allow_oversize_seed": True}):
+            plan = prep.plan_card(10 ** 9, SD_CARD, config_dir=cfg, include_demo=False, **kw)
+            self.assertIn(msg, plan.config_error)
+            self.assertIsNone(plan.seed_error)
+            with self.assertRaises(prep.PrepError) as cm:
+                plan.check_writable()
+            self.assertIn(msg, str(cm.exception))
+            with self.assertRaises(prep.PrepError):
+                prep.write_card(plan, None)     # refused before the target is touched
+        # Without a seed nothing of config.ini is written, so nothing to refuse.
+        plan = prep.plan_card(10 ** 9, SD_CARD, config_dir=cfg, include_demo=False,
+                              include_seed=False)
+        self.assertIsNone(plan.refusal())
+        # An old card's config.ini is checked the same way.
+        oc = prep.OldCard("test")
+        oc.take("config.ini", b"[DigitsOld]\nModel = /config/kept.tflite\n")
+        oc.take("kept.tflite", b"TFL3")
+        plan = prep.plan_card(10 ** 9, SD_CARD, old_card=oc.finish(), include_demo=False)
+        self.assertIn("config.ini line '[DigitsOld]'", plan.refusal())
+
+        # --plan-only: the plan is shown, then the error; no override flag helps.
+        for extra in ([], ["--allow-oversize-seed"]):
+            r = self.cli("--size", "1GB", "--plan-only", "--no-demo", "--config-dir", cfg,
+                         *extra)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("Settings seed (partition 1", r.stdout)
+            self.assertIn("error: " + msg, r.stderr)
+            self.assertIn("; the card would be refused", r.stderr)
+            self.assertNotIn("nothing was written", r.stderr)
+        # An image file: refused, no file made.
+        img = os.path.join(self.tmp, "looping.img")
+        r = self.cli("--size", "1GB", "-q", "--no-demo", "--config-dir", cfg, img)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("error: " + msg, r.stderr)
+        self.assertIn("; nothing was written", r.stderr)
+        self.assertFalse(os.path.exists(img))
+        # A device (a file standing in for one): refused before the erase confirmation, with
+        # every confirmation flag given; not a byte changed.
+        dev = os.path.join(self.tmp, "fake_card")
+        with open(dev, "wb") as f:
+            f.write(b"\xa5" * MIB)
+            f.truncate(10 ** 9)
+        r = self.cli("--device", dev, "--force", "--yes-really-erase", "--no-demo",
+                     "--expect-size", str(10 ** 9), "--config-dir", cfg)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Settings seed (partition 1", r.stdout)
+        self.assertIn("error: " + msg, r.stderr)
+        self.assertIn("; nothing was written", r.stderr)
+        self.assertNotIn("About to ERASE", r.stdout + r.stderr)
+        with open(dev, "rb") as f:
+            self.assertEqual(f.read(MIB), b"\xa5" * MIB)
+            f.seek(0, 2)
+            self.assertEqual(f.tell(), 10 ** 9)
 
     def test_config_model_line_without_model_warns(self):
         cfg = self.config_folder({
