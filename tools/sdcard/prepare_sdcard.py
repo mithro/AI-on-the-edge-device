@@ -214,31 +214,100 @@ def is_model_name(name):
     return bool(dot) and ext.lower() in ("tfl", "tflite")
 
 
-def config_model_names(config_ini):
-    """The model files config.ini's active Model lines name, as paths below /ro/models/.
+# The firmware's whitespace (Helper.cpp ctype_space()) and ZerlegeZeile()'s default delimiters.
+_FW_BLANKS = " \t\r\n\x0b"
+_FW_DELIMS = " =, \t"      # the order matters: see fw_split_line()
+# The sections whose Model key the flow reads (ClassFlowControll.cpp CreateClassFlow() makes a
+# ClassFlowCNNGeneral for them; its ReadParameter() takes them). "[Digit]" is not one: no flow
+# is made for it, so its lines are never read.
+FLOW_MODEL_SECTIONS = ("[ANALOG]", "[DIGITS]")
 
-    Parsed the way settings_fs.cpp rewrite_model_line() does: blanks, the key "Model" in any
-    case (not e.g. "ModelType"), blanks, "=", blanks, then "/config/<x>", which the firmware
-    rewrites to "/ro/models/<x>" when it seeds config.ini. A value already under /ro/models/
-    is taken as it is. Lines disabled with a leading ';' are left out: the firmware rewrites
-    them too, but no reading uses them."""
-    names = []
-    for line in config_ini.decode("latin-1").splitlines():
-        p = len(line) - len(line.lstrip(" \t"))
-        if line[p:p + 1] == ";" or line[p:p + 5].lower() != "model":
+
+def _fw_upper(s):
+    """Helper.cpp toUpper(): ASCII letters only."""
+    return "".join(c.upper() if c < "\x80" else c for c in s)
+
+
+def fw_split_line(line):
+    """Helper.cpp ZerlegeZeile(line) with its default delimiters " =, \\t".
+
+    A line holding "password" or "Token" (case sensitive) is split at its first '=' only, into
+    two blank-trimmed halves; with no '=' both halves are the whole line. Any other line is
+    trimmed of blanks and delimiters, then cut again and again where findDelimiterPos() says,
+    each piece trimmed too. findDelimiterPos() does not return the first delimiter: it returns
+    the first place of the last delimiter in " =, \\t" order that the rest holds at all, so a
+    tab anywhere wins over every blank before it, and a blank over every '=' or ','.
+    "Model = a.tflite" gives ["Model", "a.tflite"], but "Model = a.tflite\\t;x" gives
+    ["Model = a.tflite", ";x"]."""
+    if "password" in line or "Token" in line:
+        pos = line.find("=")
+        if pos < 0:
+            return [line.strip(_FW_BLANKS), line.strip(_FW_BLANKS)]
+        return [line[:pos].strip(_FW_BLANKS), line[pos + 1:].strip(_FW_BLANKS)]
+    trim = _FW_BLANKS + _FW_DELIMS
+    rest = line.strip(trim)
+    out = []
+    while True:
+        pos = -1
+        for d in _FW_DELIMS:        # findDelimiterPos(): the last delimiter found wins
+            at = rest.find(d)
+            if at >= 0:
+                pos = at
+        if pos < 0:
+            break
+        out.append(rest[:pos].strip(trim))
+        rest = rest[pos + 1:].strip(trim)
+    out.append(rest)
+    return out
+
+
+def config_flow_models(config_ini):
+    """The Model values the firmware's flow would load from config.ini, as
+    [(section, value, basename)], in file order.
+
+    Read the way the flow reads it. ClassFlowControll::InitFlow() takes the file line by line
+    (split at '\\n' only) and starts a section at a line that, trimmed, is "[Analog]" or
+    "[Digits]" (any case); ClassFlowCNNGeneral::ReadParameter() then reads lines until one
+    that, trimmed, starts with '[' or ";[" (ClassFlow::isNewParagraph()). A ";[Analog]" header
+    makes no flow, so that section's lines are never read; neither are "[Digit]" or any other
+    section's. Inside a section, ClassFlow::getNextLine() skips blank lines and lines starting
+    with ';' or '#'; an indented comment is not skipped but its first token then starts with
+    ';' or '#', so it is no Model line either. Each line is split like ZerlegeZeile()
+    (fw_split_line()); when the first token is "Model" (any case) and a second token follows,
+    that is the value (so "Model x", "Model=x" and "Model = x ;note" all give "x", while a tab
+    after the value, as in "Model = x<tab>;note", makes the line no Model line). The last
+    Model line of a section is the one used; a section given twice makes two flows.
+
+    A flow section with no such Model line gives (section, None, None): its ReadParameter()
+    still loads a model (getNetworkParameter()), from an empty name, and fails.
+
+    The value goes through settings_fs_resolve_model(): its exact path under /sdcard, else
+    /sdcard/ro/models/<basename>. This tool puts models only in models/, so the basename
+    (after the last '/', compared in any case as FAT does) against models/ is the test,
+    whatever folder the value names (/config/, /ro/models/, a subfolder, none)."""
+    found = []
+    section = None
+    value = None
+
+    def close():
+        if section is not None:
+            found.append((section, value, None if value is None else value.rpartition("/")[2]))
+
+    for raw in config_ini.decode("latin-1").split("\n"):
+        line = raw.strip(_FW_BLANKS)
+        if line[:1] == "[" or line[:2] == ";[":
+            close()
+            up = _fw_upper(line)
+            section = line if up in FLOW_MODEL_SECTIONS else None
+            value = None
             continue
-        p += 5
-        if p < len(line) and line[p] not in " \t=":
-            continue        # e.g. "ModelType"
-        rest = line[p:].lstrip(" \t")
-        if not rest.startswith("="):
+        if section is None or not line or line[0] in ";#":
             continue
-        value = rest[1:].strip(" \t")
-        for prefix in ("/config/", "/ro/models/"):
-            if value.startswith(prefix):
-                names.append(value[len(prefix):].rstrip())
-                break
-    return names
+        tokens = fw_split_line(line)
+        if _fw_upper(tokens[0]) == "MODEL" and len(tokens) > 1:
+            value = tokens[1]
+    close()
+    return found
 
 
 def seed_flash_estimate(seed_files, free=SETTINGS_FREE):
@@ -353,10 +422,14 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
     for path, data in files:
         if path.lower() == "config_seed/config.ini":
             have = {n.lower() for n in models}
-            for name in config_model_names(data):
-                if name.lower() not in have:
-                    warnings.append("config.ini Model line names %s, which is not in "
-                                    "models/: the firmware would find no model for it" % name)
+            for section, value, base in config_flow_models(data):
+                if value is None:
+                    warnings.append("config.ini %s has no Model line the firmware reads, so "
+                                    "it would find no model for it" % section)
+                elif base.lower() not in have:
+                    warnings.append("config.ini %s Model %s: %s is not in models/, so the "
+                                    "firmware would find no model for it"
+                                    % (section, value, base or "(no file name)"))
 
     demo = os.path.join(sd_card_dir, "demo")
     if include_demo and os.path.isdir(demo):
@@ -977,7 +1050,11 @@ class DeviceTarget:
             self.fd = os.open(path, flags)
         except OSError as e:
             raise PrepError("cannot open %s for writing: %s (mounted or in use?)" % (path, e))
-        self.size = os.lseek(self.fd, 0, os.SEEK_END)
+        try:
+            self.size = os.lseek(self.fd, 0, os.SEEK_END)
+        except OSError:
+            os.close(self.fd)
+            raise
         if self.size > 64 * 1024 ** 3 and not allow_large:
             os.close(self.fd)
             raise PrepError("%s is %s; refusing a device over 64 GiB without --allow-large"

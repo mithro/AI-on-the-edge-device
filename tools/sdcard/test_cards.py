@@ -1652,60 +1652,109 @@ class Helpers(unittest.TestCase):
         self.assertIn("warning: config/extra/sub.tflite left out: models are only taken",
                       r.stderr)
 
-    def test_config_model_names_like_firmware(self):
-        # settings_fs.cpp rewrite_model_line(): "Model" in any case, blanks around '=',
-        # only values under /config/ (already rewritten /ro/models/ ones are checked too);
-        # disabled (';') lines and keys like ModelType are not model lines.
-        ini = (b"[Digits]\n"
-               b"Model = /config/a.tflite\n"
-               b"  \tmodel\t=\t/config/b.tfl  \r\n"
-               b"MODEL=/config/sub/c.tflite\n"
-               b"Model = /ro/models/d.tflite\n"
-               b";Model = /config/disabled.tflite\n"
-               b"  ; Model = /config/disabled2.tflite\n"
+    def test_fw_split_line_like_zerlege_zeile(self):
+        # Helper.cpp ZerlegeZeile() with " =, \t": runs of delimiters split, ends trimmed.
+        self.assertEqual(prep.fw_split_line("Model = /config/a.tflite"),
+                         ["Model", "/config/a.tflite"])
+        self.assertEqual(prep.fw_split_line("Model\t/config/a.tflite  ;note"),
+                         ["Model", "/config/a.tflite", ";note"])
+        self.assertEqual(prep.fw_split_line("Model==,a.tflite,b"), ["Model", "a.tflite", "b"])
+        self.assertEqual(prep.fw_split_line("Model ="), ["Model"])
+        # findDelimiterPos(): the last delimiter of " =, \t" that occurs at all wins, so a
+        # tab beats every blank before it and a blank beats '=' and ','.
+        self.assertEqual(prep.fw_split_line("Model = a.tflite\t;note"),
+                         ["Model = a.tflite", ";note"])
+        self.assertEqual(prep.fw_split_line("Model=/config/a,b c.tflite"),
+                         ["Model=/config/a,b", "c.tflite"])
+        self.assertEqual(prep.fw_split_line("Model=a.tflite,b"), ["Model=a.tflite", "b"])
+        # "password" / "Token" lines split at the first '=' only.
+        self.assertEqual(prep.fw_split_line("Model = /config/myToken a.tflite"),
+                         ["Model", "/config/myToken a.tflite"])
+        self.assertEqual(prep.fw_split_line("Model /config/password.tflite"),
+                         ["Model /config/password.tflite"] * 2)
+
+    def test_config_flow_models_like_firmware(self):
+        # ClassFlowControll InitFlow() + ClassFlowCNNGeneral::ReadParameter(): only [Analog]
+        # and [Digits] (any case) are read, ';[...]' sections are not, getNextLine() skips
+        # ';' / '#' comments, ZerlegeZeile() splits, the last Model of a section counts.
+        ini = (b"Model = /config/before_any_section.tflite\n"
+               b"[Digits]\n"
+               b"Model = /config/overridden.tflite\n"
+               b"  \tmodel\t=\t/config/sub/b.tfl  ;note\r\n"
+               b";Model = /config/comment.tflite\n"
+               b"  ; Model = /config/indented_comment.tflite\n"
+               b"# Model = /config/hash.tflite\n"
                b"ModelType = /config/type.tflite\n"
                b"Models = /config/plural.tflite\n"
+               b"Model\n"
+               b"CNNGoodThreshold = 0.5\n"
+               b"  [analog]  \r\n"
                b"Model /config/noequals.tflite\n"
-               b"Model = /other/e.tflite\n"
-               b"Model = config/f.tflite\n"
-               b"CNNGoodThreshold = 0.5\n")
-        self.assertEqual(prep.config_model_names(ini),
-                         ["a.tflite", "b.tfl", "sub/c.tflite", "d.tflite"])
-        self.assertEqual(prep.config_model_names(b""), [])
+               b";[Digits]\n"
+               b"Model = /config/disabled_section.tflite\n"
+               b"[Digit]\n"
+               b"Model = /config/digit_section.tflite\n"
+               b"[MQTT]\n"
+               b"Model = /config/mqtt.tflite\n"
+               b"[DIGITS]\n"
+               b"MODEL=/sdcard/config/c.tflite\n"
+               b"[Digits] ;second\n"
+               b"Model = /config/odd_header.tflite\n"
+               b"[Analog]\n"
+               b"Model = /config/tab_after.tflite\t;note\n"
+               b"[Analog]\n"
+               b"Model = d.tflite")
+        self.assertEqual(prep.config_flow_models(ini), [
+            ("[Digits]", "/config/sub/b.tfl", "b.tfl"),
+            ("[analog]", "/config/noequals.tflite", "noequals.tflite"),
+            ("[DIGITS]", "/sdcard/config/c.tflite", "c.tflite"),
+            ("[Analog]", None, None),
+            ("[Analog]", "d.tflite", "d.tflite")])
+        self.assertEqual(prep.config_flow_models(b""), [])
+        self.assertEqual(prep.config_flow_models(b"[Digits]\nModel = /config/\n"),
+                         [("[Digits]", "/config/", "")])
 
     def test_config_model_line_without_model_warns(self):
         cfg = self.config_folder({
             "config.ini": (b"[Digits]\nModel = /config/Here.tflite\n"
                            b"[Analog]\nModel = /config/missing.tflite\n"
                            b";Model = /config/disabled.tflite\n"
-                           b"Model = /config/sub/nested.tflite\n"),
+                           b";[Analog]\nModel = /config/disabled_section.tflite\n"
+                           b"[MQTT]\nModel = /config/not_flow.tflite\n"
+                           b"[Digits]\nModel = /config/sub/here.tflite ;inline\n"
+                           b"[Digits]\nModel /other/HERE.TFLITE\n"
+                           b"[Digits]\nModel = /sdcard/config/gone.tflite\n"
+                           b"[Analog]\nCNNGoodThreshold = 0.5\n"),
             "here.TFLITE": b"TFL3here", "sub/nested.tflite": b"TFL3n"})
         files, warnings, _ = prep.collect_ro_files(SD_CARD, config_dir=cfg, include_demo=False)
-        missing = [w for w in warnings if "Model line" in w]
+        missing = [w for w in warnings if "no model for it" in w]
         self.assertEqual(missing, [
-            "config.ini Model line names missing.tflite, which is not in models/: the "
-            "firmware would find no model for it",
-            "config.ini Model line names sub/nested.tflite, which is not in models/: the "
-            "firmware would find no model for it"])
+            "config.ini [Analog] Model /config/missing.tflite: missing.tflite is not in "
+            "models/, so the firmware would find no model for it",
+            "config.ini [Digits] Model /sdcard/config/gone.tflite: gone.tflite is not in "
+            "models/, so the firmware would find no model for it",
+            "config.ini [Analog] has no Model line the firmware reads, so it would find no "
+            "model for it"])
         # The same check for an old card's config.ini, against the old card's models.
         oc = prep.OldCard("test")
         oc.take("config.ini", b"[Digits]\nModel = /config/gone.tflite\n"
-                              b"Model = /config/kept.tflite\n")
+                              b"[Analog]\nModel = /config/kept.tflite\n")
         oc.take("kept.tflite", b"TFL3")
         files, warnings, _ = prep.collect_ro_files(SD_CARD, include_demo=False,
                                                    old_card=oc.finish())
-        self.assertEqual([w for w in warnings if "Model line" in w], [
-            "config.ini Model line names gone.tflite, which is not in models/: the firmware "
-            "would find no model for it"])
+        self.assertEqual([w for w in warnings if "no model for it" in w], [
+            "config.ini [Digits] Model /config/gone.tflite: gone.tflite is not in models/, so "
+            "the firmware would find no model for it"])
         # No seed, no check; the stock sd-card/config is complete.
         _, warnings, _ = prep.collect_ro_files(SD_CARD, config_dir=cfg, include_demo=False,
                                                include_seed=False)
-        self.assertFalse([w for w in warnings if "Model line" in w], warnings)
+        self.assertFalse([w for w in warnings if "no model for it" in w], warnings)
         _, warnings, _ = prep.collect_ro_files(SD_CARD, include_demo=False)
-        self.assertFalse([w for w in warnings if "Model line" in w], warnings)
+        self.assertFalse([w for w in warnings if "no model for it" in w], warnings)
         r = self.cli("--size", "1GB", "--config-dir", cfg, "--plan-only")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("warning: config.ini Model line names missing.tflite", r.stderr)
+        self.assertIn("warning: config.ini [Analog] Model /config/missing.tflite: "
+                      "missing.tflite is not in models/", r.stderr)
 
     def test_config_dir_wlan_goes_to_partition_2(self):
         cfg = os.path.join(self.tmp, "cfgdir")
