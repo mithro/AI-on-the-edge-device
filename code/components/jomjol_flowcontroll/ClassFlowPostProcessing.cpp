@@ -1093,6 +1093,10 @@ bool ClassFlowPostProcessing::doFlow(string zwtime) {
         // double LastValueTimeDifference = difftime(imagetime, NUMBERS[j]->timeStampLastValue);         // in seconds
         double LastPreValueTimeDifference = difftime(imagetime, NUMBERS[j]->timeStampLastPreValue);   // in seconds
 
+        // fork: the previous reading was accepted while the clock was not set (stamp 1970) and NTP has set it since:
+        // the time between the two readings is unknown. No rate this round and no RateChange max-rate check.
+        bool rateTimeUnknown = preValueRateTimeUnknown(NUMBERS[j]->timeStampLastPreValue, imagetime);
+
         // Update decimal point, as the decimal places can also change when changing from CNNType Auto --> xyz:
         UpdateNachkommaDecimalShift();
 
@@ -1238,12 +1242,25 @@ bool ClassFlowPostProcessing::doFlow(string zwtime) {
                 ESP_LOGD(TAG, "After AllowNegativeRates: Value %f", NUMBERS[j]->Value);
             #endif
 
-            // LastValueTimeDifference = LastValueTimeDifference / 60;       // in minutes
-            LastPreValueTimeDifference = LastPreValueTimeDifference / 60; // in minutes
-            NUMBERS[j]->FlowRateAct = (NUMBERS[j]->Value - NUMBERS[j]->PreValue) / LastPreValueTimeDifference;
-            NUMBERS[j]->ReturnRateValue =  to_string(NUMBERS[j]->FlowRateAct);
+            if (rateTimeUnknown) {
+                // fork: ReturnRateValue stays empty (reset above), as stock leaves it for a round without a rate
+                // (MQTT publishes no rate topics, JSON has no "rate", the webhook and the data log an empty rate);
+                // FlowRateAct is not updated, as in stock's rejected rounds
+                LogFile.WriteToFile(ESP_LOG_INFO, TAG, NUMBERS[j]->name + ": previous reading stamped before the clock was set (" +
+                                    ConvertTimeToString(NUMBERS[j]->timeStampLastPreValue, "%Y-%m-%dT%H:%M:%S") +
+                                    "), time since then unknown: no rate this round" +
+                                    ((NUMBERS[j]->useMaxRateValue && NUMBERS[j]->MaxRateType == RateChange) ? ", max rate check skipped" : ""));
+            }
+            else {
+                // LastValueTimeDifference = LastValueTimeDifference / 60;       // in minutes
+                LastPreValueTimeDifference = LastPreValueTimeDifference / 60; // in minutes
+                NUMBERS[j]->FlowRateAct = (NUMBERS[j]->Value - NUMBERS[j]->PreValue) / LastPreValueTimeDifference;
+                NUMBERS[j]->ReturnRateValue =  to_string(NUMBERS[j]->FlowRateAct);
+            }
 
-            if ((NUMBERS[j]->useMaxRateValue) && (NUMBERS[j]->Value != NUMBERS[j]->PreValue)) {
+            // fork: AbsoluteChange does not depend on the time and is still checked when rateTimeUnknown
+            if ((NUMBERS[j]->useMaxRateValue) && (NUMBERS[j]->Value != NUMBERS[j]->PreValue) &&
+                !(rateTimeUnknown && (NUMBERS[j]->MaxRateType == RateChange))) {
                 double _ratedifference;
 					
                 if (NUMBERS[j]->MaxRateType == RateChange) {

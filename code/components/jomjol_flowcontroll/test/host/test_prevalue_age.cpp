@@ -126,6 +126,28 @@ static void testAgeNow(void)
     EXPECT(preValueAgeDecide(false, preValueAgeNow(5, false, 30), saved, AGE) == PREVALUE_AGE_CLOCK_UNSET);
 }
 
+static void testRateTimeUnknown(void)
+{
+    // Round 1 after a power-on accepted a reading with the clock unset (stamp 1970), NTP then set the clock:
+    // round 2's elapsed time is unknown (by its own image time, or by preValueAgeNow() of a 1970 picture)
+    EXPECT(preValueRateTimeUnknown(5, NOW));
+    EXPECT(preValueRateTimeUnknown(0, NOW));
+    EXPECT(preValueRateTimeUnknown(PREVALUE_TRUSTED_EPOCH - 1, PREVALUE_TRUSTED_EPOCH));
+    EXPECT(preValueRateTimeUnknown(5, preValueAgeNow(65, true, NOW)));
+    // mktime() failure stamp (-1)
+    EXPECT(preValueRateTimeUnknown((time_t)-1, NOW));
+    // Both stamps 2022 or later: unchanged (the rate is computed and checked)
+    EXPECT(!preValueRateTimeUnknown(NOW - 600, NOW));
+    EXPECT(!preValueRateTimeUnknown(PREVALUE_TRUSTED_EPOCH, PREVALUE_TRUSTED_EPOCH));
+    EXPECT(!preValueRateTimeUnknown(NOW, NOW));
+    // Both before 2022 (clock never set this boot): unchanged, as stock
+    EXPECT(!preValueRateTimeUnknown(5, 65));
+    EXPECT(!preValueRateTimeUnknown(0, PREVALUE_TRUSTED_EPOCH - 1));
+    EXPECT(!preValueRateTimeUnknown(5, preValueAgeNow(65, false, 70)));
+    // Only the round's time from before 2022: not this case, unchanged
+    EXPECT(!preValueRateTimeUnknown(NOW, 65));
+}
+
 static void setTz(const char *tz)
 {
     setenv("TZ", tz, 1);
@@ -231,6 +253,7 @@ int main(void)
     testBadStamp();
     testText();
     testAgeNow();
+    testRateTimeUnknown();
     testParseOffset();
     testParseRoundTrip();
     testParseFallback();

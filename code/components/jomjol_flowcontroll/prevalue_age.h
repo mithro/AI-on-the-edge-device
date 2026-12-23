@@ -44,6 +44,15 @@ const char *preValueAgeText(PreValueAge age);
 // PREVALUE_TRUSTED_EPOCH or later), else imageTime unchanged (also when the clock is still not set).
 time_t preValueAgeNow(time_t imageTime, bool clockSet, time_t now);
 
+// Whether the time since the previous accepted reading is unknown in a round. lastPreValueTime: that reading's
+// stamp (timeStampLastPreValue). roundTime: this round's time (after preValueAgeNow()). True only when the
+// previous reading was stamped before PREVALUE_TRUSTED_EPOCH (accepted while the clock was not set) and this
+// round's time is PREVALUE_TRUSTED_EPOCH or later (NTP set the clock in between): the difference would be
+// decades, the rate about 0 and the RateChange max-rate check would pass any reading. The round then has no
+// rate and skips that check. False when both are from before, or both from after, PREVALUE_TRUSTED_EPOCH
+// (unchanged behaviour), and when only the round's time is from before it.
+bool preValueRateTimeUnknown(time_t lastPreValueTime, time_t roundTime);
+
 // Parses a saved reading's time as written with PREVALUE_TIME_FORMAT_OUTPUT ("%Y-%m-%dT%H:%M:%S%z", e.g.
 // "2026-12-23T14:24:00+1030"). With an offset ("+hhmm", "-hhmm", also "+hh:mm" or "Z") the UTC time is
 // computed from the date fields and the offset alone, so it does not depend on the current TimeZone and is

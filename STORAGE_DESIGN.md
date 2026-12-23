@@ -144,7 +144,13 @@ where it can: see "Upgrading from a stock card".
       post-processing time: then it is the current time (`preValueAgeNow()`, one INFO line). The whole
       round uses it (age decision, rate, the reading's stamps and with them the NVS save, data log,
       MQTT/JSON timestamp), so no prevalue is saved with a 1970 stamp while the clock is set. With the
-      clock still not set the image time is kept, as stock.
+      clock still not set the image time is kept, as stock. So round 1's data-log line and its
+      MQTT/webhook/JSON timestamps carry the post-processing time when its picture was taken before NTP,
+      while that round's picture and ROI image files keep their 1970 time.
+    - A round whose previous accepted reading is stamped before 2022 (taken with the clock unset) and
+      whose own time is 2022 or later (NTP set the clock in between) has no rate (`preValueRateTimeUnknown()`,
+      one INFO line): `ReturnRateValue` stays empty and the `RateChange` max-rate check is skipped
+      (`AbsoluteChange` is still checked). Stock divided by the decades in between, so any reading passed.
     - Clock still not set in a round: not used in that round, so that reading is taken as read, as
       after an expired value (one WARN line per loaded value). An accepted reading, or a value set
       through `/setPreValue`, replaces the pending one. A value set by hand while the clock is unset

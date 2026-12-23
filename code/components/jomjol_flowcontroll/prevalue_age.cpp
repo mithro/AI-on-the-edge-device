@@ -52,6 +52,11 @@ time_t preValueAgeNow(time_t imageTime, bool clockSet, time_t now)
     return imageTime;
 }
 
+bool preValueRateTimeUnknown(time_t lastPreValueTime, time_t roundTime)
+{
+    return lastPreValueTime < PREVALUE_TRUSTED_EPOCH && roundTime >= PREVALUE_TRUSTED_EPOCH;
+}
+
 // Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant's days_from_civil), month 1..12
 static int64_t daysFromCivil(int64_t y, int m, int d)
 {
