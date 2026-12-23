@@ -43,6 +43,7 @@ protected:
     int LoadPreValueNVS(void);
     bool SavePreValueLocked(void);
     void ApplyLoadedPreValue(int j, const std::string &_zwtime, const std::string &_zwvalue);
+    void DecidePendingPreValueAge(int j, time_t _now);
     string ShiftDecimal(string in, int _decShift);
 
     string ErsetzteN(string, double _prevalue);

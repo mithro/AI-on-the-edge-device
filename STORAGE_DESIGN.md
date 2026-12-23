@@ -127,6 +127,43 @@ where it can: see "Upgrading from a stock card".
     good reading, not of the last change, and only a write every round would record that. The
     error is on the safe side (a stale prevalue is dropped, not trusted); a smaller divisor
     means more NVS writes.
+  - Age check only with a set clock (`prevalue_age.cpp`, host tests in
+    `code/components/jomjol_flowcontroll/test/host`). Stock v16.1.0 compares the saved time with
+    `time()` once, at flow init (`LoadPreValue` from `ReadParameter`). After a power-on the clock
+    still reads 1970 then (flow init is a few seconds after WiFi start, before NTP), so the age is
+    negative, a value of any age is trusted, and with `MaxRateValue` set (default `AbsoluteChange`)
+    every later reading is rejected as "Rate too high" (the rejected round keeps the old prevalue).
+    The fork:
+    - Clock set at flow init (`getTimeIsSet()`, year 2022 or later; e.g. a soft reboot): decided
+      there, by the stock rule (age in minutes > `PreValueAgeStartup` = expired).
+    - Clock not set: the value stays loaded but unused (`PreValueOkay` false, "pending"; one INFO
+      line). The first round with a set clock decides it, before anything in that round uses it,
+      with the same rule and the round's time as "now" (one INFO line with the result).
+    - The round's time is the image time, except when the picture was taken before the clock was set
+      (before 2022; round 1 after a power-on usually takes it before NTP) and the clock is set by
+      post-processing time: then it is the current time (`preValueAgeNow()`, one INFO line). The whole
+      round uses it (age decision, rate, the reading's stamps and with them the NVS save, data log,
+      MQTT/JSON timestamp), so no prevalue is saved with a 1970 stamp while the clock is set. With the
+      clock still not set the image time is kept, as stock.
+    - Clock still not set in a round: not used in that round, so that reading is taken as read, as
+      after an expired value (one WARN line per loaded value). An accepted reading, or a value set
+      through `/setPreValue`, replaces the pending one. A value set by hand while the clock is unset
+      is stamped 1970 and so is dropped at the next boot (saved time not trustworthy, BAD_STAMP).
+    - A saved time before 2022 (written by a round without a set clock, or unparsable) or more than
+      5 minutes in the future is not trusted: the value is not used (WARN line). With a set clock
+      stock took a future time as fresh and a 1970 time as expired; with an unset clock it trusted
+      both.
+    - While pending, the prevalue readout (`/value?all=true&type=prevalue`) says "PreValue too old", as for
+      an expired value, but MQTT, JSON "pre", openmetrics, the webhook and the data log still show the
+      saved value, and `checkDigitIncreaseConsistency` (if enabled) still compares with it, as stock does
+      for an expired value.
+    - The saved time is parsed with its `%z` offset (`preValueParseTime()`): UTC from the date fields and
+      the offset, so a TimeZone change or the repeated hour at the end of daylight saving does not shift
+      it. Entries without an offset (older or hand-written ones) parse as stock (`mktime`, `tm_isdst = -1`).
+    - Consequence: without NTP and without a clock set otherwise, a saved prevalue is never used
+      after a reboot (the first reading is taken as read); stock always used it.
+    - The one-time import of an old single-number `prevalue.ini` (no name column) keeps its stock
+      code: it never sets `PreValueOkay`, so it is not affected.
 
 ### Upgrading from a stock card
 
