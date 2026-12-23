@@ -22,8 +22,6 @@ parameter get the new default.
 With `CameraPowerDownIdle` = `full` (default) the clock only runs while a picture is taken, so the
 WiFi is disturbed only then.
 
-For bench tests the clock can be changed until reboot with `/api/v1/diag?xclk_mhz=8|10|20`.
-
 Default Value: `10`
 
 !!! Warning

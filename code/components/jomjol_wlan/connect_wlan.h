@@ -32,9 +32,6 @@ std::string WlanDiagJson(void);
 /* Station power save mode ("none", "min" or "max": WIFI_PS_NONE / _MIN_MODEM / _MAX_MODEM) until reboot (not persisted).
  * ESP_ERR_INVALID_ARG: unknown mode, ESP_ERR_INVALID_STATE: WiFi driver not initialized, else esp_wifi_set_ps() */
 esp_err_t WlanSetPowerSave(const std::string &mode);
-/* Bench diagnostics (GET /api/v1/diag?mdns=off): stop the mDNS responder until reboot; returns whether it was running */
-bool WlanDiagMdnsOff(void);
-bool WlanMdnsRunning(void);
 void WIFIDestroy();
 
 #if (defined WLAN_USE_MESH_ROAMING && defined WLAN_USE_MESH_ROAMING_ACTIVATE_CLIENT_TRIGGERED_QUERIES)

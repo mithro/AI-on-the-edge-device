@@ -608,7 +608,7 @@ bool ClassFlowTakeImage::ReadParameter(FILE *pfile, string &aktparamgraph)
     }
 
     Camera.SetIdlePowerDownConfig(cameraPowerDownIdle);
-    Camera.SetXclkMHz(camXclkMHz, false); // a running camera at another clock is re-initialised now
+    Camera.SetXclkMHz(camXclkMHz); // a running camera at another clock is re-initialised now
 
     Camera.setSensorDatenFromCCstatus(); // CCstatus >>> Kamera
     Camera.SetQualityZoomSize(CCstatus.ImageQuality, CCstatus.ImageFrameSize, CCstatus.ImageZoomEnabled, CCstatus.ImageZoomOffsetX, CCstatus.ImageZoomOffsetY, CCstatus.ImageZoomSize, CCstatus.ImageVflip);

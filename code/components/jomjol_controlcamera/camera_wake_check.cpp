@@ -62,30 +62,18 @@ bool cameraXclkMhzValid(long mhz)
     return (mhz == 8) || (mhz == 10) || (mhz == 20);
 }
 
-int cameraIdleModeInForce(int overrideMode, bool fallback, int configured)
+int cameraIdleModeInForce(bool fallback, int configured)
 {
-    if (overrideMode >= 0)
-    {
-        return overrideMode;
-    }
     return fallback ? CAMERA_IDLE_OFF : configured;
 }
 
-int cameraXclkMhzInForce(int overrideMhz, bool fallback, int configured)
+int cameraXclkMhzInForce(bool fallback, int configured)
 {
-    if (overrideMhz > 0)
-    {
-        return overrideMhz;
-    }
     return fallback ? CAMERA_XCLK_MHZ_FALLBACK : configured;
 }
 
-int cameraWakeSettleMs(int xclkMhz, int overrideMs)
+int cameraWakeSettleMs(int xclkMhz)
 {
-    if (overrideMs >= 0)
-    {
-        return (overrideMs > CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS) ? CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS : overrideMs;
-    }
     const int mhz = (xclkMhz > 0) ? xclkMhz : CAMERA_WAKE_SETTLE_REF_MHZ;
     return CAMERA_WAKE_SETTLE_MS * CAMERA_WAKE_SETTLE_REF_MHZ / mhz;
 }

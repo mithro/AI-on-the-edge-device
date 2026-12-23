@@ -28,9 +28,6 @@ bool setupTime();
 
 bool time_manual_reset_sync(void);
 
-// Bench diagnostics (GET /api/v1/diag?sntp=off): stop the SNTP client until reboot; returns whether it was running
-bool time_sntp_diag_stop(void);
-
 extern int LocalTimeToUTCOffsetSeconds;
 
 

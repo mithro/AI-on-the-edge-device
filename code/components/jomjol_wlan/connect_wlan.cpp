@@ -76,7 +76,6 @@ static volatile bool WIFIConnected = false;
 static int WIFIReconnectCnt = 0;
 static volatile bool WIFIReconfiguring = false;	// Set while the STA settings get replaced: no automatic reconnect until the next WIFI_EVENT_STA_START
 static bool mdnsStarted = false;
-static bool mdnsDiagOff = false;	// WlanDiagMdnsOff(): no mDNS again until reboot
 static std::string driverStoredSSID = "";		// STA settings stored by the WiFi driver (NVS) at boot, before they get overwritten
 static std::string driverStoredPassword = "";
 static bool wifiInitDone = false;				// wifi_init_sta() initialized the WiFi driver
@@ -757,7 +756,7 @@ static void wifi_apply_hostname(const std::string &hostname)
 			LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Set hostname to: " + hostname);
         }
 
-		if (!mdnsStarted && !mdnsDiagOff) {
+		if (!mdnsStarted) {
 			//initialize mDNS service
 			retval = mdns_init();
 			if (retval != ESP_OK) {
@@ -1424,27 +1423,6 @@ std::string WlanDiagJson(void)
 			 (unsigned)d.internalFree, (unsigned)d.internalLargest, (unsigned)d.internalMinFree, (unsigned)d.psramFree,
 			 fmt_i64(uptimeStr, d.uptimeS), fmt_i64(firstIpStr, d.firstIpS));
 	return std::string(buf);
-}
-
-
-/* Bench diagnostics (GET /api/v1/diag?mdns=off): stop the mDNS responder until reboot (a later hostname change does
- * not start it again). Returns whether it was running. */
-bool WlanDiagMdnsOff(void)
-{
-	bool wasRunning = mdnsStarted;
-	mdnsDiagOff = true;
-	if (mdnsStarted) {
-		mdns_free();
-		mdnsStarted = false;
-		LogFile.WriteToFile(ESP_LOG_WARN, TAG, "mDNS stopped via /api/v1/diag, until reboot");
-	}
-	return wasRunning;
-}
-
-
-bool WlanMdnsRunning(void)
-{
-	return mdnsStarted;
 }
 
 

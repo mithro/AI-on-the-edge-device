@@ -77,20 +77,6 @@ void time_sync_notification_cb(struct timeval *tv)
 }
 
 
-/* Bench diagnostics (GET /api/v1/diag?sntp=off): stop the SNTP client until reboot (esp_netif_sntp_deinit).
- * Returns whether it was running (esp_sntp_enabled()). The system time keeps running from the last sync. */
-bool time_sntp_diag_stop(void)
-{
-    bool wasRunning = esp_sntp_enabled();
-    if (wasRunning) {
-        esp_netif_sntp_deinit();
-        LogFile.WriteToFile(ESP_LOG_WARN, TAG, "SNTP client stopped via /api/v1/diag, until reboot");
-    }
-    useNtp = false;
-    return wasRunning;
-}
-
-
 bool time_manual_reset_sync(void)
 {
     sntp_restart();

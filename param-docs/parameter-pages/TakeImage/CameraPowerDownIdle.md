@@ -30,8 +30,6 @@ device. After two such reboots in a row the camera stays on (as `off`, at 10 MHz
 on the bench) for 288 flow rounds or 24 h, with a warning in the log; then this setting is tried
 again.
 
-For bench tests this can be changed until reboot with `/api/v1/diag?camera_idle=off|light|full`.
-
 Default Value: `full`
 
 !!! Warning

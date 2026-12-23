@@ -31,7 +31,6 @@
 #include "storage_service.h"
 #include "server_log_api.h"
 #include "server_images.h"   // int-B: /api/v1/images, /api/v1/image
-#include "server_diag.h"     // bench diagnostics: /api/v1/tasks, /api/v1/diag
 
 httpd_handle_t server = NULL;   
 std::string starttime = "";
@@ -631,8 +630,6 @@ void register_server_main_uri(httpd_handle_t server, const char *base_path)
     };
     registerMainUriHandler(server, &wifi_api_handle);
 
-    register_server_diag_uri(server);   // GET /api/v1/tasks, GET /api/v1/diag (bench diagnostics)
-
     httpd_uri_t info_get_handle = {
         .uri       = "/info",  // Match all URIs of type /path/to/file
         .method    = HTTP_GET,
@@ -703,13 +700,12 @@ httpd_handle_t start_webserver(void)
     //   server_log_api.cpp  2  /api/v1/log /api/v1/log/days
     //   server_images.cpp   2  /api/v1/images /api/v1/image
     //   server_main.cpp     5  /api/v1/storage /api/v1/wifi /info /sysinfo /starttime
-    //   server_diag.cpp     2  /api/v1/tasks /api/v1/diag (bench diagnostics)
     //                       2  /img_tmp/* and the "/*" catch-all, registered last
-    // = 52 of 58: 6 spare (keep at least 4). If the table is full, the handlers registered last
+    // = 50 of 56: 6 spare (keep at least 4). If the table is full, the handlers registered last
     // are dropped ("/*" first); every failure in register_server_main_uri() is logged.
     // softAP.cpp runs its own httpd instance with its own handlers (not counted here).
     // Memory usage in bytes: about 6 * max_uri_handlers.
-    config.max_uri_handlers = 58;
+    config.max_uri_handlers = 56;
     config.max_resp_headers = 8;                        
     config.backlog_conn = 5;                        
     config.lru_purge_enable = true; // this cuts old connections if new ones are needed.               

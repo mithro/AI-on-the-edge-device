@@ -2,14 +2,14 @@
 #define CAMERA_WAKE_CHECK_H
 
 // Pure decisions of the camera idle power-down (no ESP-IDF; host tests in test/host):
-// - the idle mode and camera clock settings: config.ini values, defaults, what is in force (diag override, fallback)
+// - the idle mode and camera clock settings: config.ini values, defaults, what is in force (config.ini or fallback)
 // - the settle time after a wake (scaled by the camera clock)
 // - the light wake check: does the sensor still answer with its ID and keep its registers?
 // - the reboot-loop guard: when does a boot in fallback (camera always on) turn the idle mode back on?
 
 #include <stdint.h>
 
-// Idle power-down modes (config.ini [TakeImage] CameraPowerDownIdle, /api/v1/diag?camera_idle=; see
+// Idle power-down modes (config.ini [TakeImage] CameraPowerDownIdle; see
 // ClassControllCamera.h). Default full: on the bench (OV2640, ESP32-CAM, 22 Dec 2026) every light wake found the
 // sensor registers lost after PWDN (70 of 70 fell back to a full re-init) and was slower than a full wake.
 #define CAMERA_IDLE_OFF 0
@@ -27,9 +27,8 @@
 // at CAMERA_WAKE_SETTLE_REF_MHZ, scaled by the frame rate, i.e. by REF / XCLK MHz (10 MHz: 2000 ms, 8 MHz: 2500 ms)
 #define CAMERA_WAKE_SETTLE_MS 1000
 #define CAMERA_WAKE_SETTLE_REF_MHZ 20
-#define CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS 10000
 
-// config.ini / diag text to a mode, case-insensitive, spaces around ignored: off, light, full; older config.ini
+// config.ini text to a mode, case-insensitive, spaces around ignored: off, light, full; older config.ini
 // values: true / on = full (the recommended power-down), false = off. -1 if unknown (also NULL).
 int cameraIdleModeFromString(const char *value);
 // "off", "light", "full" (anything else: "full", the default)
@@ -37,14 +36,12 @@ const char *cameraIdleModeName(int mode);
 // XCLK values the camera accepts (MHz): 8, 10, 20 (the 1-bit LEDC timer divides 80 MHz APB by 5, 4, 2). 16 MHz is
 // not offered: 80 / (2 x 16) = 2.5 needs a fractional LEDC divider (clock jitter).
 bool cameraXclkMhzValid(long mhz);
-// The idle mode in force: the diag override (>= 0), else off in the guard's fallback, else the configured mode
-int cameraIdleModeInForce(int overrideMode, bool fallback, int configured);
-// The XCLK in force (MHz): the diag override (> 0), else CAMERA_XCLK_MHZ_FALLBACK in the guard's fallback, else the
-// configured clock
-int cameraXclkMhzInForce(int overrideMhz, bool fallback, int configured);
-// Settle wait (ms) at xclkMhz (<= 0: CAMERA_WAKE_SETTLE_REF_MHZ); overrideMs >= 0 (diag, clamped to
-// CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS) wins
-int cameraWakeSettleMs(int xclkMhz, int overrideMs);
+// The idle mode in force: off in the guard's fallback, else the configured mode
+int cameraIdleModeInForce(bool fallback, int configured);
+// The XCLK in force (MHz): CAMERA_XCLK_MHZ_FALLBACK in the guard's fallback, else the configured clock
+int cameraXclkMhzInForce(bool fallback, int configured);
+// Settle wait (ms) at xclkMhz (<= 0: CAMERA_WAKE_SETTLE_REF_MHZ)
+int cameraWakeSettleMs(int xclkMhz);
 
 // Longest flash LED wait before a grab (ms): CaptureToHTTP() (/capture_with_flashlight `delay`), CaptureToFile()
 // (/save `delay`) and CaptureToBasisImage() (flow: WaitBeforeTakingPicture x 1000) wait it with the camera lock held,
@@ -172,7 +169,7 @@ bool cameraWakeGuardCountsAsGuardReboot(bool guardFlag, bool plannedReboot, int 
 
 // Wake-in-progress marker (RTC memory, ClassControllCamera.cpp): set while a camera wake runs (wakeLocked(): light
 // wake, both full-wake tries, the sensor settings, cam_start(); a runtime re-init: SetXclkMHz() (driver init and
-// sensor settings), /api/v1/diag camera=init; and the first frame grab after a wake or (re)init (any capture path),
+// sensor settings); and the first frame grab after a wake or (re)init (any capture path),
 // not its settle wait), cleared when it returns. CCamera::AbandonWakeMarker() clears it early (/ota_direct with the
 // flow task suspended). Read and cleared once at every boot. Valid only as the exact magic / check pair.
 #define CAMERA_WAKE_IN_PROGRESS_MAGIC 0x43574950u // "CWIP"

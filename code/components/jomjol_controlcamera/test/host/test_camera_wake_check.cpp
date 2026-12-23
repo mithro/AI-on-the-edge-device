@@ -52,12 +52,12 @@ static void testIdleModeSetting(void)
     {
         EXPECT(cameraIdleModeFromString(cameraIdleModeName(m)) == m);
     }
-    // In force: diag override wins, else off in the guard's fallback, else configured
-    EXPECT(cameraIdleModeInForce(-1, false, CAMERA_IDLE_FULL) == CAMERA_IDLE_FULL);
-    EXPECT(cameraIdleModeInForce(-1, false, CAMERA_IDLE_LIGHT) == CAMERA_IDLE_LIGHT);
-    EXPECT(cameraIdleModeInForce(-1, true, CAMERA_IDLE_FULL) == CAMERA_IDLE_OFF);
-    EXPECT(cameraIdleModeInForce(CAMERA_IDLE_LIGHT, true, CAMERA_IDLE_FULL) == CAMERA_IDLE_LIGHT);
-    EXPECT(cameraIdleModeInForce(CAMERA_IDLE_OFF, false, CAMERA_IDLE_FULL) == CAMERA_IDLE_OFF);
+    // In force: off in the guard's fallback, else configured
+    EXPECT(cameraIdleModeInForce(false, CAMERA_IDLE_FULL) == CAMERA_IDLE_FULL);
+    EXPECT(cameraIdleModeInForce(false, CAMERA_IDLE_LIGHT) == CAMERA_IDLE_LIGHT);
+    EXPECT(cameraIdleModeInForce(false, CAMERA_IDLE_OFF) == CAMERA_IDLE_OFF);
+    EXPECT(cameraIdleModeInForce(true, CAMERA_IDLE_FULL) == CAMERA_IDLE_OFF);
+    EXPECT(cameraIdleModeInForce(true, CAMERA_IDLE_LIGHT) == CAMERA_IDLE_OFF);
 }
 
 static void testXclkSetting(void)
@@ -74,32 +74,26 @@ static void testXclkSetting(void)
     EXPECT(!cameraXclkMhzValid(0));
     EXPECT(!cameraXclkMhzValid(-10));
     EXPECT(!cameraXclkMhzValid(24));
-    // In force: diag override wins, else the fallback clock in fallback, else configured
-    EXPECT(cameraXclkMhzInForce(-1, false, 20) == 20);
-    EXPECT(cameraXclkMhzInForce(-1, false, 8) == 8);
-    EXPECT(cameraXclkMhzInForce(-1, true, 20) == CAMERA_XCLK_MHZ_FALLBACK);
-    EXPECT(cameraXclkMhzInForce(-1, true, 8) == CAMERA_XCLK_MHZ_FALLBACK);
-    EXPECT(cameraXclkMhzInForce(20, true, 8) == 20);
-    EXPECT(cameraXclkMhzInForce(8, false, 10) == 8);
+    // In force: the fallback clock in fallback, else configured
+    EXPECT(cameraXclkMhzInForce(false, 20) == 20);
+    EXPECT(cameraXclkMhzInForce(false, 8) == 8);
+    EXPECT(cameraXclkMhzInForce(false, 10) == 10);
+    EXPECT(cameraXclkMhzInForce(true, 20) == CAMERA_XCLK_MHZ_FALLBACK);
+    EXPECT(cameraXclkMhzInForce(true, 8) == CAMERA_XCLK_MHZ_FALLBACK);
 }
 
 static void testSettleTime(void)
 {
     // Automatic: 1000 ms at 20 MHz, scaled by the frame rate (20 / XCLK MHz)
-    EXPECT(cameraWakeSettleMs(20, -1) == 1000);
-    EXPECT(cameraWakeSettleMs(10, -1) == 2000);
-    EXPECT(cameraWakeSettleMs(8, -1) == 2500);
-    EXPECT(cameraWakeSettleMs(CAMERA_XCLK_MHZ_DEFAULT, -1) == 2000);
-    EXPECT(cameraWakeSettleMs(0, -1) == 1000);  // clock not known: the reference clock
-    EXPECT(cameraWakeSettleMs(-5, -1) == 1000);
+    EXPECT(cameraWakeSettleMs(20) == 1000);
+    EXPECT(cameraWakeSettleMs(10) == 2000);
+    EXPECT(cameraWakeSettleMs(8) == 2500);
+    EXPECT(cameraWakeSettleMs(CAMERA_XCLK_MHZ_DEFAULT) == 2000);
+    EXPECT(cameraWakeSettleMs(0) == 1000);  // clock not known: the reference clock
+    EXPECT(cameraWakeSettleMs(-5) == 1000);
     // Lower clock, never shorter
-    EXPECT(cameraWakeSettleMs(8, -1) >= cameraWakeSettleMs(10, -1));
-    EXPECT(cameraWakeSettleMs(10, -1) >= cameraWakeSettleMs(20, -1));
-    // Diag override wins, clamped
-    EXPECT(cameraWakeSettleMs(10, 0) == 0);
-    EXPECT(cameraWakeSettleMs(10, 500) == 500);
-    EXPECT(cameraWakeSettleMs(20, 10000) == 10000);
-    EXPECT(cameraWakeSettleMs(20, 20000) == CAMERA_WAKE_SETTLE_MAX_OVERRIDE_MS);
+    EXPECT(cameraWakeSettleMs(8) >= cameraWakeSettleMs(10));
+    EXPECT(cameraWakeSettleMs(10) >= cameraWakeSettleMs(20));
 }
 
 static void testFlashWait(void)
