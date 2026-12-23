@@ -1244,7 +1244,7 @@ bool ClassFlowPostProcessing::doFlow(string zwtime) {
 
             if (rateTimeUnknown) {
                 // fork: ReturnRateValue stays empty (reset above), as stock leaves it for a round without a rate
-                // (MQTT publishes no rate topics, JSON has no "rate", the webhook and the data log an empty rate);
+                // (MQTT publishes no rate topics; JSON, webhook and data log carry an empty rate);
                 // FlowRateAct is not updated, as in stock's rejected rounds
                 LogFile.WriteToFile(ESP_LOG_INFO, TAG, NUMBERS[j]->name + ": previous reading stamped before the clock was set (" +
                                     ConvertTimeToString(NUMBERS[j]->timeStampLastPreValue, "%Y-%m-%dT%H:%M:%S") +
