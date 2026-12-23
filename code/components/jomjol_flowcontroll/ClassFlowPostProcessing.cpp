@@ -252,19 +252,10 @@ static std::string PreValueNvsFindKey(nvs_handle_t _handle, const std::string &_
     return _forWrite ? freeKey : std::string();
 }
 
+// fork: the saved time's offset (PREVALUE_TIME_FORMAT_OUTPUT writes %z) is used, so a TimeZone change or the
+// repeated hour at the end of daylight saving does not shift it; entries without an offset parse as stock.
 static time_t ParsePreValueTime(const std::string &_zwtime) {
-    int yy = 0, month = 0, dd = 0, hh = 0, mm = 0, ss = 0;
-    struct tm whenStart = {};
-
-    sscanf(_zwtime.c_str(), PREVALUE_TIME_FORMAT_INPUT, &yy, &month, &dd, &hh, &mm, &ss);
-    whenStart.tm_year = yy - 1900;
-    whenStart.tm_mon = month - 1;
-    whenStart.tm_mday = dd;
-    whenStart.tm_hour = hh;
-    whenStart.tm_min = mm;
-    whenStart.tm_sec = ss;
-    whenStart.tm_isdst = -1;
-    return mktime(&whenStart);
+    return preValueParseTime(_zwtime.c_str());
 }
 
 void ClassFlowPostProcessing::ApplyLoadedPreValue(int j, const std::string &_zwtime, const std::string &_zwvalue) {
@@ -299,7 +290,8 @@ void ClassFlowPostProcessing::ApplyLoadedPreValue(int j, const std::string &_zwt
 }
 
 // fork: called in a round (PreValueMutex held) for a saved value whose age was left undecided at load.
-// _now is the round's image time.
+// _now is the round's time: its image time, or the current time if the picture was taken before the clock
+// was set and the clock is set now (preValueAgeNow).
 void ClassFlowPostProcessing::DecidePendingPreValueAge(int j, time_t _now) {
     PreValueAge age = preValueAgeDecide(getTimeIsSet(), _now, NUMBERS[j]->timeStampLastPreValue, PreValueAgeStartup);
     std::string saved = NUMBERS[j]->ReturnPreValue + " (" + ConvertTimeToString(NUMBERS[j]->timeStampLastPreValue, "%Y-%m-%dT%H:%M:%S") + ")";
@@ -1053,6 +1045,23 @@ bool ClassFlowPostProcessing::doFlow(string zwtime) {
 	
     if (imagetime == 0) {
         time(&imagetime);
+    }
+
+    // fork: the first round after a power-on often uses a picture taken before NTP (image time 1970) while the
+    // clock is set by now. Use the current time for this round (age of a pending saved value, rate, the reading's
+    // stamps and with them the NVS save, data log, MQTT/JSON timestamp), so nothing is saved with a 1970 stamp.
+    // With the clock still not set nothing changes.
+    {
+        time_t now;
+        time(&now);
+        time_t roundtime = preValueAgeNow(imagetime, getTimeIsSet(), now);
+
+        if (roundtime != imagetime) {
+            LogFile.WriteToFile(ESP_LOG_INFO, TAG, "Picture taken before the clock was set (" +
+                                ConvertTimeToString(imagetime, "%Y-%m-%dT%H:%M:%S") + "), this round uses the current time " +
+                                ConvertTimeToString(roundtime, "%Y-%m-%dT%H:%M:%S"));
+            imagetime = roundtime;
+        }
     }
 
     struct tm* timeinfo;

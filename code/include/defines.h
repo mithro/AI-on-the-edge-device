@@ -141,7 +141,7 @@
 
     //ClassFlowPostProcessing
     #define PREVALUE_TIME_FORMAT_OUTPUT "%Y-%m-%dT%H:%M:%S%z"
-    #define PREVALUE_TIME_FORMAT_INPUT "%d-%d-%dT%d:%d:%d"
+    #define PREVALUE_TIME_FORMAT_INPUT "%d-%d-%dT%d:%d:%d"   // stock single-number prevalue.ini only; saved entries (with the %z offset) are parsed by preValueParseTime() (prevalue_age.cpp)
 
 
     //CImageBasis

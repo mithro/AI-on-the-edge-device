@@ -28,13 +28,28 @@ static const time_t PREVALUE_TRUSTED_EPOCH = 1640995200;
 // counts as a bad stamp (a clock that was wrong when it was saved).
 static const double PREVALUE_FUTURE_TOLERANCE_SECONDS = 300;
 
-// clockSet: getTimeIsSet(). now: the time to measure the age at (time() at flow init, the image time in a
-// round). saved: the saved reading's time (mktime of its timestamp text). ageStartupMinutes: PreValueAgeStartup.
+// clockSet: getTimeIsSet(). now: the time to measure the age at (time() at flow init, preValueAgeNow() in a
+// round). saved: the saved reading's time (preValueParseTime of its timestamp text). ageStartupMinutes: PreValueAgeStartup.
 // With a set clock and a trustworthy saved time this is the stock rule: age in minutes > ageStartupMinutes
 // means expired.
 PreValueAge preValueAgeDecide(bool clockSet, time_t now, time_t saved, int ageStartupMinutes);
 
 // Short text for the log ("ok", "expired", "saved time not trustworthy", "clock not set").
 const char *preValueAgeText(PreValueAge age);
+
+// The time a round judges a pending saved value by, and stamps its reading with. The first round after a
+// power-on often uses a picture taken before NTP (image time 1970) while the clock is set by the time
+// post-processing runs. imageTime: the round's image time. clockSet: getTimeIsSet() now. now: time() now.
+// Returns now when the image time is from before PREVALUE_TRUSTED_EPOCH and the clock is set now (now is
+// PREVALUE_TRUSTED_EPOCH or later), else imageTime unchanged (also when the clock is still not set).
+time_t preValueAgeNow(time_t imageTime, bool clockSet, time_t now);
+
+// Parses a saved reading's time as written with PREVALUE_TIME_FORMAT_OUTPUT ("%Y-%m-%dT%H:%M:%S%z", e.g.
+// "2026-12-23T14:24:00+1030"). With an offset ("+hhmm", "-hhmm", also "+hh:mm" or "Z") the UTC time is
+// computed from the date fields and the offset alone, so it does not depend on the current TimeZone and is
+// exact in the repeated hour at the end of daylight saving. Without an offset (older entries, hand-written
+// prevalue.ini) or with fields out of range it is mktime() of the fields in the current TimeZone with
+// tm_isdst = -1 (the stock parse; -1 or a pre-2022 time for text it cannot convert).
+time_t preValueParseTime(const char *text);
 
 #endif // PREVALUE_AGE_H
