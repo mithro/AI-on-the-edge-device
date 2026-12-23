@@ -130,8 +130,9 @@ static int64_t wakeDoneUs = 0;                     // settle timer: esp_timer at
 // A wake can fail by crashing the board (ESP32-CAMs brown out when the camera powers up), which sets no flag. So a
 // wake-in-progress marker (RTC_NOINIT) is set while a wake runs (WakeInProgress in wakeLocked(), in the runtime
 // re-init SetXclkMHz() (driver init and sensor settings only), and around the first frame grab after a wake or
-// (re)init (firstGrabPending, any capture path: grabFrameLocked(), testCamera()), not its settle wait); a crash reset (panic, interrupt / task / other watchdog, brownout)
-// that was not a planned reboot with the marker set raises the count by one at the next boot
+// (re)init (firstGrabPending, any capture path: grabFrameLocked(), testCamera()), not its settle wait); a crash reset
+// (panic, interrupt / task / other watchdog, brownout) that was not a planned reboot with the marker set raises the
+// count by one at the next boot
 // (cameraWakeGuardCrashInWake()) and counts as a guard reboot for that boot, so wake crashes reach the fallback after
 // CAMERA_WAKE_GUARD_REBOOTS in a row like guard reboots. The count saturates at CAMERA_WAKE_GUARD_COUNT_MAX. The boot
 // decision is cameraWakeGuardBoot() (camera_wake_check.cpp, host-tested). A crash outside a wake does not raise the
@@ -411,9 +412,10 @@ static esp_err_t driverInitLocked(void)
         esp_camera_deinit(); // nothing left from a failed init (no-op if nothing is allocated)
     }
 
-    // The idle power-down (or a failed wake: parkLocked()) paused the XCLK timer. ledc_timer_config() (esp_camera_init() ->
-    // camera_enable_out_clock()) resumes and resets the timer itself in IDF 5.3; resumed here as well so that
-    // xclkTimerPaused stays true to the timer state even if esp_camera_init() fails before it sets up the clock
+    // The idle power-down (or a failed wake: parkLocked()) paused the XCLK timer. ledc_timer_config()
+    // (esp_camera_init() -> camera_enable_out_clock()) resumes and resets the timer itself in IDF 5.3; resumed here
+    // as well so that xclkTimerPaused stays true to the timer state even if esp_camera_init() fails before it sets up
+    // the clock
     if (xclkTimerPaused)
     {
         ledc_timer_resume(LEDC_LOW_SPEED_MODE, camera_config.ledc_timer);
@@ -673,7 +675,8 @@ static esp_err_t lightWakeLocked(void)
 // With the camera lock held: wakes a camera powered down by the idle power-down (or left stopped by a failed wake /
 // re-init). Light sleep: lightWakeLocked(), if that fails (or the XCLK setting changed) a full re-init. Full: PWDN
 // low and esp_camera_init() at the XCLK setting (a second try after a PWDN reset). Then the sensor settings again
-// (applySettingsLocked()). true: driver running. false: not initialised (no attempt), or all tries failed (driver stopped, sensor parked; the next capture tries again).
+// (applySettingsLocked()). true: driver running. false: not initialised (no attempt), or all tries failed (driver
+// stopped, sensor parked; the next capture tries again).
 static bool wakeLocked(const char *who)
 {
     if (camDriverUp && (idleSleepMode == CAMERA_IDLE_OFF))
