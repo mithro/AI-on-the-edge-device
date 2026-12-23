@@ -1590,6 +1590,123 @@ class Helpers(unittest.TestCase):
                      "-q")
         self.assertIn("no config/config.ini", r.stderr)
 
+    def test_from_old_card_model_in_certs_left_out(self):
+        # A model below config/certs/ is not seeded (the firmware would skip it) and not taken
+        # into models/ (models only come from the top of config/): it is reported as left out.
+        oc = prep.OldCard("test")
+        oc.take("config.ini", b"[Digits]\n")
+        oc.take("certs/ca.crt", b"CA")
+        oc.take("certs/old.tflite", b"TFL3")
+        oc.take("certs/sub/Other.TFL", b"TFL3")
+        self.assertEqual(sorted(r for r, _ in oc.seed), ["certs/ca.crt", "config.ini"])
+        self.assertEqual(oc.models, {})
+        self.assertEqual(oc.skipped, ["config/certs/old.tflite (model outside config/)",
+                                      "config/certs/sub/Other.TFL (model outside config/)"])
+        # The same through the command line, from an old card's folder.
+        root = os.path.join(self.tmp, "oldcerts")
+        files = dict(self.OLD_FILES)
+        files["config/certs/stray.tflite"] = b"TFL3stray"
+        for rel, data in files.items():
+            path = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        out = os.path.join(self.tmp, "oc.img")
+        r = self.cli("--size", "1GB", "--from-old-card", root, out)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("config/certs/stray.tflite (model outside config/)", r.stdout)
+        self.check_seed(out)       # the seed is exactly WANT_SEED: no certs/stray.tflite
+        card = read_card.Card(out)
+        try:
+            self.assertIsNone(card.vols[1].lookup("/models/stray.tflite"))
+        finally:
+            card.close()
+
+    def config_folder(self, files):
+        cfg = os.path.join(self.tmp, "cfgmodels")
+        for rel, data in files.items():
+            path = os.path.join(cfg, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        return cfg
+
+    def test_config_dir_model_in_subfolder_warns(self):
+        cfg = self.config_folder({
+            "config.ini": b"[Digits]\nModel = /config/top.tflite\n",
+            "top.tflite": b"TFL3top", "extra/sub.tflite": b"TFL3sub",
+            "extra/deeper/Deep.TFL": b"TFL3deep", "extra/notes.txt": b"n"})
+        files, warnings, _ = prep.collect_ro_files(SD_CARD, config_dir=cfg, include_demo=False)
+        paths = {p for p, _ in files}
+        self.assertIn("models/top.tflite", paths)
+        self.assertIn("config_seed/extra/notes.txt", paths)
+        self.assertFalse([p for p in paths if p.endswith(("sub.tflite", "Deep.TFL"))], paths)
+        self.assertIn("config/extra/sub.tflite left out: models are only taken from the top "
+                      "of the config folder", warnings)
+        self.assertIn("config/extra/deeper/Deep.TFL left out: models are only taken from the "
+                      "top of the config folder", warnings)
+        self.assertFalse([w for w in warnings if "top.tflite" in w], warnings)
+        # and on the command line
+        r = self.cli("--size", "1GB", "--config-dir", cfg, "--plan-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("warning: config/extra/sub.tflite left out: models are only taken",
+                      r.stderr)
+
+    def test_config_model_names_like_firmware(self):
+        # settings_fs.cpp rewrite_model_line(): "Model" in any case, blanks around '=',
+        # only values under /config/ (already rewritten /ro/models/ ones are checked too);
+        # disabled (';') lines and keys like ModelType are not model lines.
+        ini = (b"[Digits]\n"
+               b"Model = /config/a.tflite\n"
+               b"  \tmodel\t=\t/config/b.tfl  \r\n"
+               b"MODEL=/config/sub/c.tflite\n"
+               b"Model = /ro/models/d.tflite\n"
+               b";Model = /config/disabled.tflite\n"
+               b"  ; Model = /config/disabled2.tflite\n"
+               b"ModelType = /config/type.tflite\n"
+               b"Models = /config/plural.tflite\n"
+               b"Model /config/noequals.tflite\n"
+               b"Model = /other/e.tflite\n"
+               b"Model = config/f.tflite\n"
+               b"CNNGoodThreshold = 0.5\n")
+        self.assertEqual(prep.config_model_names(ini),
+                         ["a.tflite", "b.tfl", "sub/c.tflite", "d.tflite"])
+        self.assertEqual(prep.config_model_names(b""), [])
+
+    def test_config_model_line_without_model_warns(self):
+        cfg = self.config_folder({
+            "config.ini": (b"[Digits]\nModel = /config/Here.tflite\n"
+                           b"[Analog]\nModel = /config/missing.tflite\n"
+                           b";Model = /config/disabled.tflite\n"
+                           b"Model = /config/sub/nested.tflite\n"),
+            "here.TFLITE": b"TFL3here", "sub/nested.tflite": b"TFL3n"})
+        files, warnings, _ = prep.collect_ro_files(SD_CARD, config_dir=cfg, include_demo=False)
+        missing = [w for w in warnings if "Model line" in w]
+        self.assertEqual(missing, [
+            "config.ini Model line names missing.tflite, which is not in models/: the "
+            "firmware would find no model for it",
+            "config.ini Model line names sub/nested.tflite, which is not in models/: the "
+            "firmware would find no model for it"])
+        # The same check for an old card's config.ini, against the old card's models.
+        oc = prep.OldCard("test")
+        oc.take("config.ini", b"[Digits]\nModel = /config/gone.tflite\n"
+                              b"Model = /config/kept.tflite\n")
+        oc.take("kept.tflite", b"TFL3")
+        files, warnings, _ = prep.collect_ro_files(SD_CARD, include_demo=False,
+                                                   old_card=oc.finish())
+        self.assertEqual([w for w in warnings if "Model line" in w], [
+            "config.ini Model line names gone.tflite, which is not in models/: the firmware "
+            "would find no model for it"])
+        # No seed, no check; the stock sd-card/config is complete.
+        _, warnings, _ = prep.collect_ro_files(SD_CARD, config_dir=cfg, include_demo=False,
+                                               include_seed=False)
+        self.assertFalse([w for w in warnings if "Model line" in w], warnings)
+        _, warnings, _ = prep.collect_ro_files(SD_CARD, include_demo=False)
+        self.assertFalse([w for w in warnings if "Model line" in w], warnings)
+        r = self.cli("--size", "1GB", "--config-dir", cfg, "--plan-only")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("warning: config.ini Model line names missing.tflite", r.stderr)
+
     def test_config_dir_wlan_goes_to_partition_2(self):
         cfg = os.path.join(self.tmp, "cfgdir")
         os.makedirs(cfg)

@@ -214,6 +214,33 @@ def is_model_name(name):
     return bool(dot) and ext.lower() in ("tfl", "tflite")
 
 
+def config_model_names(config_ini):
+    """The model files config.ini's active Model lines name, as paths below /ro/models/.
+
+    Parsed the way settings_fs.cpp rewrite_model_line() does: blanks, the key "Model" in any
+    case (not e.g. "ModelType"), blanks, "=", blanks, then "/config/<x>", which the firmware
+    rewrites to "/ro/models/<x>" when it seeds config.ini. A value already under /ro/models/
+    is taken as it is. Lines disabled with a leading ';' are left out: the firmware rewrites
+    them too, but no reading uses them."""
+    names = []
+    for line in config_ini.decode("latin-1").splitlines():
+        p = len(line) - len(line.lstrip(" \t"))
+        if line[p:p + 1] == ";" or line[p:p + 5].lower() != "model":
+            continue
+        p += 5
+        if p < len(line) and line[p] not in " \t=":
+            continue        # e.g. "ModelType"
+        rest = line[p:].lstrip(" \t")
+        if not rest.startswith("="):
+            continue
+        value = rest[1:].strip(" \t")
+        for prefix in ("/config/", "/ro/models/"):
+            if value.startswith(prefix):
+                names.append(value[len(prefix):].rstrip())
+                break
+    return names
+
+
 def seed_flash_estimate(seed_files, free=SETTINGS_FREE):
     """seed_files: [(path under config_seed/, bytes)]. Returns a SeedEstimate computed the way
     the firmware's plan_tree() does (code/components/jomjol_storage/settings_fs.cpp): each file
@@ -310,9 +337,26 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
                 if "wlan.ini" in names and os.path.isfile(wpath):
                     with open(wpath, "rb") as f:
                         wlan = f.read()
-            add_tree(seed_src, "config_seed",
-                     skip=lambda p: is_model_name(os.path.basename(p)) or
-                     is_wlan_file(os.path.relpath(p, seed_src)))
+            def seed_skip(p):
+                rel = os.path.relpath(p, seed_src).replace(os.sep, "/")
+                if is_wlan_file(rel):
+                    return True
+                if is_model_name(os.path.basename(p)):
+                    if "/" in rel:
+                        warnings.append("config/%s left out: models are only taken from the "
+                                        "top of the config folder" % rel)
+                    return True
+                return False
+
+            add_tree(seed_src, "config_seed", skip=seed_skip)
+
+    for path, data in files:
+        if path.lower() == "config_seed/config.ini":
+            have = {n.lower() for n in models}
+            for name in config_model_names(data):
+                if name.lower() not in have:
+                    warnings.append("config.ini Model line names %s, which is not in "
+                                    "models/: the firmware would find no model for it" % name)
 
     demo = os.path.join(sd_card_dir, "demo")
     if include_demo and os.path.isdir(demo):
@@ -366,7 +410,12 @@ class OldCard:
         elif len(parts) == 1 and is_model_name(name):
             self.models[name] = data
         elif len(parts) > 1 and parts[0].lower() == "certs":
-            self.seed.append(("certs/" + "/".join(parts[1:]), data))
+            if is_model_name(name):
+                # Models are only taken from the top of config/; the firmware would not seed
+                # this one either, so say so rather than copy it into config_seed/.
+                self.skipped.append("config/" + rel + " (model outside config/)")
+            else:
+                self.seed.append(("certs/" + "/".join(parts[1:]), data))
         else:
             self.skipped.append("config/" + rel)
 
@@ -1346,8 +1395,10 @@ def main(argv=None):
                 raise PrepError("--size is taken from the device")
             if args.plan_only:
                 fd = os.open(args.device, os.O_RDONLY)
-                card_bytes = os.lseek(fd, 0, os.SEEK_END)
-                os.close(fd)
+                try:
+                    card_bytes = os.lseek(fd, 0, os.SEEK_END)
+                finally:
+                    os.close(fd)
             else:
                 # Every safety check on the device (mounted, partition, removable, size,
                 # ordinary file) happens here; opening it writes nothing. The plan is made and
@@ -1391,13 +1442,15 @@ def main(argv=None):
             if target is not None:
                 os.close(target.fd)         # nothing written yet
             raise
+        on_device = target is not None
         if target is None:
             target = ImageTarget(args.output, plan.card_bytes, args.force)
-        elif not args.quiet:
-            print("Image slots: %s" % ("zero filled (--zero-images)" if zero_images else
-                                       "old data left in place (readers use the index length)"))
-        t0 = time.time()
         try:
+            if on_device and not args.quiet:
+                print("Image slots: %s" % ("zero filled (--zero-images)" if zero_images else
+                                           "old data left in place (readers use the index "
+                                           "length)"))
+            t0 = time.time()
             write_card(plan, target)
         finally:
             target.close()
