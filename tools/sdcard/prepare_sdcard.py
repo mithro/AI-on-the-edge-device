@@ -65,6 +65,20 @@ INDEX_SLOT_STEP = 64 * 1024
 
 KIND_RE = re.compile(r"^[a-z][a-z0-9_]{0,7}$")
 
+# config_seed/ against the flash settings partition. The firmware copies config_seed/ into its
+# LittleFS "settings" partition on first boot only if its own estimate fits; otherwise it copies
+# nothing and runs unconfigured. These mirror code/components/jomjol_storage/settings_fs.cpp
+# (plan_tree() and settings_fs_seed_from_card()) and code/partitions.csv; test_seed_size.py
+# checks them against those sources.
+LFS_BLOCK = 4096                          # settings_fs.cpp LFS_BLOCK
+SEED_FILE_OVERHEAD = LFS_BLOCK            # per file: one block of metadata/slack
+SEED_DIR_BYTES = 2 * LFS_BLOCK            # per folder: its metadata pair
+SEED_RESERVE = 4 * LFS_BLOCK              # room for config.ini edits and LittleFS itself
+SETTINGS_PARTITION_BYTES = 448 * 1024     # partitions.csv "settings, data, littlefs, ..., 448K"
+SETTINGS_FRESH_USED = 2 * LFS_BLOCK       # a freshly formatted LittleFS: the superblock pair
+SETTINGS_FREE = SETTINGS_PARTITION_BYTES - SETTINGS_FRESH_USED   # 440 KiB free to seed into
+SEED_NEAR_FRACTION = 0.10                 # warn when within 10% of SETTINGS_FREE
+
 
 class PrepError(Exception):
     pass
@@ -166,6 +180,64 @@ def is_wlan_file(path):
     return cardfmt.is_wlan_secret_path(path)
 
 
+class SeedEstimate:
+    """The firmware's estimate of the settings flash a config_seed/ needs (see LFS_BLOCK)."""
+
+    def __init__(self, files, dirs, data_bytes, needed, free=SETTINGS_FREE):
+        self.files, self.dirs, self.data_bytes = files, dirs, data_bytes
+        self.needed = needed        # flash_needed + SEED_RESERVE, as the firmware compares it
+        self.free = free
+
+    @property
+    def over(self):
+        """The firmware would refuse this seed (settings_fs.cpp: flash_needed + reserve >
+        free)."""
+        return self.needed > self.free
+
+    @property
+    def near(self):
+        """Accepted, but within SEED_NEAR_FRACTION of the limit."""
+        return not self.over and self.needed > self.free * (1 - SEED_NEAR_FRACTION)
+
+    def describe(self):
+        return ("%d file(s) in %d folder(s), %s of data; the firmware estimates %s of the %s "
+                "free in the %s settings partition (%d%%)"
+                % (self.files, self.dirs, fmt_size(self.data_bytes), fmt_size(self.needed),
+                   fmt_size(self.free), fmt_size(SETTINGS_PARTITION_BYTES),
+                   self.needed * 100 // self.free))
+
+
+def is_model_name(name):
+    """settings_fs.cpp is_model_file(): *.tfl and *.tflite (any case) are never seeded."""
+    _, dot, ext = name.rpartition(".")
+    return bool(dot) and ext.lower() in ("tfl", "tflite")
+
+
+def seed_flash_estimate(seed_files, free=SETTINGS_FREE):
+    """seed_files: [(path under config_seed/, bytes)]. Returns a SeedEstimate computed the way
+    the firmware's plan_tree() does (code/components/jomjol_storage/settings_fs.cpp): each file
+    rounded up to whole LFS_BLOCKs plus one block, each folder below config_seed/ two blocks,
+    then SEED_RESERVE, against the free space of a freshly formatted settings partition.
+    Models and wlan.ini copies are skipped, as the firmware skips them."""
+    files = 0
+    data_bytes = 0
+    needed = 0
+    dirs = set()
+    for rel, data in seed_files:
+        parts = rel.split("/")
+        if any(is_wlan_file(p) for p in parts):
+            continue    # the firmware skips these names (a folder with its whole subtree)
+        if is_model_name(parts[-1]):
+            continue
+        for i in range(1, len(parts)):
+            dirs.add("/".join(parts[:i]))
+        files += 1
+        data_bytes += len(data)
+        needed += ceil_div(len(data), LFS_BLOCK) * LFS_BLOCK + SEED_FILE_OVERHEAD
+    needed += len(dirs) * SEED_DIR_BYTES + SEED_RESERVE
+    return SeedEstimate(files, len(dirs), data_bytes, needed, free)
+
+
 def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=True,
                      include_seed=True, old_card=None):
     """Returns ([(path on P1, bytes)], [warnings], wlan) where wlan is the bytes of a wlan.ini
@@ -220,13 +292,8 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
 
     if include_seed and old_card is not None:
         wlan = old_card.wlan
-        seed_bytes = 0
         for rel, data in old_card.seed:
             files.append(("config_seed/" + rel, data))
-            seed_bytes += len(data)
-        if seed_bytes > 400 * 1024:
-            warnings.append("config_seed is %s; the settings flash partition is 448 KiB"
-                            % fmt_size(seed_bytes))
     elif include_seed:
         seed_src = config_dir or up_cfg
         if config_dir and not os.path.isfile(os.path.join(config_dir, "config.ini")):
@@ -238,14 +305,9 @@ def collect_ro_files(sd_card_dir, html_dir=None, config_dir=None, include_demo=T
                 if "wlan.ini" in names and os.path.isfile(wpath):
                     with open(wpath, "rb") as f:
                         wlan = f.read()
-            before = len(files)
             add_tree(seed_src, "config_seed",
                      skip=lambda p: p.lower().endswith(".tflite") or
                      is_wlan_file(os.path.relpath(p, seed_src)))
-            seed_bytes = sum(len(d) for _, d in files[before:])
-            if seed_bytes > 400 * 1024:
-                warnings.append("config_seed is %s; the settings flash partition is 448 KiB"
-                                % fmt_size(seed_bytes))
 
     demo = os.path.join(sd_card_dir, "demo")
     if include_demo and os.path.isdir(demo):
@@ -397,6 +459,13 @@ class CardPlan:
         self.text_kinds, self.image_kinds = text_kinds, image_kinds
         self.warnings, self.disk_id = warnings, disk_id
         self.index_info = None
+        self.seed = None            # SeedEstimate, or None without config_seed/
+        self.seed_error = None      # set when the firmware would refuse the seed
+
+    def check_writable(self):
+        """Raises PrepError when the plan must not be written (see --allow-oversize-seed)."""
+        if self.seed_error:
+            raise PrepError(self.seed_error)
 
     def mbr(self):
         return fatfs.build_mbr([(p.ptype, p.first_lba, p.sectors) for p in self.parts],
@@ -420,6 +489,18 @@ class CardPlan:
         for k in self.image_kinds:
             lines.append("    %-8s %7d x %-8s = %s" % (
                 k.name, k.slots, fmt_size(k.slot_bytes), fmt_size(k.slots * k.slot_bytes)))
+        if self.seed is None:
+            lines.append("  Settings seed (partition 1, config_seed/): none")
+        else:
+            if self.seed.over:
+                verdict = "OVER: the firmware would copy none of it"
+            elif self.seed.near:
+                verdict = "within %d%% of the limit" % round(SEED_NEAR_FRACTION * 100)
+            else:
+                verdict = "fits"
+            lines.append("  Settings seed (partition 1, config_seed/ -> flash settings):")
+            lines.append("    " + self.seed.describe())
+            lines.append("    (%s)" % verdict)
         return "\n".join(lines)
 
 
@@ -585,9 +666,12 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
               text_specs=None, image_specs=None, img_free_mib=32, include_demo=True,
               include_seed=True, stamp=None, old_card=None, zero_images=True,
               round_minutes=DEFAULT_ROUND_MINUTES, min_round_minutes=DEFAULT_MIN_ROUND_MINUTES,
-              rois_per_round=DEFAULT_ROIS_PER_ROUND):
+              rois_per_round=DEFAULT_ROIS_PER_ROUND, allow_oversize_seed=False):
     """log_mib None: DEFAULT_LOG_MIB, or more when an automatically sized image index
-    (images=auto, the default) needs it."""
+    (images=auto, the default) needs it.
+
+    A config_seed/ that the firmware would refuse (seed_flash_estimate) sets plan.seed_error,
+    and write_card() then refuses the plan, unless allow_oversize_seed (it becomes a warning)."""
     stamp = time.time() if stamp is None else stamp
     card_bytes -= card_bytes % SECTOR
     text_kinds = [parse_text_kind(s) for s in (text_specs or DEFAULT_TEXT)]
@@ -735,6 +819,23 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
         check_manifest("".join(k.manifest_line() for k in kinds).encode(), kinds, ext, where)
     plan = CardPlan(card_bytes, parts, text_kinds, image_kinds, warnings, _vol_id())
     plan.index_info = index_info
+    seed_files = [(p[len("config_seed/"):], d) for p, d in files if p.startswith("config_seed/")]
+    if include_seed and seed_files:
+        plan.seed = seed_flash_estimate(seed_files)
+        if plan.seed.over:
+            msg = ("config_seed/ is too big for the firmware: it needs about %s but the settings "
+                   "partition has %s free, so the firmware would copy none of it and run "
+                   "unconfigured. Drop old reference images (e.g. *_org.jpg) or other spare "
+                   "files from the seed" % (fmt_size(plan.seed.needed), fmt_size(plan.seed.free)))
+            if allow_oversize_seed:
+                warnings.append(msg + " (written anyway: --allow-oversize-seed)")
+            else:
+                plan.seed_error = msg + ", or add --allow-oversize-seed to write it anyway"
+        elif plan.seed.near:
+            warnings.append("config_seed/ needs about %s of the %s the firmware can seed into "
+                            "(within %d%% of the limit); later settings changes have little room"
+                            % (fmt_size(plan.seed.needed), fmt_size(plan.seed.free),
+                               round(SEED_NEAR_FRACTION * 100)))
     return plan
 
 
@@ -1092,6 +1193,7 @@ def write_card(plan, target):
     """Write order, so an interrupted run never leaves a card that looks prepared:
     LBA 0 zeroed (old MBR gone), zero ranges, FATs/directories/file contents, boot sectors,
     sync, and the new MBR last."""
+    plan.check_writable()
     card = plan.card_bytes
     zeros = [(SECTOR, P1_START - SECTOR)]           # old partition tables, GPT header
     if card > 2 * MIB:
@@ -1169,6 +1271,10 @@ def main(argv=None):
                          "after a successful WiFi connection, then deleted from the card), "
                          "config/*.tflite to models/; nothing else")
     ap.add_argument("--no-seed", action="store_true", help="no config_seed/ on partition 1")
+    ap.add_argument("--allow-oversize-seed", action="store_true",
+                    help="write a config_seed/ that is over what the firmware copies into its "
+                         "448 KiB settings partition (it then copies none of it and runs "
+                         "unconfigured until config.ini is uploaded)")
     ap.add_argument("--no-demo", action="store_true", help="leave out demo/")
     ap.add_argument("--ro-mib", type=int, default=64, help="partition 1 size (default 64)")
     ap.add_argument("--log-mib", type=int,
@@ -1262,7 +1368,8 @@ def main(argv=None):
                              old_card=old_card, zero_images=zero_images,
                              round_minutes=args.round_minutes,
                              min_round_minutes=args.min_round_minutes,
-                             rois_per_round=args.rois_per_round)
+                             rois_per_round=args.rois_per_round,
+                             allow_oversize_seed=args.allow_oversize_seed)
         except BaseException:
             if target is not None:
                 os.close(target.fd)         # nothing written yet
@@ -1271,6 +1378,10 @@ def main(argv=None):
             print("warning: " + w, file=sys.stderr)
         if not args.quiet:
             print(plan.describe())
+        if plan.seed_error:
+            if target is not None:
+                os.close(target.fd)         # nothing written yet
+            raise PrepError(plan.seed_error + "; nothing was written")
         if args.plan_only:
             return 0
         if target is None:

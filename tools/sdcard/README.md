@@ -216,7 +216,12 @@ zero blocks, or old data stays inside the slot files.
   except its `*.tflite`, which go to `models/`, and `wlan.ini` (and copies such as
   `wlan.ini.bak`): a `wlan.ini` in it goes to the top of partition 2 instead, as above.
   Default: `sd-card/config` (the upstream defaults); `--no-seed` leaves the seed out. Keep the
-  seed small: the settings partition is 448 KiB.
+  seed small: the firmware copies it into its 448 KiB settings partition only if its own
+  estimate fits (`settings_fs.cpp`, `plan_tree()`): each file rounded up to 4 KiB plus 4 KiB,
+  8 KiB per folder, plus a 16 KiB reserve, against the 440 KiB a fresh partition has free.
+  Otherwise it copies none of it and runs unconfigured. The tool makes the same estimate,
+  shows it in the plan (`--plan-only`), warns within 10% of the limit and refuses to write a
+  seed over it (drop old `*_org.jpg` or other spare images) unless `--allow-oversize-seed`.
 - `--html-dir DIR`: web pages, default `sd-card/html` (the release build's html folder is the
   complete one). `--no-demo` leaves out `demo/`.
 - `--ro-mib N` (64), `--log-mib N` (256, or more when the automatic image index needs it):
@@ -304,7 +309,9 @@ cd tools/sdcard && python3 -m unittest
 ```
 
 They build sparse 2 GB and 8 GB images (and small ones), check layout, alignment, manifests and
-contiguity, simulate firmware writes (text appended after the last newline, images written
+contiguity, check the settings seed estimate against the firmware's (`test_seed_size.py`: under,
+near and over the limit, and the constants against `settings_fs.cpp` and `partitions.csv`),
+simulate firmware writes (text appended after the last newline, images written
 over older, longer ones) and extract them again, run the `--device` path on a file full of old
 data, and check that damage (a fragmented slot, a changed size, a broken chain) is reported.
 The device checks (`/sys`, `/proc/mounts`, ioctls) run against fake files; the tests never
