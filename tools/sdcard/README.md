@@ -227,11 +227,16 @@ zero blocks, or old data stays inside the slot files.
   the limit and refuses to write a seed over it (drop old `*_org.jpg` or other spare images;
   with `--from-old-card`, copy the old `config/` to a folder, trim it, and use `--config-dir`
   instead) unless `--allow-oversize-seed`. It also refuses, with no override, a seed whose
-  `config.ini` has a header that, trimmed and in capitals, starts with `[DIGITS` but is not
-  exactly `[DIGITS]` (such as `[Digits] ;note` or `[DigitsOld]`): the firmware makes a Digits
-  flow for it, rejects the header and loops at boot (rename it to `[Digits]`, or `;[Digits]` to
-  turn the section off). With `--device` the plan is shown, and such a seed refused, before
-  the card is erased or its name asked for.
+  `config.ini` has any section header the firmware would loop on at boot, where
+  `CreateClassFlow()` makes a flow for the header but that flow's `ReadParameter()` rejects it
+  (the table is in `prepare_sdcard.py`, `FW_FLOW_HEADERS`): `[TakeImage]`, `[Alignment]` or
+  `[PostProcessing]` in any other case (such as `[takeimage]` or `[POSTPROCESSING]`), since
+  the firmware makes the flow in any case but reads the section only in exactly that case; and
+  a header that, trimmed and in capitals, starts with `[DIGITS` but is not exactly `[DIGITS]`
+  (such as `[Digits] ;note` or `[DigitsOld]`). The error gives the spelling to rename it to
+  (or the same with `;` in front to turn the section off). Every other section is read in any
+  case. With `--device` the plan is shown, and such a seed refused, before the card is erased
+  or its name asked for.
 - `--html-dir DIR`: web pages, default `sd-card/html` (the release build's html folder is the
   complete one). `--no-demo` leaves out `demo/`.
 - `--ro-mib N` (64), `--log-mib N` (256, or more when the automatic image index needs it):

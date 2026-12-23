@@ -1732,6 +1732,64 @@ class Helpers(unittest.TestCase):
                          "it, rejects the header and loops at boot; rename it to [Digits] (or "
                          ";[Digits] to turn the section off)")
 
+    def test_fw_looping_headers_every_section(self):
+        # The correct spellings, and every case of the sections both sides read in any case:
+        # no refusal. ";[...]" headers never make a flow, in any case.
+        good = (b"[TakeImage]\n[Alignment]\n[Digits]\n[Analog]\n[PostProcessing]\n"
+                b"[MQTT]\n[InfluxDB]\n[InfluxDBv2]\n[Webhook]\n[AutoTimer]\n[DataLogging]\n"
+                b"[Debug]\n[System]\n[Syslog]\n"
+                b" [TakeImage] \r\n\t[Alignment]\t\n[PostProcessing]\r\n"
+                b"[analog]\n[ANALOG]\n[digits]\n[DIGITS]\n[mqtt]\n[Mqtt]\n[influxdb]\n"
+                b"[INFLUXDB]\n[influxDBV2]\n[INFLUXDBV2]\n[webhook]\n[WEBHOOK]\n"
+                b"[autotimer]\n[AUTOTIMER]\n[datalogging]\n[DATALOGGING]\n[debug]\n"
+                b"[DEBUG]\n[system]\n[SYSTEM]\n[syslog]\n[SYSLOG]\n"
+                b";[takeimage]\n;[ALIGNMENT]\n;[postprocessing]\n;[DigitsOld]\n"
+                b"[TakeImage] ;note\n[takeimage]x\n[Alignment2]\n[PostProcessingOld]\n"
+                b"[GPIO]\n[gpio]\n[Digit]\n[Unknown]\n")
+        self.assertEqual(prep.fw_looping_headers(good), [])
+        self.assertIsNone(prep.looping_headers_error(good))
+        # Each looping case: [TakeImage], [Alignment] and [PostProcessing] in any other case
+        # (CreateClassFlow() upper-cases, their ReadParameter() compares exactly), and any
+        # "[DIGITS"-prefixed header other than [Digits] in any case.
+        bad = (b"[takeimage]\n[TAKEIMAGE]\n  [Takeimage]\t\r\n[alignment]\n[ALIGNMENT]\n"
+               b"[AlignMent]\n[postprocessing]\n[POSTPROCESSING]\n[Postprocessing]\n"
+               b"[DigitsOld]\n[digits] ;x\n")
+        self.assertEqual(prep.fw_looping_headers(bad), [
+            "[takeimage]", "[TAKEIMAGE]", "[Takeimage]", "[alignment]", "[ALIGNMENT]",
+            "[AlignMent]", "[postprocessing]", "[POSTPROCESSING]", "[Postprocessing]",
+            "[DigitsOld]", "[digits] ;x"])
+        tail = " rejects the header and loops at boot; rename it to %s (or ;%s to turn the "
+        for header, name, spelling in (("[takeimage]", "TakeImage", "[TakeImage]"),
+                                       ("[ALIGNMENT]", "Alignment", "[Alignment]"),
+                                       ("[Postprocessing]", "PostProcessing",
+                                        "[PostProcessing]"),
+                                       ("[DIGITS_2]", "Digits", "[Digits]")):
+            self.assertEqual(
+                prep.looping_headers_error(header.encode() + b"\n"),
+                ("config.ini line '%s': the firmware makes a %s flow for it," % (header, name))
+                + (tail % (spelling, spelling)) + "section off)")
+        # Several in one file: one message each, in file order, joined.
+        err = prep.looping_headers_error(b"[TakeImage]\n[takeImage]\n[Digits]\n"
+                                         b"[POSTPROCESSING]\n")
+        self.assertEqual(err.count("config.ini line"), 2)
+        self.assertLess(err.index("'[takeImage]'"), err.index("'[POSTPROCESSING]'"))
+        self.assertIn("rename it to [TakeImage]", err)
+        self.assertIn("rename it to [PostProcessing]", err)
+        # The table covers every section CreateClassFlow() makes a flow for, once each.
+        self.assertEqual(sorted(e[5] for e in prep.FW_FLOW_HEADERS), sorted([
+            "[TakeImage]", "[Alignment]", "[Analog]", "[Digits]", "[MQTT]", "[InfluxDB]",
+            "[InfluxDBv2]", "[Webhook]", "[PostProcessing]", "[AutoTimer]", "[DataLogging]",
+            "[Debug]", "[System]", "[Syslog]"]))
+
+    def test_stock_configs_never_loop(self):
+        for rel in ("config/config.ini", "demo/config.ini"):
+            with open(os.path.join(SD_CARD, rel), "rb") as f:
+                ini = f.read()
+            self.assertEqual(prep.fw_looping_headers(ini), [], rel)
+            self.assertIsNone(prep.looping_headers_error(ini), rel)
+        plan = prep.plan_card(10 ** 9, SD_CARD, include_demo=True)
+        self.assertIsNone(plan.config_error)
+
     def test_config_looping_header_refuses_the_card(self):
         cfg = self.config_folder({
             "config.ini": (b"[Digits]\nModel = /config/here.tflite\n"
@@ -1758,6 +1816,19 @@ class Helpers(unittest.TestCase):
         oc.take("kept.tflite", b"TFL3")
         plan = prep.plan_card(10 ** 9, SD_CARD, old_card=oc.finish(), include_demo=False)
         self.assertIn("config.ini line '[DigitsOld]'", plan.refusal())
+        # Every config.ini-named file is checked; a later clean one clears no earlier error.
+        err = prep.seed_config_error([("CONFIG.INI", b"[takeimage]\n"),
+                                      ("config.ini", b"[Digits]\n"),
+                                      ("sub/config.ini", b"[DigitsOld]\n"),
+                                      ("Config.ini", b"[POSTPROCESSING]\n"),
+                                      ("config.ini", b"[TakeImage]\n")])
+        self.assertIn("'[takeimage]'", err)
+        self.assertIn("'[POSTPROCESSING]'", err)
+        self.assertNotIn("DigitsOld", err)      # not at the top of the seed
+        self.assertLess(err.index("'[takeimage]'"), err.index("'[POSTPROCESSING]'"))
+        self.assertIsNone(prep.seed_config_error([("config.ini", b"[Digits]\n"),
+                                                  ("ref0.jpg", b"[takeimage]\n")]))
+        self.assertIsNone(prep.seed_config_error([]))
 
         # --plan-only: the plan is shown, then the error; no override flag helps.
         for extra in ([], ["--allow-oversize-seed"]):

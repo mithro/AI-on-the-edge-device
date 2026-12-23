@@ -288,7 +288,8 @@ def config_flow_models(config_ini):
     whatever folder the value names (/config/, /ro/models/, a subfolder, none).
 
     A header such as "[Digits] ;note" or "[DigitsOld]" makes no section here; the firmware
-    loops on it at boot, and fw_looping_headers() finds it so that the card is refused.
+    loops on it at boot, and fw_looping_headers() finds it, like every other header the
+    firmware loops on (such as "[takeimage]"), so that the card is refused.
 
     Two differences from the firmware, both harmless: a flow header as the very last line with
     no newline after it is ignored by the firmware (InitFlow() and getNextLine() stop at
@@ -321,36 +322,130 @@ def config_flow_models(config_ini):
     return found
 
 
+# Every section ClassFlowControll::CreateClassFlow() (ClassFlowControll.cpp) turns into a flow,
+# with how it matches the trimmed header and how that flow's ReadParameter() accepts it. Both
+# trim the line the same way (Helper.cpp trim()). When CreateClassFlow() takes a header that
+# the flow's ReadParameter() rejects, ReadParameter() returns false without reading a line, so
+# InitFlow() hands the same line to CreateClassFlow() again, and again: the firmware loops for
+# ever at boot.
+#   (create_key, create_prefix, read_accepts, read_any_case, flow name, correct spelling)
+# create_prefix: CreateClassFlow() compares only len(create_key) characters of the upper-cased
+# line; otherwise the whole upper-cased line. read_any_case: ReadParameter() upper-cases the
+# line before comparing it with read_accepts; otherwise it compares the line exactly.
+#   header           CreateClassFlow()        ReadParameter()
+#                    ClassFlowControll.cpp
+#   [TakeImage]      :260 any case            ClassFlowTakeImage.cpp:143 exact case     LOOPS
+#   [Alignment]      :265 any case            ClassFlowAlignment.cpp:75 exact case      LOOPS
+#   [Analog]         :270 any case            ClassFlowCNNGeneral.cpp:315 any case
+#   [Digits...]      :275 any case, only the  ClassFlowCNNGeneral.cpp:317 any case,
+#                    first 7 chars "[DIGITS"  whole line "[DIGITS]" only               LOOPS
+#   [MQTT]           :281 any case            ClassFlowMQTT.cpp:109 any case
+#   [InfluxDB]       :287 any case            ClassFlowInfluxDB.cpp:81 any case
+#   [InfluxDBv2]     :291 any case            ClassFlowInfluxDBv2.cpp:83 any case
+#   [Webhook]        :297 any case            ClassFlowWebhook.cpp:89 any case
+#   [PostProcessing] :302 any case            ClassFlowPostProcessing.cpp:816 exact     LOOPS
+#   [AutoTimer]      :312 any case            ClassFlowControll.cpp:676 any case
+#   [DataLogging]    :316 any case            ClassFlowControll.cpp:677 any case
+#   [Debug]          :320 any case            ClassFlowControll.cpp:676 any case
+#   [System]         :324 any case            ClassFlowControll.cpp:677 any case
+#   [Syslog]         :328 any case            ClassFlowControll.cpp:674 any case
+# ClassFlowCNNGeneral::ReadParameter() (ClassFlowCNNGeneral.cpp:315-317) also accepts ";[...]"
+# and "[Digit]" forms, but CreateClassFlow() never hands it one (";[" never matches, and
+# "[DIGIT]" is not "[DIGITS"-prefixed). [MQTT], [InfluxDB], [InfluxDBv2] and [Webhook] make a
+# flow only when the build enables them (ENABLE_MQTT, ...); either way they never loop. A
+# ";[...]" header never matches any CreateClassFlow() test, so it never loops.
+FW_FLOW_HEADERS = (
+    ("[TAKEIMAGE]", False, ("[TakeImage]",), False, "TakeImage", "[TakeImage]"),
+    ("[ALIGNMENT]", False, ("[Alignment]",), False, "Alignment", "[Alignment]"),
+    ("[ANALOG]", False, ("[ANALOG]", ";[ANALOG]", "[DIGIT]", ";[DIGIT]", "[DIGITS]",
+                         ";[DIGITS]"), True, "Analog", "[Analog]"),
+    ("[DIGITS", True, ("[ANALOG]", ";[ANALOG]", "[DIGIT]", ";[DIGIT]", "[DIGITS]",
+                       ";[DIGITS]"), True, "Digits", "[Digits]"),
+    ("[MQTT]", False, ("[MQTT]",), True, "MQTT", "[MQTT]"),
+    ("[INFLUXDB]", False, ("[INFLUXDB]",), True, "InfluxDB", "[InfluxDB]"),
+    ("[INFLUXDBV2]", False, ("[INFLUXDBV2]",), True, "InfluxDBv2", "[InfluxDBv2]"),
+    ("[WEBHOOK]", False, ("[WEBHOOK]",), True, "Webhook", "[Webhook]"),
+    ("[POSTPROCESSING]", False, ("[PostProcessing]",), False, "PostProcessing",
+     "[PostProcessing]"),
+    ("[AUTOTIMER]", False, ("[AUTOTIMER]", "[DEBUG]", "[SYSTEM]", "[DATALOGGING]", "[SYSLOG]"),
+     True, "AutoTimer", "[AutoTimer]"),
+    ("[DATALOGGING]", False, ("[AUTOTIMER]", "[DEBUG]", "[SYSTEM]", "[DATALOGGING]",
+                              "[SYSLOG]"), True, "DataLogging", "[DataLogging]"),
+    ("[DEBUG]", False, ("[AUTOTIMER]", "[DEBUG]", "[SYSTEM]", "[DATALOGGING]", "[SYSLOG]"),
+     True, "Debug", "[Debug]"),
+    ("[SYSTEM]", False, ("[AUTOTIMER]", "[DEBUG]", "[SYSTEM]", "[DATALOGGING]", "[SYSLOG]"),
+     True, "System", "[System]"),
+    ("[SYSLOG]", False, ("[AUTOTIMER]", "[DEBUG]", "[SYSTEM]", "[DATALOGGING]", "[SYSLOG]"),
+     True, "Syslog", "[Syslog]"),
+)
+
+
+def _fw_looping_section(line):
+    """The FW_FLOW_HEADERS entry whose flow CreateClassFlow() makes for this trimmed line but
+    whose ReadParameter() rejects it (so the firmware loops), or None."""
+    up = _fw_upper(line)
+    for key, prefix, accepts, any_case, name, spelling in FW_FLOW_HEADERS:
+        made = up.startswith(key) if prefix else up == key
+        if not made:
+            continue
+        # Each line makes at most one flow (no two CreateClassFlow() tests take the same line).
+        if (up if any_case else line) in accepts:
+            return None
+        return (key, prefix, accepts, any_case, name, spelling)
+    return None
+
+
 def fw_looping_headers(config_ini):
     """The headers in config.ini that make the firmware loop for ever at boot, trimmed, in file
     order.
 
-    ClassFlowControll::CreateClassFlow() makes a ClassFlowCNNGeneral for every trimmed line
-    whose ASCII-upper form starts with "[DIGITS" (compare(0, 7, ...)), but
-    ClassFlowCNNGeneral::ReadParameter() accepts only exactly "[DIGITS]" and returns false
-    without reading a line, so InitFlow() hands the same line to CreateClassFlow() again, and
-    again. Every line that, trimmed, starts with '[' reaches CreateClassFlow() (a flow's
-    ReadParameter() stops at it, and lines outside a flow are all tried), so any such line
-    counts, in any section; ";[..." lines do not ("[Digits" must come first). Like
-    config_flow_models(), a header on the very last line with no newline is counted although
-    the firmware ignores it: refusing that card costs only a rename."""
+    ClassFlowControll::InitFlow() hands each line to CreateClassFlow(); when that makes a flow,
+    the flow's ReadParameter() gets the line, and when it rejects it, it returns false without
+    reading a line, so InitFlow() hands the same line to CreateClassFlow() again, and again.
+    FW_FLOW_HEADERS lists, from the source, how CreateClassFlow() and each ReadParameter()
+    compare the header. Two kinds of header loop:
+    - [TakeImage], [Alignment] and [PostProcessing] in any other case (such as "[takeimage]" or
+      "[POSTPROCESSING]"): CreateClassFlow() upper-cases the line, but their ReadParameter()
+      compares it exactly;
+    - a line whose upper-cased form starts with "[DIGITS" but is not exactly "[DIGITS]" (such as
+      "[Digits] ;note" or "[DigitsOld]"): CreateClassFlow() compares only those 7 characters,
+      ClassFlowCNNGeneral::ReadParameter() the whole line.
+    Every other section is compared in any case by both, so never loops. Every line that,
+    trimmed, starts with '[' reaches CreateClassFlow() (a flow's ReadParameter() stops at it,
+    and lines outside a flow are all tried), so any such line counts, in any section; ";[..."
+    lines never make a flow. Like config_flow_models(), a header on the very last line with no
+    newline is counted although the firmware ignores it: refusing that card costs only a
+    rename."""
     bad = []
     for raw in config_ini.decode("latin-1").split("\n"):
         line = raw.strip(_FW_BLANKS)
-        up = _fw_upper(line)
-        if up.startswith("[DIGITS") and up != "[DIGITS]":
+        if _fw_looping_section(line):
             bad.append(line)
     return bad
 
 
 def looping_headers_error(config_ini):
-    """The refusal message for fw_looping_headers(), or None when there are none."""
+    """The refusal message for fw_looping_headers(), or None when there are none. Each header
+    names the flow the firmware makes for it and the spelling that section needs."""
     bad = fw_looping_headers(config_ini)
     if not bad:
         return None
-    return "; ".join("config.ini line '%s': the firmware makes a Digits flow for it, rejects "
-                     "the header and loops at boot; rename it to [Digits] (or ;[Digits] to "
-                     "turn the section off)" % h for h in bad)
+    msgs = []
+    for h in bad:
+        name, spelling = _fw_looping_section(h)[4:]
+        msgs.append("config.ini line '%s': the firmware makes a %s flow for it, rejects the "
+                    "header and loops at boot; rename it to %s (or ;%s to turn the section "
+                    "off)" % (h, name, spelling, spelling))
+    return "; ".join(msgs)
+
+
+def seed_config_error(seed_files):
+    """looping_headers_error() of every config.ini-named file in seed_files [(rel, data)] (any
+    case), joined in order, or None when none has one: a later clean file clears no earlier
+    error. (FAT names ignore case, so a seed reaching the card holds at most one.)"""
+    errors = [looping_headers_error(data) for rel, data in seed_files
+              if rel.lower() == "config.ini"]
+    return "; ".join(e for e in errors if e) or None
 
 
 def seed_flash_estimate(seed_files, free=SETTINGS_FREE):
@@ -851,7 +946,8 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     A config_seed/ that the firmware would refuse (seed_flash_estimate) sets plan.seed_error,
     and write_card() then refuses the plan, unless allow_oversize_seed (it becomes a warning).
     A config_seed/config.ini with a header that loops the firmware at boot
-    (fw_looping_headers()) sets plan.config_error, which write_card() always refuses."""
+    (fw_looping_headers()) sets plan.config_error (every such file's errors, joined), which
+    write_card() always refuses."""
     stamp = time.time() if stamp is None else stamp
     card_bytes -= card_bytes % SECTOR
     text_kinds = [parse_text_kind(s) for s in (text_specs or DEFAULT_TEXT)]
@@ -1000,9 +1096,8 @@ def plan_card(card_bytes, sd_card_dir, html_dir=None, config_dir=None, ro_mib=64
     plan = CardPlan(card_bytes, parts, text_kinds, image_kinds, warnings, _vol_id())
     plan.index_info = index_info
     seed_files = [(p[len("config_seed/"):], d) for p, d in files if p.startswith("config_seed/")]
-    for rel, data in seed_files:
-        if include_seed and rel.lower() == "config.ini":
-            plan.config_error = looping_headers_error(data)
+    if include_seed:
+        plan.config_error = seed_config_error(seed_files)
     if include_seed and seed_files:
         plan.seed = seed_flash_estimate(seed_files)
         if plan.seed.over:
